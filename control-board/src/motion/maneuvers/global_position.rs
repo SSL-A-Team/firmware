@@ -115,14 +115,18 @@ impl MotionManeuver for GlobalPositionManeuver {
         let mut target_pos = c.as_vec3f();
         target_pos.z = theta;
 
-        // Angular trajectory: replanned every tick from the trajectory's own angular
-        // state toward the filtered target, with the velocity limit lowered for the
-        // centripetal acceleration at the current linear trajectory velocity.
+        // Trajectory replanned every tick from its own state toward the (filtered)
+        // target, with the angular velocity limit lowered for the centripetal
+        // acceleration at the current linear trajectory velocity. If the solver finds
+        // no solution (float rounding at a limit edge), the current profile is kept.
         if !ctx.trajectory_open_loop {
             if let Some(TrackedTrajectory::BangBang(t)) = ctx.trajectory.as_mut() {
-                let max_vel_w =
+                let mut params = traj_params;
+                params.max_vel_angular =
                     angular_vel_limit(hypotf(t.state[3], t.state[4]), traj_params.max_vel_angular);
-                t.replan_angular(theta, max_vel_w, traj_params.max_accel_angular);
+                if let Ok(new) = BangBangTraj3D::from_target_pos(t.state, target_pos, params) {
+                    *t = new;
+                }
             }
         }
 
