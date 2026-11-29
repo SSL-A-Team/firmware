@@ -1,6 +1,6 @@
 use ateam_common_packets::{
     bindings::{
-        BasicControl, BasicTelemetry, BodyControlCommand, BodyControlMode, CcmMotionControlType, CcmParameter,
+        BasicControl, BasicTelemetry, BodyControlCommand, BodyControlMode, CcmMotionControlType,
         ExtendedTelemetry, KickerTelemetry, PowerTelemetry,
     },
     radio::TelemetryPacket,
@@ -35,7 +35,6 @@ const MAX_CURRENT_MA: f32 = 5000.0; // mA
 /// Loop period beyond DEFAULT_CONTROL_DT_US (us) reported as a scheduling lag.
 const LOOP_PERIOD_LAG_MARGIN_US: u64 = 200;
 /// Period (control ticks) for re-sending wheel velocity loop parameters to the motors.
-const WHEEL_PARAM_RESEND_PERIOD_TICKS: u16 = 50;
 
 const MAX_TX_PACKET_SIZE: usize = 80;
 const TX_BUF_DEPTH: usize = 3;
@@ -235,29 +234,10 @@ impl<
         robot_controller: &mut BodyController,
         cur_state: RobotState,
     ) {
-        // Every WHEEL_PARAM_RESEND_PERIOD_TICKS, (re)send the wheel velocity loop
-        // parameters, one per tick, in place of that tick's motion command (the motors
-        // hold the previous command). Two packets back-to-back in one tick merge in
-        // the motor's UART receive and are both dropped.
-        let phase = seq_number % WHEEL_PARAM_RESEND_PERIOD_TICKS;
-        if phase < 4 {
-            let fb = robot_controller.control_context.wheel_vel_fb;
-            let (param, value) = match phase {
-                0 => (CcmParameter::CCM_PARAM_VEL_CONTROLLER_GAIN_P, fb[0]),
-                1 => (CcmParameter::CCM_PARAM_VEL_CONTROLLER_GAIN_I, fb[1]),
-                2 => (CcmParameter::CCM_PARAM_VEL_CONTROLLER_ANTIJITTER, fb[2]),
-                _ => (CcmParameter::CCM_PARAM_MOTION_CURRENT_LIMIT, fb[3] * 1000.0),
-            };
-            self.motor_fl.send_param_write_f32(param, value);
-            self.motor_bl.send_param_write_f32(param, value);
-            self.motor_br.send_param_write_f32(param, value);
-            self.motor_fr.send_param_write_f32(param, value);
-        } else {
-            self.motor_fl.send_motion_command();
-            self.motor_bl.send_motion_command();
-            self.motor_br.send_motion_command();
-            self.motor_fr.send_motion_command();
-        }
+        self.motor_fl.send_motion_command();
+        self.motor_bl.send_motion_command();
+        self.motor_br.send_motion_command();
+        self.motor_fr.send_motion_command();
 
         let front_left_motor_error = self.motor_fl.read_is_error() as u32;
         let back_left_motor_error = self.motor_bl.read_is_error() as u32;
