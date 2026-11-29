@@ -1,7 +1,5 @@
-use crate::motion::control_context::{
-    ControlContext, ManeuverSetpoints, FEASIBLE_ACCEL_MARGIN,
-    MIN_PLANNED_ACCEL_LINEAR,
-};
+use crate::motion::control_context::{ControlContext, ManeuverSetpoints};
+use ateam_controls::body_control::params::{FEASIBLE_ACCEL_MARGIN, MIN_PLANNED_ACCEL_LINEAR};
 use crate::motion::maneuvers::MotionManeuver;
 use ateam_common_packets::bindings::ExtendedGlobalPositionTelemetry;
 use ateam_common_packets::radio::{ManeuverCommand, ManeuverExtendedTelemetry};

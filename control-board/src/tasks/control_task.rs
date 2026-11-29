@@ -15,13 +15,12 @@ use ateam_lib_stm32::{
 };
 use embassy_executor::{SendSpawner, Spawner};
 use embassy_stm32::{usart::Uart, Peri};
+use ateam_controls::body_control::active_brake::ActiveBrakeController;
 use embassy_time::{Duration, Instant, Ticker, Timer};
 
 use crate::{
     include_external_cpp_bin,
-    motion::{
-        active_brake::ActiveBrakeController, body_controller::BodyController,
-    },
+    motion::body_controller::BodyController,
     motor::CurrentControlledMotor,
     parameter_interface::ParameterInterface,
     pins::*,
@@ -245,12 +244,12 @@ impl<
         // the motor's UART receive and are both dropped.
         let phase = seq_number % WHEEL_PARAM_RESEND_PERIOD_TICKS;
         if phase < 4 {
-            let fb = robot_controller.control_context.wheel_vel_fb;
+            let fb = robot_controller.control_context.params.wheel_vel_loop;
             let (param, value) = match phase {
-                0 => (CcmParameter::CCM_PARAM_VEL_CONTROLLER_GAIN_P, fb[0]),
-                1 => (CcmParameter::CCM_PARAM_VEL_CONTROLLER_GAIN_I, fb[1]),
-                2 => (CcmParameter::CCM_PARAM_VEL_CONTROLLER_ANTIJITTER, fb[2]),
-                _ => (CcmParameter::CCM_PARAM_MOTION_CURRENT_LIMIT, fb[3] * 1000.0),
+                0 => (CcmParameter::CCM_PARAM_VEL_CONTROLLER_GAIN_P, fb.kp),
+                1 => (CcmParameter::CCM_PARAM_VEL_CONTROLLER_GAIN_I, fb.ki),
+                2 => (CcmParameter::CCM_PARAM_VEL_CONTROLLER_ANTIJITTER, fb.anti_jitter),
+                _ => (CcmParameter::CCM_PARAM_MOTION_CURRENT_LIMIT, fb.max_current * 1000.0),
             };
             self.motor_fl.send_param_write_f32(param, value);
             self.motor_bl.send_param_write_f32(param, value);
@@ -412,7 +411,7 @@ impl<
         let mut last_loop_start_time: Option<Instant> = None;
         let mut ticks_since_trace_print = 0;
         let mut motors_locked_out = false;
-        let mut wheel_thermal = crate::motion::wheel_thermal::WheelThermalBudget::new();
+        let mut wheel_thermal = ateam_controls::body_control::thermal::WheelThermalBudget::new();
         #[cfg(feature = "hf-capture")]
         let mut hf_capture = super::hf_capture::HfCapture::new();
 
@@ -552,7 +551,7 @@ impl<
             ) * 1e-3;
             wheel_thermal.update(&applied_currents, DEFAULT_CONTROL_DT_US as f32 * 1e-6);
             robot_controller.control_context.wheel_ff_current_limits =
-                wheel_thermal.ff_limits(robot_controller.control_context.wheel_ff_current_limit);
+                wheel_thermal.ff_limits(robot_controller.control_context.params.wheel_ff_current_limit);
 
             match robot_controller.control_update(
                 self.last_command,

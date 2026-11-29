@@ -1,8 +1,10 @@
 use crate::motion::params::controller_params::{
-    ENC_LAG_K, ENC_LAG_MODE, ENC_LAG_T_HORIZON, ENC_LAG_T_SLOPE, FF_ACCEL_LOOKAHEAD_S, TRAJ_RESET_ERROR_XY,
+    FF_ACCEL_LOOKAHEAD_S, TRAJ_RESET_ERROR_XY,
     TRACKING_DIVERGENCE_RECOVERY_REST_TICKS,
     TRACKING_DIVERGENCE_RECOVERY_REST_WHEEL_VEL,
 };
+use ateam_controls::body_control::output_stage;
+use ateam_controls::body_control::params::ControllerParams;
 use ateam_controls::velocity_ramp::{VelocityFrame, VelocityRamp};
 use ateam_common_packets::bindings::{ParameterCommand, ParameterDataFormat, ParameterName};
 use ateam_common_packets::radio::ManeuverCommand;
@@ -13,20 +15,13 @@ use ateam_controls::trajectory::{TrackedTrajectory, Trajectory};
 use ateam_controls::{
     sqrtf, ControlsError, Vector3f, Vector4f, Vector6f, Vector8f,
 };
-use ateam_lib_stm32::model::{FirstOrderLag, FirstOrderLagParams};
 use core::f32::consts::PI;
-use embassy_time::{Duration, Instant};
+use embassy_time::Instant;
 use libm::{fabsf, hypotf, remainderf};
 use nalgebra::{SMatrix, SVector};
 
 pub(crate) const VISION_ACTIVE_TIMEOUT_S: f32 = 0.5;
 
-/// Fraction of the feasible acceleration planners may use (rest is feedback headroom).
-/// 0.9 with the identified efficiency (0.75): same time-to-target as 0.8 with the
-/// optimistic 0.85, with ~25% less tracking error.
-pub const FEASIBLE_ACCEL_MARGIN: f32 = 0.9;
-/// Floor for the planned linear acceleration (m/s^2) so a fully derated robot still moves.
-pub const MIN_PLANNED_ACCEL_LINEAR: f32 = 0.3;
 
 /// Body-frame setpoints produced by a maneuver each tick.
 /// `body_controller` applies friction compensation and wheel transforms.
@@ -65,27 +60,17 @@ pub enum TrackingDivergenceState {
 
 /// Controller infrastructure passed into each maneuver on every tick.
 ///
-/// Owns the KF/robot-model, trajectory state, PID, and encoder-lag model.
+/// Owns the KF/robot-model and trajectory state.
 /// Maneuvers borrow this via `&mut ControlContext` to call planning and
 /// tracking helpers.
 pub struct ControlContext {
     pub robot_model: RobotModel,
     pub state_estimator: StateEstimator<DEFAULT_EKF_BUFF_LEN, DEFAULT_VISION_BUFF_LEN>,
-    /// XY position feedback [K, MAX, ANTI_JITTER] (see controller_params::POS_FB_XY)
-    pub pos_fb_xy: Vector3f,
-    /// Angular feedback [POS_K, POS_MAX, ANTI_JITTER, VEL_K] (see controller_params::POS_FB_W)
-    pub pos_fb_w: Vector4f,
-    /// Wheel velocity loop [KP, KI, ANTI_JITTER, MAX_CURRENT], forwarded to the motor controllers
-    pub wheel_vel_fb: Vector4f,
-    /// Feed-forward wheel current limit (A)
-    pub wheel_ff_current_limit: f32,
-    /// Wheel slip feed-forward ((rad/s)/A, see controller_params::WHEEL_SLIP_COMP)
-    pub wheel_slip_comp: f32,
+    /// Runtime-tunable controller parameters.
+    pub params: ControllerParams,
     /// Effective per-wheel feed-forward current limits (A) after thermal derating;
     /// set by the control task each tick from `WheelThermalBudget`.
     pub wheel_ff_current_limits: Vector4f,
-    /// Divergence thresholds: [ERROR_POS_LINEAR, ERROR_POS_ANGULAR, ERROR_VEL_LINEAR, ERROR_VEL_ANGULAR]
-    pub tracking_divergence_thresh: Vector4f,
     /// Active trajectory. t=0 is always "now" (updated via tick each control tick).
     pub trajectory: Option<TrackedTrajectory>,
     /// Last command stored by `run_traj_track`, used to detect command changes.
@@ -94,7 +79,6 @@ pub struct ControlContext {
     /// state is not corrected toward the estimate, so it is excluded from
     /// divergence detection and not used to seed closed-loop tracking.
     pub trajectory_open_loop: bool,
-    pub enc_lag: FirstOrderLag<2>,
     pub dt: f32,
     /// Cached KF state estimate (global frame) — updated each tick before maneuver dispatch.
     pub state_estimate: Vector6f,
@@ -120,38 +104,15 @@ impl ControlContext {
     pub fn new(dt: f32) -> Self {
         use crate::motion::params::controller_params;
 
-        let enc_lag = FirstOrderLag::new_from_horizon(
-            FirstOrderLagParams {
-                k: SVector::<f32, 2>::new(ENC_LAG_K[0], ENC_LAG_K[1]),
-                t_slope: SVector::<f32, 2>::new(ENC_LAG_T_SLOPE[0], ENC_LAG_T_SLOPE[1]),
-            },
-            None,
-            Duration::from_micros((dt * 1e6) as u64),
-            ENC_LAG_T_HORIZON,
-        );
-
-        defmt::info!(
-            "enc lag: n_steps={}, cmd amplification @ 1 m/s: {}x, @ 5 m/s: {}x",
-            enc_lag.n_steps(),
-            enc_lag.cmd_amplification(1.0, 0),
-            enc_lag.cmd_amplification(5.0, 0),
-        );
-
         Self {
             robot_model: RobotModel::new(RobotPhysicalParams::default())
                 .expect("Failed to create RobotModel, check that parameters are valid"),
             state_estimator: StateEstimator::<DEFAULT_EKF_BUFF_LEN, DEFAULT_VISION_BUFF_LEN>::default(),
-            pos_fb_xy: controller_params::POS_FB_XY,
-            pos_fb_w: controller_params::POS_FB_W,
-            wheel_vel_fb: controller_params::WHEEL_VEL_FB,
-            wheel_ff_current_limit: controller_params::WHEEL_FF_CURRENT_LIMIT_A,
-            wheel_slip_comp: controller_params::WHEEL_SLIP_COMP,
-            wheel_ff_current_limits: Vector4f::repeat(controller_params::WHEEL_FF_CURRENT_LIMIT_A),
-            tracking_divergence_thresh: controller_params::TRACKING_DIVERGENCE_THRESHOLD,
+            params: ControllerParams::default(),
+            wheel_ff_current_limits: Vector4f::repeat(controller_params::DEFAULT_WHEEL_FF_CURRENT_LIMIT_A),
             trajectory: None,
             prev_cmd: None,
             trajectory_open_loop: false,
-            enc_lag,
             dt,
             state_estimate: Vector6f::zeros(),
             state_estimate_vel_local: Vector3f::zeros(),
@@ -183,7 +144,6 @@ impl ControlContext {
         self.trajectory = None;
         self.prev_cmd = None;
         self.trajectory_open_loop = false;
-        self.enc_lag.reset();
         self.tracking_divergence_state = TrackingDivergenceState::Normal;
         self.tracking_recovery_at_rest_ticks = 0;
     }
@@ -492,7 +452,7 @@ impl ControlContext {
             )))
         };
         let mut setpoints = self.run_traj_open_loop(cmd, make)?;
-        let k_vel_w = self.pos_fb_w[3];
+        let k_vel_w = self.params.pos_fb_angular.k_vel;
         let rate_fb_w = (setpoints.body_vel.z - self.yaw_rate_fb) * k_vel_w;
         setpoints.body_vel.z += rate_fb_w;
         setpoints.rate_fb_w = rate_fb_w;
@@ -544,60 +504,22 @@ impl ControlContext {
     // Private helpers
     // -----------------------------------------------------------------------
 
-    /// Largest linear acceleration (m/s^2) the output stage can deliver along the
-    /// local direction `dir_local` while already moving that way: the same
-    /// friction-first fit as `BodyController` (full Coulomb compensation, then the
-    /// largest acceleration that keeps every wheel within its thermally derated
-    /// feed-forward current limit). Strongly direction dependent on an omni robot
-    /// (robot 2: ~2.6 m/s^2 forward vs ~1.1 m/s^2 sideways at 3.5 A).
-    pub fn feasible_linear_accel(&self, dir_local: SVector<f32, 2>) -> f32 {
-        let n = dir_local.norm();
-        if n < 1e-6 {
-            return f32::INFINITY;
-        }
-        let u = Vector3f::new(dir_local.x / n, dir_local.y / n, 0.0);
-        let m = &self.robot_model;
-        let to_currents = |a: Vector3f| m.torques_to_currents(m.transform_accel2wheel_local() * a);
-        let i_fric = to_currents(m.feedforward_local_accel(u * 0.5, Vector3f::zeros()));
-        let i_unit = to_currents(m.feedforward_local_accel(Vector3f::zeros(), u));
-        let limits = self.wheel_ff_current_limits;
-        let mut s = f32::INFINITY;
-        for i in 0..4 {
-            if fabsf(i_unit[i]) < 1e-6 {
-                continue;
-            }
-            let headroom = if i_unit[i] > 0.0 {
-                limits[i] - i_fric[i]
-            } else {
-                limits[i] + i_fric[i]
-            };
-            s = s.min(headroom / fabsf(i_unit[i]));
-        }
-        s.max(0.0)
-    }
-
     /// Feasible linear acceleration for a straight move by `delta_xy` (global) while
-    /// the heading turns from `heading_from` to `heading_to`: the minimum of
-    /// `feasible_linear_accel` over headings sampled along the turn.
+    /// the heading turns from `heading_from` to `heading_to`, within the current
+    /// per-wheel feed-forward current limits (see `output_stage`).
     pub fn feasible_linear_accel_for_move(
         &self,
         delta_xy: SVector<f32, 2>,
         heading_from: f32,
         heading_to: f32,
     ) -> f32 {
-        const SAMPLES: usize = 5;
-        let turn = remainderf(heading_to - heading_from, 2.0 * PI);
-        let mut a = f32::INFINITY;
-        for k in 0..SAMPLES {
-            let h = heading_from + turn * (k as f32) / ((SAMPLES - 1) as f32);
-            let (sn, cs) = (libm::sinf(h), libm::cosf(h));
-            let local = SVector::<f32, 2>::new(
-                cs * delta_xy.x + sn * delta_xy.y,
-                -sn * delta_xy.x + cs * delta_xy.y,
-            );
-            a = a.min(self.feasible_linear_accel(local));
-        }
-        a
+        output_stage::feasible_linear_accel_for_move(
+            &self.robot_model,
+            &self.wheel_ff_current_limits,
+            delta_xy,
+            heading_from,
+            heading_to,
+        )
     }
 
     /// PID+FF trajectory tracking: compute body-frame setpoints from the
@@ -617,7 +539,8 @@ impl ControlContext {
         let traj_vel: Vector3f = traj_state.fixed_rows::<3>(3).into();
 
         // XY: P on position, clamped in magnitude, then anti-jitter scaled.
-        let [k_xy, max_xy, aj_xy] = [self.pos_fb_xy[0], self.pos_fb_xy[1], self.pos_fb_xy[2]];
+        let fb_lin = self.params.pos_fb_linear;
+        let [k_xy, max_xy, aj_xy] = [fb_lin.k, fb_lin.max, fb_lin.anti_jitter];
         let err_x = traj_pos.x - pos_estimate.x;
         let err_y = traj_pos.y - pos_estimate.y;
         let err_xy = hypotf(err_x, err_y);
@@ -632,8 +555,8 @@ impl ControlContext {
 
         // W: P on orientation (clamped) plus P on angular velocity, anti-jitter
         // scaled by the orientation error.
-        let [k_w, max_w, aj_w, k_vel_w] =
-            [self.pos_fb_w[0], self.pos_fb_w[1], self.pos_fb_w[2], self.pos_fb_w[3]];
+        let fb_ang = self.params.pos_fb_angular;
+        let [k_w, max_w, aj_w, k_vel_w] = [fb_ang.k, fb_ang.max, fb_ang.anti_jitter, fb_ang.k_vel];
         let err_w = remainderf(traj_pos.z - pos_estimate.z, 2.0 * PI);
         let pos_fb_w = (err_w * k_w).clamp(-max_w, max_w);
         let vel_fb_w = (traj_vel.z - self.yaw_rate_fb) * k_vel_w;
@@ -676,10 +599,11 @@ impl ControlContext {
             traj_state_vel.y - vel_estimate.y,
         );
         let angular_vel_error = fabsf(traj_state_vel.z - vel_estimate.z);
-        linear_pos_error > self.tracking_divergence_thresh[0]
-            || angular_pos_error > self.tracking_divergence_thresh[1]
-            || linear_vel_error > self.tracking_divergence_thresh[2]
-            || angular_vel_error > self.tracking_divergence_thresh[3]
+        let thresh = self.params.divergence;
+        linear_pos_error > thresh.pos_linear
+            || angular_pos_error > thresh.pos_angular
+            || linear_vel_error > thresh.vel_linear
+            || angular_vel_error > thresh.vel_angular
     }
 
     // -----------------------------------------------------------------------
@@ -747,25 +671,29 @@ impl ControlContext {
                 ];
             }
             ParameterName::ERROR_TRACKING_DIVERGENCE_THRESHOLD => {
-                reply.data.vec4_f32 = self.tracking_divergence_thresh.into();
+                let d = self.params.divergence;
+                reply.data.vec4_f32 = [d.pos_linear, d.pos_angular, d.vel_linear, d.vel_angular];
             }
             ParameterName::VISION_SEED_SAMPLES => {
                 reply.data.f32_ = self.state_estimator.vision_filter.get_params().seed_samples as f32;
             }
             ParameterName::FB_POS_LINEAR => {
-                reply.data.vec3_f32 = self.pos_fb_xy.into();
+                let p = self.params.pos_fb_linear;
+                reply.data.vec3_f32 = [p.k, p.max, p.anti_jitter];
             }
             ParameterName::FB_POS_ANGULAR => {
-                reply.data.vec4_f32 = self.pos_fb_w.into();
+                let p = self.params.pos_fb_angular;
+                reply.data.vec4_f32 = [p.k, p.max, p.anti_jitter, p.k_vel];
             }
             ParameterName::FB_WHEEL_VEL => {
-                reply.data.vec4_f32 = self.wheel_vel_fb.into();
+                let p = self.params.wheel_vel_loop;
+                reply.data.vec4_f32 = [p.kp, p.ki, p.anti_jitter, p.max_current];
             }
             ParameterName::FF_WHEEL_CURRENT_LIMIT => {
-                reply.data.f32_ = self.wheel_ff_current_limit;
+                reply.data.f32_ = self.params.wheel_ff_current_limit;
             }
             ParameterName::FF_WHEEL_SLIP_COMP => {
-                reply.data.f32_ = self.wheel_slip_comp;
+                reply.data.f32_ = self.params.wheel_slip_comp;
             }
             _ => unreachable!(),
         }
@@ -873,7 +801,12 @@ impl ControlContext {
             }
             ParameterName::ERROR_TRACKING_DIVERGENCE_THRESHOLD => {
                 let v = unsafe { cmd.data.vec4_f32 };
-                self.tracking_divergence_thresh = Vector4f::new(v[0], v[1], v[2], v[3]);
+                self.params.divergence = ateam_controls::body_control::params::DivergenceThresholds {
+                    pos_linear: v[0],
+                    pos_angular: v[1],
+                    vel_linear: v[2],
+                    vel_angular: v[3],
+                };
             }
             ParameterName::VISION_SEED_SAMPLES => {
                 let v = unsafe { cmd.data.f32_ };
@@ -889,31 +822,45 @@ impl ControlContext {
             ParameterName::FB_POS_LINEAR => {
                 let v = unsafe { cmd.data.vec3_f32 };
                 if v.iter().all(|x| x.is_finite() && *x >= 0.0) {
-                    self.pos_fb_xy = Vector3f::new(v[0], v[1], v[2]);
+                    self.params.pos_fb_linear = ateam_controls::body_control::params::LinearPositionFeedback {
+                        k: v[0],
+                        max: v[1],
+                        anti_jitter: v[2],
+                    };
                 }
             }
             ParameterName::FB_POS_ANGULAR => {
                 let v = unsafe { cmd.data.vec4_f32 };
                 if v.iter().all(|x| x.is_finite() && *x >= 0.0) {
-                    self.pos_fb_w = Vector4f::new(v[0], v[1], v[2], v[3]);
+                    self.params.pos_fb_angular = ateam_controls::body_control::params::AngularPositionFeedback {
+                        k: v[0],
+                        max: v[1],
+                        anti_jitter: v[2],
+                        k_vel: v[3],
+                    };
                 }
             }
             ParameterName::FB_WHEEL_VEL => {
                 let v = unsafe { cmd.data.vec4_f32 };
                 if v.iter().all(|x| x.is_finite() && *x >= 0.0) {
-                    self.wheel_vel_fb = Vector4f::new(v[0], v[1], v[2], v[3].min(6.3));
+                    self.params.wheel_vel_loop = ateam_controls::body_control::params::WheelVelocityLoop {
+                        kp: v[0],
+                        ki: v[1],
+                        anti_jitter: v[2],
+                        max_current: v[3].min(6.3),
+                    };
                 }
             }
             ParameterName::FF_WHEEL_CURRENT_LIMIT => {
                 let v = unsafe { cmd.data.f32_ };
                 if v.is_finite() && v >= 0.0 {
-                    self.wheel_ff_current_limit = v;
+                    self.params.wheel_ff_current_limit = v;
                 }
             }
             ParameterName::FF_WHEEL_SLIP_COMP => {
                 let v = unsafe { cmd.data.f32_ };
                 if v.is_finite() && (0.0..=3.0).contains(&v) {
-                    self.wheel_slip_comp = v;
+                    self.params.wheel_slip_comp = v;
                 }
             }
             _ => unreachable!(),

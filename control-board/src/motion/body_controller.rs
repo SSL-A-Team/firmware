@@ -1,10 +1,9 @@
 use crate::motion::control_context::{ControlContext, ManeuverSetpoints, TrackingDivergenceState};
 use crate::motion::maneuvers::{requires_vision, ManeuverManager};
 use crate::motion::params::controller_params::{
-    EncLagMode, BODY_ACCEL_CLAMP_ANGULAR, BODY_ACCEL_CLAMP_LINEAR, BODY_VEL_CLAMP_ANGULAR,
-    BODY_VEL_CLAMP_LINEAR, ENC_LAG_MODE, STOP_STATE_LINEAR_SPEED_LIMIT,
-    FRICTION_VEL_LPF_HZ, WHEEL_CURRENT_SLOPE_LIMIT_A_PER_S,
+    BODY_VEL_CLAMP_ANGULAR, BODY_VEL_CLAMP_LINEAR, STOP_STATE_LINEAR_SPEED_LIMIT,
 };
+use ateam_controls::body_control::output_stage::OutputStage;
 use crate::parameter_interface::ParameterInterface;
 use ateam_common_packets::bindings::BodyControlMode::{BCM_ESTOP_BRAKE, BCM_OFF};
 use ateam_common_packets::bindings::{
@@ -13,9 +12,8 @@ use ateam_common_packets::bindings::{
 };
 use ateam_common_packets::radio::ManeuverExtendedTelemetry;
 use ateam_controls::trajectory::Trajectory;
-use ateam_controls::{z_rotation_mat, ControlsError, Vector3f, Vector4f};
+use ateam_controls::{ControlsError, Vector3f, Vector4f};
 use embassy_time::Instant;
-use nalgebra::SVector;
 
 // ---------------------------------------------------------------------------
 // BodyController
@@ -28,11 +26,9 @@ pub struct BodyController {
     pub body_accel_out: Vector3f,
     pub wheel_vel_out: Vector4f,
     pub wheel_torque_out: Vector4f,
-    /// Slope-limited wheel current output (A); the slope limiter's state.
+    /// Slope-limited wheel current output (A).
     pub wheel_current_out: Vector4f,
-    /// Low-passed local commanded velocity used only for friction compensation.
-    friction_vel_local_filt: Vector3f,
-    friction_vel_alpha: f32,
+    output_stage: OutputStage,
     pub telemetry: BodyControlTelemetry,
     pub debug_telemetry: BodyControlExtendedTelemetry,
     /// Commanded maneuver requires vision and vision is inactive: maneuvers are
@@ -51,11 +47,7 @@ impl BodyController {
             wheel_vel_out: Vector4f::default(),
             wheel_torque_out: Vector4f::default(),
             wheel_current_out: Vector4f::default(),
-            friction_vel_local_filt: Vector3f::default(),
-            friction_vel_alpha: {
-                let tau = 1.0 / (2.0 * core::f32::consts::PI * FRICTION_VEL_LPF_HZ);
-                dt / (tau + dt)
-            },
+            output_stage: OutputStage::new(dt),
             telemetry: Default::default(),
             debug_telemetry: Default::default(),
         }
@@ -69,7 +61,7 @@ impl BodyController {
         self.wheel_vel_out = Vector4f::default();
         self.wheel_torque_out = Vector4f::default();
         self.wheel_current_out = Vector4f::default();
-        self.friction_vel_local_filt = Vector3f::default();
+        self.output_stage.reset();
         self.telemetry = Default::default();
         self.debug_telemetry = Default::default();
     }
@@ -188,112 +180,23 @@ impl BodyController {
             || vel_clamped_z != self.body_vel_out.z;
         self.body_vel_out = Vector3f::new(vel_clamped_x, vel_clamped_y, vel_clamped_z);
 
-        // Feed-forward output stage: in the local frame (heading
-        // advanced by half a period), add the friction compensation for the
-        // commanded velocity to the commanded acceleration, divide by the
-        // output efficiency, convert to wheel torque, then slope-limit the
-        // wheel current.
-        let output_heading = self.control_context.output_heading();
-        let to_local = z_rotation_mat(-output_heading);
-        let robot_model = &self.control_context.robot_model;
-        let vel_local: Vector3f = to_local * self.body_vel_out;
-        let accel_local: Vector3f = to_local * self.body_accel_out;
-        // The commanded velocity carries the feedback terms (gyro / position noise); the steep
-        // Coulomb ramp would pass that straight into the current, so low-pass it here.
-        // Yaw-rate feedback is excluded: within the Coulomb ramp it acted as ~26 rad/s^2
-        // per rad/s of gyro noise (angular accel jitter 2.1 -> 0.7 rad/s^2 without it).
-        let vel_fric_local = vel_local - Vector3f::new(0.0, 0.0, rate_fb_w);
-        self.friction_vel_local_filt +=
-            (vel_fric_local - self.friction_vel_local_filt) * self.friction_vel_alpha;
-        // Friction and acceleration parts of the feed-forward, each already divided
-        // by the output efficiency ((acc + F_fric/m) / efficiency).
-        let fric_accel_local =
-            robot_model.feedforward_local_accel(self.friction_vel_local_filt, Vector3f::zeros());
-        let accel_ff_local = robot_model.feedforward_local_accel(Vector3f::zeros(), accel_local);
-
-        // Clamp the body-level acceleration before converting to wheel torques.
-        let clamped_accel_local = Vector3f::new(
-            accel_ff_local
-                .x
-                .clamp(-BODY_ACCEL_CLAMP_LINEAR, BODY_ACCEL_CLAMP_LINEAR),
-            accel_ff_local
-                .y
-                .clamp(-BODY_ACCEL_CLAMP_LINEAR, BODY_ACCEL_CLAMP_LINEAR),
-            accel_ff_local
-                .z
-                .clamp(-BODY_ACCEL_CLAMP_ANGULAR, BODY_ACCEL_CLAMP_ANGULAR),
+        // Feed-forward output stage, in the local frame (heading advanced by
+        // half a period).
+        let wheel = self.output_stage.update(
+            &self.control_context.robot_model,
+            self.control_context.output_heading(),
+            self.body_vel_out,
+            self.body_accel_out,
+            rate_fb_w,
+            &self.control_context.wheel_ff_current_limits,
+            self.control_context.params.wheel_slip_comp,
         );
-        let accel_clamped = clamped_accel_local != accel_ff_local;
-
-        let body_xy = SVector::<f32, 2>::new(self.body_vel_out.x, self.body_vel_out.y);
-        let vel_cmd_global =
-            if matches!(ENC_LAG_MODE, EncLagMode::FeedforwardOnly | EncLagMode::Full) {
-                let compensated_xy = self.control_context.enc_lag.invert(&body_xy);
-                Vector3f::new(compensated_xy.x, compensated_xy.y, self.body_vel_out.z)
-            } else {
-                self.body_vel_out
-            };
-        self.wheel_vel_out = robot_model.transform_vel2wheel_local() * (to_local * vel_cmd_global);
-
-        // Fit the feed-forward into the per-wheel current budgets (thermally derated,
-        // see wheel_thermal.rs) at the body level:
-        // friction compensation first (it is what lets the robot move at all), then
-        // the largest uniform scale s in [0, 1] of the acceleration vector for which
-        // every wheel stays within the limit. Direction is preserved, and unlike
-        // scaling the sum, saturation never eats the friction compensation.
-        let accel_to_current = |a: &Vector3f| {
-            robot_model.torques_to_currents(robot_model.transform_accel2wheel_local() * a)
-        };
-        let i_fric = accel_to_current(&fric_accel_local);
-        let i_accel = accel_to_current(&clamped_accel_local);
-        let limits = self.control_context.wheel_ff_current_limits;
-        let mut fric_scale: f32 = 1.0;
-        for i in 0..4 {
-            if i_fric[i].abs() > limits[i] {
-                fric_scale = fric_scale.min(limits[i] / i_fric[i].abs());
-            }
-        }
-        let (fric_scale, accel_scale) = if fric_scale < 1.0 {
-            (fric_scale, 0.0)
-        } else {
-            let mut s: f32 = 1.0;
-            for i in 0..4 {
-                let headroom = if i_accel[i] > 0.0 {
-                    limits[i] - i_fric[i]
-                } else {
-                    limits[i] + i_fric[i]
-                };
-                if i_accel[i].abs() * s > headroom {
-                    s = headroom / i_accel[i].abs();
-                }
-            }
-            (1.0, s.clamp(0.0, 1.0))
-        };
-        let current_limited = fric_scale < 1.0 || accel_scale < 1.0;
-        let target_currents = i_fric * fric_scale + i_accel * accel_scale;
-        let accel_clamped = accel_clamped || current_limited;
-        let max_step = WHEEL_CURRENT_SLOPE_LIMIT_A_PER_S * self.control_context.dt;
-        for i in 0..4 {
-            let step = (target_currents[i] - self.wheel_current_out[i]).clamp(-max_step, max_step);
-            self.wheel_current_out[i] += step;
-        }
-        self.wheel_torque_out =
-            self.wheel_current_out * robot_model.get_params().motor_torque_constant_nmpa;
-        // Local-frame (motor-side) body acceleration the slope-limited wheel
-        // torques produce, reported as accel_u.
-        let accel_u_local: Vector3f =
-            robot_model.transform_wheel2accel_local() * self.wheel_torque_out;
-        // Under linear load the wheel surface outruns the ground (omni rollers on
-        // carpet), roughly in proportion to the wheel force. Without this the wheel
-        // velocity loop holds the wheel at the kinematic setpoint and the body falls
-        // behind. Rotation shows no such slip, so only the linear part counts.
-        let applied_local = fric_accel_local * fric_scale + clamped_accel_local * accel_scale;
-        let i_linear = accel_to_current(&Vector3f::new(applied_local.x, applied_local.y, 0.0));
-        self.wheel_vel_out += i_linear * self.control_context.wheel_slip_comp;
-
-        if !matches!(ENC_LAG_MODE, EncLagMode::Disabled) {
-            self.control_context.enc_lag.step(&body_xy);
-        }
+        self.wheel_vel_out = wheel.vel;
+        self.wheel_current_out = wheel.current;
+        self.wheel_torque_out = wheel.torque;
+        let accel_local = wheel.accel_local;
+        let accel_u_local = wheel.accel_u_local;
+        let accel_clamped = wheel.accel_limited;
 
         let t_after_effort = Instant::now();
 
