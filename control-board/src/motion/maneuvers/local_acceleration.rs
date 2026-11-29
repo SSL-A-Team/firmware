@@ -28,7 +28,7 @@ impl MotionManeuver for LocalAccelerationManeuver {
         };
 
         let accel = c.as_vec3f();
-        let setpoints = ctx.run_traj_track(cmd, |seed| {
+        let setpoints = ctx.run_traj_track(cmd, libm::fabsf(accel.z), |seed| {
             Ok(TrackedTrajectory::Accel(AccelTrajectory::new(
                 seed,
                 accel,

@@ -154,7 +154,6 @@ pub struct ControlTask<
     vision_gate_err_limiter: RateLimiter,
     tracking_diverged_err_limiter: RateLimiter,
     body_vel_clamp_err_limiter: RateLimiter,
-    body_accel_clamp_err_limiter: RateLimiter,
 
     motor_fl: ControlWheelMotor,
     motor_bl: ControlWheelMotor,
@@ -219,9 +218,6 @@ impl<
                 ERROR_TELEM_RATE_LIMIT_MS,
             )),
             body_vel_clamp_err_limiter: RateLimiter::new(Duration::from_millis(
-                ERROR_TELEM_RATE_LIMIT_MS,
-            )),
-            body_accel_clamp_err_limiter: RateLimiter::new(Duration::from_millis(
                 ERROR_TELEM_RATE_LIMIT_MS,
             )),
             motor_fl: motor_fl,
@@ -412,7 +408,6 @@ impl<
         let mut last_loop_start_time: Option<Instant> = None;
         let mut ticks_since_trace_print = 0;
         let mut motors_locked_out = false;
-        let mut wheel_thermal = crate::motion::wheel_thermal::WheelThermalBudget::new();
         #[cfg(feature = "hf-capture")]
         let mut hf_capture = super::hf_capture::HfCapture::new();
 
@@ -542,18 +537,6 @@ impl<
                 robot_controller.reset();
             }
 
-            // Thermal derating of the feed-forward current limits from the currents
-            // the motors actually applied (feed-forward + velocity loop).
-            let applied_currents = Vector4f::new(
-                self.motor_fl.read_current_setpoint_ma() as f32,
-                self.motor_bl.read_current_setpoint_ma() as f32,
-                self.motor_br.read_current_setpoint_ma() as f32,
-                self.motor_fr.read_current_setpoint_ma() as f32,
-            ) * 1e-3;
-            wheel_thermal.update(&applied_currents, DEFAULT_CONTROL_DT_US as f32 * 1e-6);
-            robot_controller.control_context.wheel_ff_current_limits =
-                wheel_thermal.ff_limits(robot_controller.control_context.wheel_ff_current_limit);
-
             match robot_controller.control_update(
                 self.last_command,
                 last_vision_pos_meas,
@@ -565,23 +548,13 @@ impl<
                 self.last_imu_accel_y,
                 ticks_since_trace_print >= TRACE_PRINT_INTERVAL_TICKS,
             ) {
-                Ok((vel_clamped, accel_clamped)) => {
+                Ok(vel_clamped) => {
                     if vel_clamped {
                         if self.body_vel_clamp_err_limiter.is_allowed() {
                             defmt::warn!("body velocity clamped");
                             self.telemetry_publisher.publish_immediate(
                                 TelemetryPacket::ErrorTelemetry(
                                     create_error_telemetry_from_string("body velocity clamped"),
-                                ),
-                            );
-                        }
-                    }
-                    if accel_clamped {
-                        if self.body_accel_clamp_err_limiter.is_allowed() {
-                            defmt::warn!("body acceleration clamped");
-                            self.telemetry_publisher.publish_immediate(
-                                TelemetryPacket::ErrorTelemetry(
-                                    create_error_telemetry_from_string("body acceleration clamped"),
                                 ),
                             );
                         }
