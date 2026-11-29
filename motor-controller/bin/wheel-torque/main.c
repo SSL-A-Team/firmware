@@ -76,22 +76,22 @@ static bool current_limited = false;
 
 // kP saturation point: MAX_CURR_WHEEL_TURNING / (v_body_m_s / WHEEL_RADIUS_M)
 //   = 6650 mA / (1.0 m/s / 0.030 m) = 6650 / 33.33 = 199.5 mA/(rad/s) saturates at 1.0 m/s body error
-// P-only wheel velocity loop (KI = 0, anti-jitter 1.5 rad/s). No integrator, so the four wheels hold no
-// state that can fight in the drive's null space at rest. Gains are writable from
-// the control board via CCM_PARAM_VEL_CONTROLLER_*.
+// P-only wheel velocity loop (KI = 0). No integrator, so the four wheels hold no
+// state that can fight in the drive's null space at rest. Gains are writable via
+// CCM_PARAM_VEL_CONTROLLER_* (not sent by the control board; the defaults apply).
 static PidConstants_t vel_velcur_controller_constants = {
-    .kP = 200.0f,  // mA / (rad/s); see WHEEL_VEL_FB in control-board controller_params.rs
+    .kP = WHEEL_VEL_KP_MA_PER_RADS,  // mA / (rad/s), see main.h
     .kI = 0.0f,
     .kD = 0.0f,
     .kI_max = 500.0f,
     .kI_min = -500.0f,
-    .anti_jitter_thresh = 1.5f,  // rad/s
+    .anti_jitter_thresh = WHEEL_VEL_ANTI_JITTER_RADS,  // rad/s
 };
 
 static Pid_t vel_velcur_controller;
 // Total commanded wheel current limit (mA) in CURRENT / VELOCITY_CURRENT modes,
 // applied before the hardware limits. Writable via CCM_PARAM_MOTION_CURRENT_LIMIT.
-static float motion_current_limit_ma = 2000.0f;
+static float motion_current_limit_ma = (float) MAX_CURR_WHEEL_TURNING;
 static float vel_cur_component = 0.0;
 static IIRFilter_t encoder_filter;
 static uint32_t enc_prev_pwm_periods = 0;

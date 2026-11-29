@@ -400,8 +400,7 @@ impl<
         }
     }
 
-    /// Write an f32 parameter on the motor controller (fire and forget; callers
-    /// re-send periodically).
+    /// Write an f32 parameter on the motor controller (fire and forget).
     pub fn send_param_write_f32(&mut self, parameter: CcmParameter::Type, value: f32) {
         unsafe {
             let mut cmd: CcmCommand = { MaybeUninit::zeroed().assume_init() };

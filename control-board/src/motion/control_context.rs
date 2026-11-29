@@ -100,8 +100,6 @@ pub struct ControlContext {
     pub pos_fb_xy: Vector3f,
     /// Angular feedback [POS_K, POS_MAX, ANTI_JITTER, VEL_K] (see controller_params::POS_FB_W)
     pub pos_fb_w: Vector4f,
-    /// Wheel velocity loop [KP, KI, ANTI_JITTER, MAX_CURRENT], forwarded to the motor controllers
-    pub wheel_vel_fb: Vector4f,
     /// Divergence thresholds: [ERROR_POS_LINEAR, ERROR_POS_ANGULAR, ERROR_VEL_LINEAR, ERROR_VEL_ANGULAR]
     pub tracking_divergence_thresh: Vector4f,
     /// Active trajectory. t=0 is always "now" (updated via tick each control tick).
@@ -143,7 +141,6 @@ impl ControlContext {
             state_estimator: StateEstimator::<DEFAULT_EKF_BUFF_LEN, DEFAULT_VISION_BUFF_LEN>::default(),
             pos_fb_xy: controller_params::POS_FB_XY,
             pos_fb_w: controller_params::POS_FB_W,
-            wheel_vel_fb: controller_params::WHEEL_VEL_FB,
             tracking_divergence_thresh: controller_params::TRACKING_DIVERGENCE_THRESHOLD,
             trajectory: None,
             prev_cmd: None,
@@ -635,7 +632,6 @@ impl ControlContext {
             ParameterName::ERROR_TRACKING_DIVERGENCE_THRESHOLD => Some(ParameterDataFormat::VEC4_F32),
             ParameterName::FB_POS_LINEAR => Some(ParameterDataFormat::VEC3_F32),
             ParameterName::FB_POS_ANGULAR => Some(ParameterDataFormat::VEC4_F32),
-            ParameterName::FB_WHEEL_VEL => Some(ParameterDataFormat::VEC4_F32),
             ParameterName::VISION_SEED_SAMPLES => Some(ParameterDataFormat::F32),
             _ => None,
         }
@@ -693,9 +689,6 @@ impl ControlContext {
             }
             ParameterName::FB_POS_ANGULAR => {
                 reply.data.vec4_f32 = self.pos_fb_w.into();
-            }
-            ParameterName::FB_WHEEL_VEL => {
-                reply.data.vec4_f32 = self.wheel_vel_fb.into();
             }
             _ => unreachable!(),
         }
@@ -826,12 +819,6 @@ impl ControlContext {
                 let v = unsafe { cmd.data.vec4_f32 };
                 if v.iter().all(|x| x.is_finite() && *x >= 0.0) {
                     self.pos_fb_w = Vector4f::new(v[0], v[1], v[2], v[3]);
-                }
-            }
-            ParameterName::FB_WHEEL_VEL => {
-                let v = unsafe { cmd.data.vec4_f32 };
-                if v.iter().all(|x| x.is_finite() && *x >= 0.0) {
-                    self.wheel_vel_fb = Vector4f::new(v[0], v[1], v[2], v[3].min(crate::motion::params::controller_params::WHEEL_CURRENT_LIMIT_A));
                 }
             }
             _ => unreachable!(),
