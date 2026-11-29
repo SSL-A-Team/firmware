@@ -831,7 +831,7 @@ impl ControlContext {
             ParameterName::FB_WHEEL_VEL => {
                 let v = unsafe { cmd.data.vec4_f32 };
                 if v.iter().all(|x| x.is_finite() && *x >= 0.0) {
-                    self.wheel_vel_fb = Vector4f::new(v[0], v[1], v[2], v[3].min(6.3));
+                    self.wheel_vel_fb = Vector4f::new(v[0], v[1], v[2], v[3].min(crate::motion::params::controller_params::WHEEL_CURRENT_LIMIT_A));
                 }
             }
             _ => unreachable!(),
