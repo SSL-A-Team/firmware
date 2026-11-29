@@ -20,7 +20,7 @@ const REF_WHEEL_RADIUS_M: f32 = 0.032;
 const REF_MOTOR_KM_NM_PER_A: f32 = 0.0369;
 const REF_MOTOR_PEAK_CURRENT_A: f32 = 9.5;
 /// DF45M024053-A2 datasheet peak current.
-pub const MOTOR_PEAK_CURRENT_A: f32 = 7.0;
+const MOTOR_PEAK_CURRENT_A: f32 = 7.0;
 
 /// Peak current ratio (ours / reference).
 const PEAK_CURRENT_RATIO: f32 = MOTOR_PEAK_CURRENT_A / REF_MOTOR_PEAK_CURRENT_A;
@@ -29,16 +29,10 @@ const PEAK_CURRENT_RATIO: f32 = MOTOR_PEAK_CURRENT_A / REF_MOTOR_PEAK_CURRENT_A;
 const PEAK_ACCEL_RATIO: f32 = (MOTOR_PEAK_CURRENT_A * DEFAULT_PHYS_MOTOR_TORQUE_CONSTANT
     / (DEFAULT_PHYS_R * DEFAULT_PHYS_MASS))
     / (REF_MOTOR_PEAK_CURRENT_A * REF_MOTOR_KM_NM_PER_A / (REF_WHEEL_RADIUS_M * REF_MASS_KG));
-/// Wheel current per wheel speed that gives the same body velocity-loop bandwidth,
-/// m * r^2 / Km (ours / reference): a wheel speed error dv/r produces force
-/// Kp * Km / r^2 * dv against mass m.
-const VEL_LOOP_GAIN_RATIO: f32 = (DEFAULT_PHYS_MASS * DEFAULT_PHYS_R * DEFAULT_PHYS_R
-    / DEFAULT_PHYS_MOTOR_TORQUE_CONSTANT)
-    / (REF_MASS_KG * REF_WHEEL_RADIUS_M * REF_WHEEL_RADIUS_M / REF_MOTOR_KM_NM_PER_A);
 
-/// Wheel current limit (A): the reference clamps the motor current at 9.02 A, 95% of
-/// its motor's peak current; the same fraction of ours (6.65 A).
-pub const WHEEL_CURRENT_LIMIT_A: f32 = 9.02 / REF_MOTOR_PEAK_CURRENT_A * MOTOR_PEAK_CURRENT_A;
+// The wheel velocity loop (gain, anti-jitter) and wheel current limit (95% of motor
+// peak) are scaled the same way and compiled into the wheel motor firmware
+// (motor-controller/bin/wheel-torque/main.h).
 
 //////////////////////////////////
 //  trajectory tracking control  //
@@ -63,27 +57,6 @@ pub const POS_FB_XY: Vector3f = Vector3f::new(8.0, 2.0, 0.01);
 /// Radio-tunable as `POS_FB_W`.
 // Untuned starting point (POS_MAX was 2 on the previous controller).
 pub const POS_FB_W: Vector4f = Vector4f::new(8.0, 8.0, 0.01, 2.0);
-
-/// Wheel velocity loop on the motor controllers [KP (mA/(rad/s)), KI (mA/rad),
-/// ANTI_JITTER (rad/s), MAX_CURRENT (A)]. P-only (KI = 0).
-/// MAX_CURRENT caps the total (feed-forward + loop) wheel current on the motor; the
-/// motor's I2T budget keeps the long-term average at its continuous rating.
-/// Radio-tunable as `WHEEL_VEL_FB`; periodically re-sent to the motors.
-///
-/// Scaled from the reference speed loop (P only, 1.100 A/(rad/s), anti-jitter 5
-/// encoder counts = 1.364 rad/s):
-/// - KP for the same body velocity-loop bandwidth (VEL_LOOP_GAIN_RATIO): ~1034.
-/// - ANTI_JITTER for the same body speed (x reference / our wheel radius): ~1.45.
-/// - MAX_CURRENT = WHEEL_CURRENT_LIMIT_A.
-/// Our encoder is ~6x coarser (4000 vs 23040 counts/rev; the motor low-passes the
-/// speed at 100 Hz), so the same gain puts more quantization noise on the current
-/// (KP 400 measured ~0.28 A RMS above 20 Hz on robot 2).
-pub const WHEEL_VEL_FB: Vector4f = Vector4f::new(
-    1100.0 * VEL_LOOP_GAIN_RATIO,
-    0.0,
-    1.364 * REF_WHEEL_RADIUS_M / DEFAULT_PHYS_R,
-    WHEEL_CURRENT_LIMIT_A,
-);
 
 /// [ERROR_POS_LINEAR (m), ERROR_POS_ANGULAR (rad), ERROR_VEL_LINEAR (m/s), ERROR_VEL_ANGULAR (rad/s)]
 /// Trajectory-vs-estimate errors above which closed-loop tracking is considered
