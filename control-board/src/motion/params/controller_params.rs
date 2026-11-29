@@ -14,16 +14,15 @@ use ateam_controls::{Vector3f, Vector4f};
 
 /// [K (1/s), MAX (m/s), ANTI_JITTER (m)]: v_xy += clamp(K * pos_err_xy, MAX).
 /// Radio-tunable as `POS_FB_XY`.
-// MAX lowered from 2.0 m/s while bringing up (a 0.3 m vision jump otherwise
-// commands 2 m/s; see controls/analysis/feedback_sim.py).
-pub const POS_FB_XY: Vector3f = Vector3f::new(8.0, 0.3, 0.01);
+// Untuned starting point (MAX was 0.3 on the previous controller). With MAX / K =
+// 0.25 m the trajectory restart threshold is 25 cm.
+pub const POS_FB_XY: Vector3f = Vector3f::new(8.0, 2.0, 0.01);
 
 /// [POS_K (1/s), POS_MAX (rad/s), ANTI_JITTER (rad), VEL_K]:
 /// w += clamp(POS_K * theta_err, POS_MAX) + VEL_K * (w_traj - w_est).
 /// Radio-tunable as `POS_FB_W`.
-// POS_MAX lowered from 8 rad/s while bringing up. VEL_K = 2 (0.5 performed the
-// same once the motor commutation bug was fixed).
-pub const POS_FB_W: Vector4f = Vector4f::new(8.0, 2.0, 0.01, 2.0);
+// Untuned starting point (POS_MAX was 2 on the previous controller).
+pub const POS_FB_W: Vector4f = Vector4f::new(8.0, 8.0, 0.01, 2.0);
 
 /// Wheel velocity loop on the motor controllers [KP (mA/(rad/s)), KI (mA/rad),
 /// ANTI_JITTER (rad/s), MAX_CURRENT (A)]. P-only (KI = 0).
@@ -61,8 +60,9 @@ pub const MAX_CENTRIPETAL_ACC: f32 = 4.0;
 /// Encoder (wheel velocity response) model, per local axis [x, y]: first-order lag
 /// with gain K and time constant T * |u| + 1 ms. The local XY velocity command is
 /// pre-compensated by inverting this model (see encoder_model.rs).
-pub const ENC_MODEL_K: [f32; 2] = [0.95, 0.95];
-pub const ENC_MODEL_T: [f32; 2] = [0.095, 0.095];
+/// Untuned starting point.
+pub const ENC_MODEL_K: [f32; 2] = [1.0, 0.95];
+pub const ENC_MODEL_T: [f32; 2] = [0.05, 0.095];
 
 /// Maximum magnitude of the body-level velocity output [linear (m/s), angular (rad/s)].
 /// Clamped before conversion to wheel velocity setpoints.
