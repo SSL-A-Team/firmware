@@ -606,4 +606,13 @@ impl ControlContext {
     pub fn set_vision_seed_samples(&mut self, samples: usize) {
         bc::set_vision_seed_samples(&mut self.estimator, samples);
     }
+
+    /// Minimum capture-to-robot vision latency (us) the estimator assumes when
+    /// placing vision in its buffer (`DEFAULT_VISION_MIN_LATENCY_US` on the real
+    /// camera pipeline). Restarts the vision filter.
+    pub fn set_vision_min_latency_us(&mut self, latency_us: u64) {
+        let mut params = self.estimator.vision_filter.get_params();
+        params.min_latency_us = latency_us;
+        self.estimator.set_vision_filter_params(params);
+    }
 }
