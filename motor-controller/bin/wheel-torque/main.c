@@ -75,7 +75,7 @@ static bool current_limited = false;
 // static FixedPointS12F4_PiController_t vel_curvel_controller;
 
 // kP saturation point: MAX_CURR_WHEEL_TURNING / (v_body_m_s / WHEEL_RADIUS_M)
-//   = 6300 mA / (1.0 m/s / 0.030 m) = 6300 / 33.33 = 189.0 mA/(rad/s) saturates at 1.0 m/s body error
+//   = 6650 mA / (1.0 m/s / 0.030 m) = 6650 / 33.33 = 199.5 mA/(rad/s) saturates at 1.0 m/s body error
 // P-only wheel velocity loop (KI = 0, anti-jitter 1.5 rad/s). No integrator, so the four wheels hold no
 // state that can fight in the drive's null space at rest. Gains are writable from
 // the control board via CCM_PARAM_VEL_CONTROLLER_*.
@@ -423,8 +423,8 @@ static int16_t apply_current_limits(int16_t desired_current) {
     }
     desired_current = applied_current;
 
-    // enforce hard current limits based on wheel velocity. If wheel is not turning at all
-    // do not allow current above 90% of the max continuous rated current
+    // enforce hard current limits based on wheel velocity (MAX_CURR_WHEEL_BOOST while
+    // nearly stalled, MAX_CURR_WHEEL_TURNING otherwise)
     if (fabsf(response_packet.velocity_telemetry.wheel_vel_rads) < WHEEL_TURNING_VEL_THRESH_RADS) {
         if (desired_current > MAX_CURR_WHEEL_BOOST) {
             applied_current = (int16_t) MAX_CURR_WHEEL_BOOST;

@@ -56,14 +56,16 @@
 #define WHEEL_TURNING_VEL_THRESH_RADS 6.28f
 // 90% of rated continuous current in mA
 #define MAX_CURR_WHEEL_NOT_TURNING 2160
-// 90% of peak current in mA
-#define MAX_CURR_WHEEL_TURNING 6300
-// Short-term current allowed while the wheel is (nearly) stalled, to break static
-// friction. Bounded by the I2T budget below.
-#define MAX_CURR_WHEEL_BOOST 4000
-// I2T thermal budget above the continuous limit (MAX_CURR_WHEEL_NOT_TURNING), in A^2*s:
-// 1 s at MAX_CURR_WHEEL_BOOST. Once spent, current is limited to the continuous limit
-// at any speed until it recovers (~2.4 s at zero current).
+// DF45M024053-A2 peak current in mA
+#define DF45_PEAK_CURRENT_MA 7000
+// 95% of peak current in mA (the fraction of peak the reference drive design clamps at)
+#define MAX_CURR_WHEEL_TURNING (DF45_PEAK_CURRENT_MA * 95 / 100)
+// Current allowed while the wheel is (nearly) stalled: the same as turning (the
+// reference design has no speed-dependent limit). Bounded by the I2T budget below.
+#define MAX_CURR_WHEEL_BOOST MAX_CURR_WHEEL_TURNING
+// I2T thermal budget above the continuous limit (MAX_CURR_WHEEL_NOT_TURNING), in A^2*s
+// (1 s at 4 A; ~0.29 s at MAX_CURR_WHEEL_TURNING). Once spent, current is limited to
+// the continuous limit at any speed until it recovers (~2.4 s at zero current).
 #define CURRENT_I2T_BUDGET_A2S 11.3f
 // Allowable control autority by the wheel vel PID as a percentage of the commanded feedforward current
 #define MAX_VEL_CONTROL_AUTH 0.50f 
