@@ -1,7 +1,5 @@
 use crate::motion::params::controller_params::{
-    ENC_LAG_K, ENC_LAG_MODE, ENC_LAG_T_HORIZON, ENC_LAG_T_SLOPE, FF_ACCEL_LOOKAHEAD_S, TRAJ_RESET_ERROR_XY,
-    TRACKING_DIVERGENCE_RECOVERY_REST_TICKS,
-    TRACKING_DIVERGENCE_RECOVERY_REST_WHEEL_VEL,
+    TRACKING_DIVERGENCE_RECOVERY_REST_TICKS, TRACKING_DIVERGENCE_RECOVERY_REST_WHEEL_VEL,
 };
 use crate::motion::accel_trajectory::AccelTrajectory;
 use crate::motion::velocity_ramp::{VelocityFrame, VelocityRamp};
@@ -15,22 +13,14 @@ use ateam_controls::pivot_trajectory::PivotTrajectory;
 use ateam_controls::robot_model::{RobotModel, RobotPhysicalParams};
 use ateam_controls::trajectory::Trajectory;
 use ateam_controls::{
-    sqrtf, ControlsError, Vector3f, Vector4f, Vector6f, Vector8f,
+    sqrtf, z_rotation_mat, ControlsError, Vector2f, Vector3f, Vector4f, Vector6f, Vector8f,
 };
-use ateam_lib_stm32::model::{FirstOrderLag, FirstOrderLagParams};
 use core::f32::consts::PI;
-use embassy_time::{Duration, Instant};
-use libm::{fabsf, hypotf, remainderf};
+use embassy_time::Instant;
+use libm::{cosf, fabsf, hypotf, remainderf, sinf};
 use nalgebra::{SMatrix, SVector};
 
 pub(crate) const VISION_ACTIVE_TIMEOUT_S: f32 = 0.5;
-
-/// Fraction of the feasible acceleration planners may use (rest is feedback headroom).
-/// 0.9 with the identified efficiency (0.75): same time-to-target as 0.8 with the
-/// optimistic 0.85, with ~25% less tracking error.
-pub const FEASIBLE_ACCEL_MARGIN: f32 = 0.9;
-/// Floor for the planned linear acceleration (m/s^2) so a fully derated robot still moves.
-pub const MIN_PLANNED_ACCEL_LINEAR: f32 = 0.3;
 
 /// All trajectory types the firmware can track.
 ///
@@ -66,15 +56,13 @@ impl Trajectory for TrackedTrajectory {
     }
 }
 
-/// Body-frame setpoints produced by a maneuver each tick.
-/// `body_controller` applies friction compensation and wheel transforms.
+/// Setpoints produced by a maneuver each tick, in the robot (local) frame at the
+/// estimated heading. `body_controller` applies the rotation compensation, friction
+/// compensation, efficiency, encoder model and wheel transforms.
 #[derive(Copy, Clone, Default)]
 pub struct ManeuverSetpoints {
     pub body_vel: Vector3f,
     pub body_accel: Vector3f,
-    /// Part of `body_vel.z` that is yaw-rate (gyro) feedback. Kept out of the
-    /// friction compensation input, where it turned gyro noise into accel jitter.
-    pub rate_fb_w: f32,
 }
 
 impl ManeuverSetpoints {
@@ -82,7 +70,6 @@ impl ManeuverSetpoints {
         Self {
             body_vel: Vector3f::zeros(),
             body_accel: Vector3f::zeros(),
-            rate_fb_w: 0.0,
         }
     }
 }
@@ -103,7 +90,7 @@ pub enum TrackingDivergenceState {
 
 /// Controller infrastructure passed into each maneuver on every tick.
 ///
-/// Owns the KF/robot-model, trajectory state, PID, and encoder-lag model.
+/// Owns the KF/robot-model and trajectory state.
 /// Maneuvers borrow this via `&mut ControlContext` to call planning and
 /// tracking helpers.
 pub struct ControlContext {
@@ -115,13 +102,6 @@ pub struct ControlContext {
     pub pos_fb_w: Vector4f,
     /// Wheel velocity loop [KP, KI, ANTI_JITTER, MAX_CURRENT], forwarded to the motor controllers
     pub wheel_vel_fb: Vector4f,
-    /// Feed-forward wheel current limit (A)
-    pub wheel_ff_current_limit: f32,
-    /// Wheel slip feed-forward ((rad/s)/A, see controller_params::WHEEL_SLIP_COMP)
-    pub wheel_slip_comp: f32,
-    /// Effective per-wheel feed-forward current limits (A) after thermal derating;
-    /// set by the control task each tick from `WheelThermalBudget`.
-    pub wheel_ff_current_limits: Vector4f,
     /// Divergence thresholds: [ERROR_POS_LINEAR, ERROR_POS_ANGULAR, ERROR_VEL_LINEAR, ERROR_VEL_ANGULAR]
     pub tracking_divergence_thresh: Vector4f,
     /// Active trajectory. t=0 is always "now" (updated via tick each control tick).
@@ -132,7 +112,6 @@ pub struct ControlContext {
     /// state is not corrected toward the estimate, so it is excluded from
     /// divergence detection and not used to seed closed-loop tracking.
     pub trajectory_open_loop: bool,
-    pub enc_lag: FirstOrderLag<2>,
     pub dt: f32,
     /// Cached KF state estimate (global frame) — updated each tick before maneuver dispatch.
     pub state_estimate: Vector6f,
@@ -146,34 +125,17 @@ pub struct ControlContext {
     pub tracking_divergence_state: TrackingDivergenceState,
     /// Consecutive ticks the wheels have been near rest while recovering.
     pub tracking_recovery_at_rest_ticks: u32,
-    /// Vision state on the previous tick, to reset the trajectory when vision
-    /// comes (back) online and the estimate jumps to it.
-    last_vision_active: bool,
-    /// Low-passed yaw rate (rad/s) for the angular rate feedback (YAW_RATE_FB_LPF_HZ).
-    yaw_rate_fb: f32,
-    yaw_rate_fb_alpha: f32,
+    /// Previous tick's reference XY position (global), checked against the estimate
+    /// for the trajectory restart.
+    last_ref_pos_xy: Option<Vector2f>,
+    /// Previous tick's reference angular velocity, for the numeric-difference
+    /// angular acceleration.
+    last_ref_vel_w: Option<f32>,
 }
 
 impl ControlContext {
     pub fn new(dt: f32) -> Self {
         use crate::motion::params::controller_params;
-
-        let enc_lag = FirstOrderLag::new_from_horizon(
-            FirstOrderLagParams {
-                k: SVector::<f32, 2>::new(ENC_LAG_K[0], ENC_LAG_K[1]),
-                t_slope: SVector::<f32, 2>::new(ENC_LAG_T_SLOPE[0], ENC_LAG_T_SLOPE[1]),
-            },
-            None,
-            Duration::from_micros((dt * 1e6) as u64),
-            ENC_LAG_T_HORIZON,
-        );
-
-        defmt::info!(
-            "enc lag: n_steps={}, cmd amplification @ 1 m/s: {}x, @ 5 m/s: {}x",
-            enc_lag.n_steps(),
-            enc_lag.cmd_amplification(1.0, 0),
-            enc_lag.cmd_amplification(5.0, 0),
-        );
 
         Self {
             robot_model: RobotModel::new(RobotPhysicalParams::default())
@@ -182,26 +144,18 @@ impl ControlContext {
             pos_fb_xy: controller_params::POS_FB_XY,
             pos_fb_w: controller_params::POS_FB_W,
             wheel_vel_fb: controller_params::WHEEL_VEL_FB,
-            wheel_ff_current_limit: controller_params::WHEEL_FF_CURRENT_LIMIT_A,
-            wheel_slip_comp: controller_params::WHEEL_SLIP_COMP,
-            wheel_ff_current_limits: Vector4f::repeat(controller_params::WHEEL_FF_CURRENT_LIMIT_A),
             tracking_divergence_thresh: controller_params::TRACKING_DIVERGENCE_THRESHOLD,
             trajectory: None,
             prev_cmd: None,
             trajectory_open_loop: false,
-            enc_lag,
             dt,
             state_estimate: Vector6f::zeros(),
             state_estimate_vel_local: Vector3f::zeros(),
             imu_input: Vector3f::zeros(),
             tracking_divergence_state: TrackingDivergenceState::Normal,
             tracking_recovery_at_rest_ticks: 0,
-            last_vision_active: false,
-            yaw_rate_fb: 0.0,
-            yaw_rate_fb_alpha: {
-                let tau = 1.0 / (2.0 * PI * controller_params::YAW_RATE_FB_LPF_HZ);
-                dt / (tau + dt)
-            },
+            last_ref_pos_xy: None,
+            last_ref_vel_w: None,
         }
     }
 
@@ -221,17 +175,20 @@ impl ControlContext {
         self.trajectory = None;
         self.prev_cmd = None;
         self.trajectory_open_loop = false;
-        self.enc_lag.reset();
+        self.last_ref_pos_xy = None;
+        self.last_ref_vel_w = None;
         self.tracking_divergence_state = TrackingDivergenceState::Normal;
         self.tracking_recovery_at_rest_ticks = 0;
     }
 
-    /// Clear trajectory and command history without touching the PID or KF,
-    /// so the next tracking maneuver replans from the current state estimate.
+    /// Clear trajectory, command history and the previous reference without
+    /// touching the KF, so the next maneuver replans from the current state estimate.
     pub fn reset_trajectory(&mut self) {
         self.trajectory = None;
         self.prev_cmd = None;
         self.trajectory_open_loop = false;
+        self.last_ref_pos_xy = None;
+        self.last_ref_vel_w = None;
     }
 
     /// Run KF vision handling, measurement construction, and state update.
@@ -285,25 +242,7 @@ impl ControlContext {
         self.state_estimate_vel_local = self.state_estimator.get_vel_local();
         self.imu_input = self.state_estimator.get_imu_input();
 
-        // When vision comes online the estimate jumps
-        // to it, so restart the trajectory from the new estimate instead of tracking
-        // the jump.
-        self.yaw_rate_fb += (self.state_estimate[5] - self.yaw_rate_fb) * self.yaw_rate_fb_alpha;
-
-        let vision_active = self.state_estimator.vision_active();
-        if vision_active && !self.last_vision_active {
-            self.reset_trajectory();
-        }
-        self.last_vision_active = vision_active;
-
         Ok(state_prediction)
-    }
-
-    /// Heading used to rotate the global commanded velocity/accel into the local
-    /// frame for the wheel outputs: the estimate advanced by half a control
-    /// period, compensating the rotation during the period.
-    pub fn output_heading(&self) -> f32 {
-        self.state_estimate.z + self.state_estimate[5] * self.dt * 0.5
     }
 
     // -----------------------------------------------------------------------
@@ -373,91 +312,64 @@ impl ControlContext {
         }
     }
 
-    /// Plan or continue a trajectory, run PID+FF tracking, advance the
-    /// trajectory by `dt`, and return body-frame setpoints.
+    /// Plan or continue a trajectory, run feedback + feed-forward tracking, advance
+    /// the trajectory by `dt`, and return local-frame setpoints.
     ///
     /// # Replan decision
     /// A new trajectory is produced by calling `make_traj(seed)` when:
     /// - there is no existing trajectory, OR
-    /// - `cmd` differs from the last stored command.
-    ///
-    /// Tracking error does **not** trigger a replan: a large unexpected error
-    /// (e.g. a collision) is handled by the divergence-recovery state machine,
-    /// which brakes and then resets (clearing the trajectory).
+    /// - `cmd` differs from the last stored command, OR
+    /// - with vision, the previous reference's XY position is further than
+    ///   POS_FB_XY MAX / K from the estimate (the trajectory restarts from the
+    ///   estimate rather than being chased with saturated feedback).
     ///
     /// # Seed selection
     /// - An existing closed-loop trajectory → seed from its current `sample()`
-    ///   state (continuous handoff). Snapping to `state_estimate` would mask
-    ///   divergence from the recovery state machine.
-    /// - No trajectory, or an open-loop one → seed from `state_estimate`
-    ///   (snap to reality; open-loop state was never corrected).
+    ///   state (continuous handoff).
+    /// - No trajectory, or an open-loop one → seed from `state_estimate`.
+    ///
+    /// # Reference
+    /// Position and velocity are the trajectory sample; the XY acceleration is the
+    /// trajectory's acceleration at the sample, the angular acceleration the
+    /// difference to the previous tick's reference angular velocity, clamped to
+    /// `max_accel_angular`.
     pub fn run_traj_track<F>(
         &mut self,
         cmd: ManeuverCommand,
+        max_accel_angular: f32,
         make_traj: F,
     ) -> Result<ManeuverSetpoints, ControlsError>
     where
         F: FnOnce(Vector6f) -> Result<TrackedTrajectory, ControlsError>,
     {
-        // Existing closed-loop trajectory → continuous seed from its current state
-        // (before this tick's advance), even if the tracking error is high. Never
-        // snap to the estimate here: doing so would zero the tracking error and
-        // prevent the divergence-recovery state machine from ever detecting a
-        // collision.
-        // Restart the trajectory from the estimate when the XY tracking error gets
-        // large, rather than chasing a trajectory the
-        // robot cannot follow. See TRAJ_RESET_ERROR_XY.
-        if !self.trajectory_open_loop && self.xy_feedback_saturated() {
-            self.trajectory = None;
-        }
+        self.restart_if_xy_error_large();
         let seed_from_traj = !self.trajectory_open_loop;
         self.plan_if_needed(cmd, seed_from_traj, make_traj)?;
         self.trajectory_open_loop = false;
 
+        let dt = self.dt;
         let traj = self
             .trajectory
-            .as_ref()
+            .as_mut()
             .ok_or(ControlsError::InvalidInput)?;
-        let (traj_state, mut traj_accel) = traj.sample();
-
-        // Advance the trajectory's internal clock by dt.
+        let (traj_state, traj_accel) = traj.sample();
         // After this, traj.sample() returns the state at the start of the next tick.
-        let dt = self.dt;
-        if let Some(traj) = &mut self.trajectory {
-            traj.tick(dt);
-            if let TrackedTrajectory::BangBang(t) = traj {
-                // Feed-forward acceleration as the mean over a short lookahead of the
-                // current trajectory. Replanning every tick toward a slowly moving
-                // target makes a time-optimal profile brake and re-accelerate at full
-                // acceleration on alternate ticks; its instantaneous acceleration then
-                // chatters at +/- the limit while the mean is the small acceleration
-                // actually needed. Generalizes the one-step mean used for orientation.
-                // XY only: averaging the angular profile this long blurred real
-                // rotations (heading tracking 0.8 -> 2.7 deg on 90 deg moves); small
-                // heading-target changes are already low-passed (OrientTargetLag).
-                let mut lookahead = *t;
-                lookahead.tick(FF_ACCEL_LOOKAHEAD_S - dt);
-                let v_end = lookahead.sample().0;
-                traj_accel.x = (v_end[3] - traj_state[3]) / FF_ACCEL_LOOKAHEAD_S;
-                traj_accel.y = (v_end[4] - traj_state[4]) / FF_ACCEL_LOOKAHEAD_S;
-                traj_accel.z = (t.sample().0[5] - traj_state[5]) / dt;
-            } else {
-                // Angular acceleration as the mean over
-                // the step, so segment switches don't produce full-scale spikes.
-                traj_accel.z = (traj.sample().0[5] - traj_state[5]) / dt;
-            }
-        }
+        traj.tick(dt);
 
-        self.calc_tracking_setpoints(traj_state, traj_accel)
+        let accel_w = self.reference_accel_w(traj_state[5], max_accel_angular);
+        self.set_reference(&traj_state);
+        let traj_accel = Vector3f::new(traj_accel.x, traj_accel.y, accel_w);
+        Ok(self.calc_tracking_setpoints(traj_state, traj_accel))
     }
 
     /// Plan or continue a trajectory and drive it open loop: the setpoints are
-    /// the trajectory's own velocity and acceleration, with no position feedback.
+    /// the trajectory's own velocity and acceleration, with no feedback, turned
+    /// into the local frame at the estimated heading.
     ///
-    /// Replans under the same rule as `run_traj_track`, seeded from the current
-    /// trajectory state if one exists (open or closed loop), else the estimate.
-    /// Accel trajectories get the state-estimate heading each tick, so
-    /// `AccelFrame::Body` commands follow the robot's estimated frame.
+    /// Replans under the same rule as `run_traj_track` (without the XY restart),
+    /// seeded from the current trajectory state if one exists (open or closed
+    /// loop), else the estimate. Accel trajectories get the state-estimate heading
+    /// each tick, so `AccelFrame::Body` commands follow the robot's estimated frame.
     pub fn run_traj_open_loop<F>(
         &mut self,
         cmd: ManeuverCommand,
@@ -466,33 +378,24 @@ impl ControlContext {
     where
         F: FnOnce(Vector6f) -> Result<TrackedTrajectory, ControlsError>,
     {
-        self.plan_if_needed(cmd, true, make_traj)?;
-        self.trajectory_open_loop = true;
-
-        let heading = self.state_estimate.z;
-        let traj = self
-            .trajectory
-            .as_mut()
-            .ok_or(ControlsError::InvalidInput)?;
-        match traj {
-            TrackedTrajectory::Accel(t) => t.set_body_heading(heading),
-            TrackedTrajectory::VelocityRamp(t) => t.set_body_heading(heading),
-            _ => {}
-        }
-        let (traj_state, traj_accel) = traj.sample();
-        traj.tick(self.dt);
-
+        let (traj_state, traj_accel) = self.advance_open_loop(cmd, make_traj)?;
+        self.set_reference(&traj_state);
+        let to_local = z_rotation_mat(-self.state_estimate.z);
+        let traj_vel: Vector3f = traj_state.fixed_rows::<3>(3).into();
         Ok(ManeuverSetpoints {
-            body_vel: traj_state.fixed_rows::<3>(3).into(),
-            body_accel: traj_accel,
-            rate_fb_w: 0.0,
+            body_vel: to_local * traj_vel,
+            body_accel: to_local * traj_accel,
         })
     }
 
     /// Velocity maneuvers: ramp toward `target` (in `frame`) at
-    /// `max_accel_linear` / `max_accel_angular` and
-    /// output the ramp's velocity and acceleration. No position feedback: only P
-    /// on the angular rate error (`POS_FB_W` VEL_K).
+    /// `max_accel_linear` / `max_accel_angular`. XY outputs the ramp's velocity and
+    /// acceleration (local frame) with no feedback. W outputs the ramp's angular
+    /// velocity plus P on the angular rate error (`POS_FB_W` VEL_K); its
+    /// acceleration is the difference to the previous tick's reference angular
+    /// velocity, clamped to `max_accel_angular`. With vision, the ramp restarts
+    /// from the estimate (position and velocity) when its integrated XY position is
+    /// further than POS_FB_XY MAX / K from the estimate.
     pub fn run_vel_track(
         &mut self,
         cmd: ManeuverCommand,
@@ -511,39 +414,95 @@ impl ControlContext {
         }
         target.z = target.z.clamp(-max_vel_angular, max_vel_angular);
 
-        // No capability cap here (unlike position tracking): without position
-        // feedback nothing chases a ramp the robot can't follow, and the output
-        // stage's friction-first saturation keeps the acceleration direction, so the
-        // robot simply accelerates as hard as the wheels allow.
+        self.restart_if_xy_error_large();
         let heading = self.state_estimate.z;
         let dt = self.dt;
-        let accel_linear = max_accel_linear;
         let make = |seed: Vector6f| {
             Ok(TrackedTrajectory::VelocityRamp(VelocityRamp::new(
                 seed,
                 heading,
                 frame,
                 target,
-                accel_linear,
+                max_accel_linear,
                 max_accel_angular,
                 dt,
             )))
         };
-        let mut setpoints = self.run_traj_open_loop(cmd, make)?;
+        let (traj_state, traj_accel) = self.advance_open_loop(cmd, make)?;
+
+        let accel_w = self.reference_accel_w(traj_state[5], max_accel_angular);
+        self.set_reference(&traj_state);
+
+        let to_local = z_rotation_mat(-heading);
+        let traj_vel: Vector3f = traj_state.fixed_rows::<3>(3).into();
+        let mut vel = to_local * traj_vel;
+        let mut accel = to_local * traj_accel;
         let k_vel_w = self.pos_fb_w[3];
-        let rate_fb_w = (setpoints.body_vel.z - self.yaw_rate_fb) * k_vel_w;
-        setpoints.body_vel.z += rate_fb_w;
-        setpoints.rate_fb_w = rate_fb_w;
-        Ok(setpoints)
+        vel.z = traj_vel.z + (traj_vel.z - self.state_estimate[5]) * k_vel_w;
+        accel.z = accel_w;
+        Ok(ManeuverSetpoints { body_vel: vel, body_accel: accel })
     }
 
-    fn xy_feedback_saturated(&self) -> bool {
-        let Some(traj) = self.trajectory.as_ref() else {
-            return false;
+    /// Plan if needed (seeded from the current trajectory state when one exists),
+    /// mark the trajectory open loop, sample it and advance it by `dt`. Returns
+    /// the global sample.
+    fn advance_open_loop<F>(
+        &mut self,
+        cmd: ManeuverCommand,
+        make_traj: F,
+    ) -> Result<(Vector6f, Vector3f), ControlsError>
+    where
+        F: FnOnce(Vector6f) -> Result<TrackedTrajectory, ControlsError>,
+    {
+        self.plan_if_needed(cmd, true, make_traj)?;
+        self.trajectory_open_loop = true;
+
+        let heading = self.state_estimate.z;
+        let traj = self
+            .trajectory
+            .as_mut()
+            .ok_or(ControlsError::InvalidInput)?;
+        match traj {
+            TrackedTrajectory::Accel(t) => t.set_body_heading(heading),
+            TrackedTrajectory::VelocityRamp(t) => t.set_body_heading(heading),
+            _ => {}
+        }
+        let sample = traj.sample();
+        traj.tick(self.dt);
+        Ok(sample)
+    }
+
+    /// With vision, drop the trajectory (so it is replanned from the estimate) when
+    /// the previous reference's XY position is further than where the XY position
+    /// feedback saturates (POS_FB_XY MAX / K) from the estimate.
+    fn restart_if_xy_error_large(&mut self) {
+        if !self.state_estimator.vision_active() {
+            return;
+        }
+        let Some(ref_xy) = self.last_ref_pos_xy else {
+            return;
         };
-        let traj_pos = traj.sample().0;
-        hypotf(traj_pos.x - self.state_estimate.x, traj_pos.y - self.state_estimate.y)
-            > TRAJ_RESET_ERROR_XY
+        let err = hypotf(ref_xy.x - self.state_estimate.x, ref_xy.y - self.state_estimate.y);
+        let [k_xy, max_xy] = [self.pos_fb_xy[0], self.pos_fb_xy[1]];
+        if err > max_xy / k_xy {
+            self.trajectory = None;
+        }
+    }
+
+    /// Reference angular acceleration: difference of the reference angular velocity
+    /// to the previous tick's, clamped to `max_accel_angular` (0 without a previous
+    /// reference).
+    fn reference_accel_w(&self, vel_w: f32, max_accel_angular: f32) -> f32 {
+        let max = fabsf(max_accel_angular);
+        match self.last_ref_vel_w {
+            Some(last) => ((vel_w - last) / self.dt).clamp(-max, max),
+            None => 0.0,
+        }
+    }
+
+    fn set_reference(&mut self, traj_state: &Vector6f) {
+        self.last_ref_pos_xy = Some(Vector2f::new(traj_state[0], traj_state[1]));
+        self.last_ref_vel_w = Some(traj_state[5]);
     }
 
     /// Replan when there is no trajectory or `cmd` changed. The seed is the
@@ -582,117 +541,58 @@ impl ControlContext {
     // Private helpers
     // -----------------------------------------------------------------------
 
-    /// Largest linear acceleration (m/s^2) the output stage can deliver along the
-    /// local direction `dir_local` while already moving that way: the same
-    /// friction-first fit as `BodyController` (full Coulomb compensation, then the
-    /// largest acceleration that keeps every wheel within its thermally derated
-    /// feed-forward current limit). Strongly direction dependent on an omni robot
-    /// (robot 2: ~2.6 m/s^2 forward vs ~1.1 m/s^2 sideways at 3.5 A).
-    pub fn feasible_linear_accel(&self, dir_local: SVector<f32, 2>) -> f32 {
-        let n = dir_local.norm();
-        if n < 1e-6 {
-            return f32::INFINITY;
-        }
-        let u = Vector3f::new(dir_local.x / n, dir_local.y / n, 0.0);
-        let m = &self.robot_model;
-        let to_currents = |a: Vector3f| m.torques_to_currents(m.transform_accel2wheel_local() * a);
-        let i_fric = to_currents(m.feedforward_local_accel(u * 0.5, Vector3f::zeros()));
-        let i_unit = to_currents(m.feedforward_local_accel(Vector3f::zeros(), u));
-        let limits = self.wheel_ff_current_limits;
-        let mut s = f32::INFINITY;
-        for i in 0..4 {
-            if fabsf(i_unit[i]) < 1e-6 {
-                continue;
-            }
-            let headroom = if i_unit[i] > 0.0 {
-                limits[i] - i_fric[i]
-            } else {
-                limits[i] + i_fric[i]
-            };
-            s = s.min(headroom / fabsf(i_unit[i]));
-        }
-        s.max(0.0)
-    }
+    /// Feedback + feed-forward tracking in the local frame from the trajectory
+    /// reference (global position/velocity/acceleration) and the state estimate.
+    ///
+    /// XY: the reference velocity and acceleration are turned into the local frame
+    /// at the reference heading, then rotated by the heading error (reference minus
+    /// estimate). The position error gets P (magnitude-clamped), scaled by the
+    /// anti-jitter ramp, turned into the local frame at the estimated heading and
+    /// added to the velocity; the acceleration is scaled by the same ramp.
+    /// W: P on the orientation error (clamped) plus P on the angular velocity error
+    /// against the estimate, both scaled by the orientation anti-jitter ramp and
+    /// added to the reference angular velocity; the acceleration is scaled by the
+    /// same ramp.
+    fn calc_tracking_setpoints(&self, traj_state: Vector6f, traj_accel: Vector3f) -> ManeuverSetpoints {
+        let est = self.state_estimate;
+        let heading = est.z;
+        let traj_heading = traj_state[2];
 
-    /// Feasible linear acceleration for a straight move by `delta_xy` (global) while
-    /// the heading turns from `heading_from` to `heading_to`: the minimum of
-    /// `feasible_linear_accel` over headings sampled along the turn.
-    pub fn feasible_linear_accel_for_move(
-        &self,
-        delta_xy: SVector<f32, 2>,
-        heading_from: f32,
-        heading_to: f32,
-    ) -> f32 {
-        const SAMPLES: usize = 5;
-        let turn = remainderf(heading_to - heading_from, 2.0 * PI);
-        let mut a = f32::INFINITY;
-        for k in 0..SAMPLES {
-            let h = heading_from + turn * (k as f32) / ((SAMPLES - 1) as f32);
-            let (sn, cs) = (libm::sinf(h), libm::cosf(h));
-            let local = SVector::<f32, 2>::new(
-                cs * delta_xy.x + sn * delta_xy.y,
-                -sn * delta_xy.x + cs * delta_xy.y,
-            );
-            a = a.min(self.feasible_linear_accel(local));
-        }
-        a
-    }
+        // XY
+        let to_traj_local = z_rotation_mat(-traj_heading);
+        let traj_vel_local = to_traj_local * Vector3f::new(traj_state[3], traj_state[4], 0.0);
+        let traj_acc_local = to_traj_local * Vector3f::new(traj_accel.x, traj_accel.y, 0.0);
+        let heading_err_rot = rotate2(traj_heading - heading);
+        let mut vel_xy = heading_err_rot * Vector2f::new(traj_vel_local.x, traj_vel_local.y);
+        let mut acc_xy = heading_err_rot * Vector2f::new(traj_acc_local.x, traj_acc_local.y);
 
-    /// PID+FF trajectory tracking: compute body-frame setpoints from the
-    /// trajectory's current position/velocity/acceleration sample.
-    fn calc_tracking_setpoints(
-        &mut self,
-        traj_state: Vector6f,
-        traj_accel: Vector3f,
-    ) -> Result<ManeuverSetpoints, ControlsError> {
-        // Trajectory tracking in the global frame. Position
-        // error feeds the velocity setpoint; the acceleration output is the
-        // trajectory feed-forward only. Both fade to zero inside the
-        // anti-jitter thresholds so the outputs are exactly zero at rest.
-        let state_estimate = self.state_estimate;
-        let pos_estimate: Vector3f = state_estimate.fixed_rows::<3>(0).into();
-        let traj_pos: Vector3f = traj_state.fixed_rows::<3>(0).into();
-        let traj_vel: Vector3f = traj_state.fixed_rows::<3>(3).into();
-
-        // XY: P on position, clamped in magnitude, then anti-jitter scaled.
         let [k_xy, max_xy, aj_xy] = [self.pos_fb_xy[0], self.pos_fb_xy[1], self.pos_fb_xy[2]];
-        let err_x = traj_pos.x - pos_estimate.x;
-        let err_y = traj_pos.y - pos_estimate.y;
-        let err_xy = hypotf(err_x, err_y);
-        let mut fb_x = err_x * k_xy;
-        let mut fb_y = err_y * k_xy;
-        let fb_xy = hypotf(fb_x, fb_y);
-        if fb_xy > max_xy && fb_xy > 0.0 {
-            fb_x *= max_xy / fb_xy;
-            fb_y *= max_xy / fb_xy;
+        let err_x = traj_state[0] - est.x;
+        let err_y = traj_state[1] - est.y;
+        let mut ctrl = Vector2f::new(err_x * k_xy, err_y * k_xy);
+        let ctrl_norm = ctrl.norm();
+        if ctrl_norm > max_xy {
+            ctrl *= max_xy / ctrl_norm;
         }
-        let scale_xy = anti_jitter_scale(err_xy, aj_xy);
+        let scale_xy = anti_jitter_scale(hypotf(err_x, err_y), aj_xy);
+        ctrl *= scale_xy;
+        vel_xy += rotate2(-heading) * ctrl;
+        acc_xy *= scale_xy;
 
-        // W: P on orientation (clamped) plus P on angular velocity, anti-jitter
-        // scaled by the orientation error.
+        // W
         let [k_w, max_w, aj_w, k_vel_w] =
             [self.pos_fb_w[0], self.pos_fb_w[1], self.pos_fb_w[2], self.pos_fb_w[3]];
-        let err_w = remainderf(traj_pos.z - pos_estimate.z, 2.0 * PI);
-        let pos_fb_w = (err_w * k_w).clamp(-max_w, max_w);
-        let vel_fb_w = (traj_vel.z - self.yaw_rate_fb) * k_vel_w;
-        let scale_w = anti_jitter_scale(fabsf(err_w), aj_w);
+        let orient_err = remainderf(traj_heading - heading, 2.0 * PI);
+        let pos_ctrl_w = (orient_err * k_w).clamp(-max_w, max_w);
+        let scale_w = anti_jitter_scale(fabsf(orient_err), aj_w);
+        let ang_vel_err = traj_state[5] - est[5];
+        let vel_w = traj_state[5] + (pos_ctrl_w + ang_vel_err * k_vel_w) * scale_w;
+        let acc_w = traj_accel.z * scale_w;
 
-        let vel_out = Vector3f::new(
-            traj_vel.x + fb_x * scale_xy,
-            traj_vel.y + fb_y * scale_xy,
-            traj_vel.z + (pos_fb_w + vel_fb_w) * scale_w,
-        );
-        let accel_out = Vector3f::new(
-            traj_accel.x * scale_xy,
-            traj_accel.y * scale_xy,
-            traj_accel.z * scale_w,
-        );
-
-        Ok(ManeuverSetpoints {
-            body_vel: vel_out,
-            body_accel: accel_out,
-            rate_fb_w: vel_fb_w * scale_w,
-        })
+        ManeuverSetpoints {
+            body_vel: Vector3f::new(vel_xy.x, vel_xy.y, vel_w),
+            body_accel: Vector3f::new(acc_xy.x, acc_xy.y, acc_w),
+        }
     }
 
     fn tracking_error_exceeded(&self) -> bool {
@@ -736,8 +636,6 @@ impl ControlContext {
             ParameterName::FB_POS_LINEAR => Some(ParameterDataFormat::VEC3_F32),
             ParameterName::FB_POS_ANGULAR => Some(ParameterDataFormat::VEC4_F32),
             ParameterName::FB_WHEEL_VEL => Some(ParameterDataFormat::VEC4_F32),
-            ParameterName::FF_WHEEL_CURRENT_LIMIT => Some(ParameterDataFormat::F32),
-            ParameterName::FF_WHEEL_SLIP_COMP => Some(ParameterDataFormat::F32),
             ParameterName::VISION_SEED_SAMPLES => Some(ParameterDataFormat::F32),
             _ => None,
         }
@@ -798,12 +696,6 @@ impl ControlContext {
             }
             ParameterName::FB_WHEEL_VEL => {
                 reply.data.vec4_f32 = self.wheel_vel_fb.into();
-            }
-            ParameterName::FF_WHEEL_CURRENT_LIMIT => {
-                reply.data.f32_ = self.wheel_ff_current_limit;
-            }
-            ParameterName::FF_WHEEL_SLIP_COMP => {
-                reply.data.f32_ = self.wheel_slip_comp;
             }
             _ => unreachable!(),
         }
@@ -942,18 +834,6 @@ impl ControlContext {
                     self.wheel_vel_fb = Vector4f::new(v[0], v[1], v[2], v[3].min(6.3));
                 }
             }
-            ParameterName::FF_WHEEL_CURRENT_LIMIT => {
-                let v = unsafe { cmd.data.f32_ };
-                if v.is_finite() && v >= 0.0 {
-                    self.wheel_ff_current_limit = v;
-                }
-            }
-            ParameterName::FF_WHEEL_SLIP_COMP => {
-                let v = unsafe { cmd.data.f32_ };
-                if v.is_finite() && (0.0..=3.0).contains(&v) {
-                    self.wheel_slip_comp = v;
-                }
-            }
             _ => unreachable!(),
         }
     }
@@ -967,4 +847,10 @@ fn anti_jitter_scale(err_abs: f32, thresh: f32) -> f32 {
     } else {
         (err_abs / thresh).clamp(0.0, 1.0)
     }
+}
+
+/// 2D rotation by `angle` (counter-clockwise).
+fn rotate2(angle: f32) -> SMatrix<f32, 2, 2> {
+    let (s, c) = (sinf(angle), cosf(angle));
+    SMatrix::<f32, 2, 2>::new(c, -s, s, c)
 }

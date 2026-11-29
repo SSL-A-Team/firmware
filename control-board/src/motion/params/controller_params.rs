@@ -1,14 +1,16 @@
 use ateam_controls::{Vector3f, Vector4f};
-use embassy_time::Duration;
 
 //////////////////////////////////
 //  trajectory tracking control  //
 //////////////////////////////////
 
-// Trajectory tracking feedback. Position error is fed into the velocity setpoint (the
-// wheel velocity loops do the correcting); the wheel torque path carries only the
-// trajectory acceleration feed-forward. Inside the anti-jitter threshold both the
-// feedback and the acceleration feed-forward are scaled linearly to zero.
+// Trajectory tracking feedback, computed in the robot (local) frame. Position error is
+// fed into the velocity setpoint (the wheel velocity loops do the correcting); the
+// wheel torque path carries the trajectory acceleration feed-forward plus friction
+// compensation for the commanded velocity. Inside the anti-jitter threshold both the
+// feedback and the acceleration feed-forward are scaled linearly to zero. With vision,
+// the trajectory restarts from the estimate when the XY error exceeds MAX / K (where
+// the XY position feedback saturates).
 
 /// [K (1/s), MAX (m/s), ANTI_JITTER (m)]: v_xy += clamp(K * pos_err_xy, MAX).
 /// Radio-tunable as `POS_FB_XY`.
@@ -38,30 +40,8 @@ pub const POS_FB_W: Vector4f = Vector4f::new(8.0, 2.0, 0.01, 2.0);
 /// tracking 7.8 -> 5.3 mm / 0.80 -> 0.58 deg RMS and heading holds without stiction
 /// stalls; 600 only added current noise. >20 Hz current noise ~0.28 A RMS (encoder
 /// speed quantization x KP), thermally negligible.
-/// MAX_CURRENT 4.0 A: 0.5 A of loop authority above the feed-forward limit; 4.5 A
-/// mostly added wheel slip.
+/// MAX_CURRENT 4.0 A; 4.5 A mostly added wheel slip.
 pub const WHEEL_VEL_FB: Vector4f = Vector4f::new(400.0, 0.0, 1.5, 4.0);
-
-/// Maximum feed-forward wheel current (A). The body acceleration output is
-/// scaled uniformly so no wheel's feed-forward current exceeds this. Radio-tunable
-/// as `WHEEL_FF_CURRENT_LIMIT`.
-// DF45M024053-A2: 2.36 A rated, 7 A peak; the wheel firmware clamps at 6.3 A and
-// enforces I2T, and wheel_thermal.rs derates the feed-forward first on sustained use.
-// Robot 2, 0.2 m position moves at 3 m/s^2 (wheel velocity loop on): 2.7 A ->
-// 3.5 A cut time-to-target forward 0.83-1.35 -> 0.70-0.79 s, sideways 1.16-1.22 ->
-// 0.88-0.92 s, diagonal ~1.4 -> ~1.1 s. Above ~3.5 A per wheel the encoders show
-// growing slip (null-space residual p95 0.15 -> 0.30 m/s at 4 A) for little gain.
-pub const WHEEL_FF_CURRENT_LIMIT_A: f32 = 3.5;
-
-/// Wheel slip feed-forward ((rad/s)/A): each wheel's velocity setpoint is raised by
-/// this times the linear (force, not torque) part of its feed-forward current. Radio-tunable as `WHEEL_SLIP_COMP`.
-// Robot 2 on carpet: wheel speed exceeds the vision/KF body speed by ~1.1 rad/s at
-// 1 A, 1.6 at 2 A, 2.4 at 3.2 A (both signs). Without compensation the body lagged
-// 13-20 mm behind 0.2 m trajectories (error ~ slip / POS_FB_XY K). 0.2 m moves:
-// 0 -> 1.2 cut XY track RMS forward 10 -> 7 mm, sideways 13.8 -> 7.1 mm, replan
-// test 9.4 -> 6.5 mm, and arrival 0.05-0.1 s sooner; 1.6 was similar. Rotation:
-// excess wheel speed ~0 at any current (fit -0.1), so torque current is excluded.
-pub const WHEEL_SLIP_COMP: f32 = 1.2;
 
 /// [ERROR_POS_LINEAR (m), ERROR_POS_ANGULAR (rad), ERROR_VEL_LINEAR (m/s), ERROR_VEL_ANGULAR (rad/s)]
 /// Trajectory-vs-estimate errors above which closed-loop tracking is considered
@@ -73,43 +53,16 @@ pub const TRACKING_DIVERGENCE_THRESHOLD: Vector4f = Vector4f::new(1.0, 1.57, 5.0
 /// (0.5 A per 1 ms control tick).
 pub const WHEEL_CURRENT_SLOPE_LIMIT_A_PER_S: f32 = 500.0;
 
-/// Low-pass cutoff (Hz) on the commanded velocity fed to the friction model only.
-/// The Coulomb ramp (ateam_controls FRICTION_*_RAMP) is a steep gain on that velocity,
-/// which contains gyro/position feedback noise; unfiltered it put ~0.1 A of 8-60 Hz ripple
-/// on the wheel current targets.
-pub const FRICTION_VEL_LPF_HZ: f32 = 15.0;
+/// Maximum centripetal acceleration (m/s^2) for position moves: the angular
+/// trajectory's velocity limit is min(MAX_CENTRIPETAL_ACC / |v_xy|, max angular
+/// velocity), with v_xy the trajectory's linear velocity, re-evaluated every tick.
+pub const MAX_CENTRIPETAL_ACC: f32 = 4.0;
 
-/// First-order low-pass corner (Hz) on the measured yaw rate used by the angular
-/// rate feedback (`POS_FB_W` VEL_K). The yaw-rate estimate is close to raw gyro
-/// and carries ~0.02-0.03 rad/s of 8-60 Hz content while driving (sensor/roller
-/// vibration plus a lightly damped ~15 Hz rate-loop mode); with VEL_K = 2 it went
-/// doubled into the angular command, the wheel velocity setpoints (x2.7) and the
-/// angular friction compensation.
-/// Robot 2, 1 kHz captures driving +/-0.15 m at 0.3 m/s: 40 Hz cuts the wheel
-/// velocity setpoint content to 0.081 (8-20 Hz) / 0.040 (>20 Hz) rad/s from 0.115 /
-/// 0.067 with unchanged hold damping and heading tracking. 15 Hz cut more but its
-/// lag let holds ring (gyro std 0.04 vs 0.006 rad/s); lowering VEL_K to 1 made the
-/// heading loop oscillate at 2-8 Hz.
-pub const YAW_RATE_FB_LPF_HZ: f32 = 40.0;
-
-/// Lookahead (s) over which the XY trajectory feed-forward acceleration is averaged,
-/// (v(t + T) - v(t)) / T on the current bang-bang trajectory. With a target that
-/// moves every packet (joystick position mode, path following), per-tick replanning
-/// made the instantaneous acceleration chatter at +/- the limit.
-pub const FF_ACCEL_LOOKAHEAD_S: f32 = 0.02;
-
-/// XY tracking error (m) beyond which the position trajectory restarts from the
-/// estimate. Deriving it as POS_MAX / POS_K (where the position feedback saturates)
-/// gives 3.75 cm with the lowered POS_FB_XY MAX, which
-/// restarted the trajectory (a visible snap) during ordinary joystick moves.
-pub const TRAJ_RESET_ERROR_XY: f32 = 0.10;
-
-/// Maximum magnitude of the body-level acceleration output [linear (m/s²), angular (rad/s²)].
-/// The feed-forward output acceleration (local frame, friction and efficiency
-/// applied) is clamped per axis to these limits before conversion to wheel torques.
-/// Prevents runaway current commands from large PID errors.
-pub const BODY_ACCEL_CLAMP_LINEAR: f32 = 20.0; // m/s²
-pub const BODY_ACCEL_CLAMP_ANGULAR: f32 = 100.0; // rad/s²
+/// Encoder (wheel velocity response) model, per local axis [x, y]: first-order lag
+/// with gain K and time constant T * |u| + 1 ms. The local XY velocity command is
+/// pre-compensated by inverting this model (see encoder_model.rs).
+pub const ENC_MODEL_K: [f32; 2] = [0.95, 0.95];
+pub const ENC_MODEL_T: [f32; 2] = [0.095, 0.095];
 
 /// Maximum magnitude of the body-level velocity output [linear (m/s), angular (rad/s)].
 /// Clamped before conversion to wheel velocity setpoints.
@@ -156,30 +109,6 @@ pub const BRAKE_MAX_CURRENT_A: f32 = 1.0; // A
 pub const TRACKING_DIVERGENCE_RECOVERY_REST_WHEEL_VEL: f32 = 50.0; // rad/s
 pub const TRACKING_DIVERGENCE_RECOVERY_REST_TICKS: u32 = 1;
 
-/// Encoder lag compensation operating mode.
-///
-/// Intended progression: `Disabled` → `FeedforwardOnly` (validate model params)
-///                        → `Full` (add KF correction once params are confirmed).
-/// `KfCorrectionOnly` is available for diagnostics but replaces sensor data with model
-/// predictions without improving command tracking — enable only with validated params.
-#[derive(PartialEq, Eq)]
-pub enum EncLagMode {
-    /// No lag compensation. Default safe state.
-    Disabled,
-    /// Pre-compensates wheel commands via model inversion. Graceful degradation if
-    /// model params are off — tracking suffers but the estimator is unaffected.
-    FeedforwardOnly,
-    /// Replaces encoder rows in the KF measurement with the model's predicted reading.
-    /// Degrades state estimation if model params are wrong. Validate with
-    /// `FeedforwardOnly` before enabling.
-    KfCorrectionOnly,
-    /// Both feedforward command compensation and KF measurement correction active.
-    Full,
-}
-
-/// Active encoder lag compensation mode. Change this to enable/disable features.
-pub const ENC_LAG_MODE: EncLagMode = EncLagMode::Disabled;
-
 // Vision outlier gate parameters.
 //
 // BASE_RADIUS is derived from the worst-case prediction error between a valid
@@ -202,11 +131,3 @@ pub const ENC_LAG_MODE: EncLagMode = EncLagMode::Disabled;
 // the robot must receive SEED_SAMPLES consecutive vision measurements whose
 // positional standard deviation is below the threshold before the KF is seeded,
 // implicitly requiring the robot to be near-stationary at boot.
-
-// Encoder lag model physical parameters.
-// K[i]:       DC gain per axis (dimensionless).
-// T_SLOPE[i]: dT_eff/d|u| per axis [s / (m/s)].
-// N_STEPS:    fixed-point inversion iterations.
-pub const ENC_LAG_K: [f32; 2] = [0.95, 0.95];
-pub const ENC_LAG_T_SLOPE: [f32; 2] = [0.095, 0.095];
-pub const ENC_LAG_T_HORIZON: Duration = Duration::from_millis(10);
