@@ -55,8 +55,9 @@ smart-leds = "0.4.0"
 apa102-spi = "0.5.1"
 
 ateam-lib-stm32 = { path = "../lib-stm32", default-features = false  }
-ateam-common-packets = { path = "../software-communication/ateam-common-packets/rust-lib" }
+ateam-common-packets = { path = "../software-communication/ateam-common-packets/rust-lib", features = ["embedded"] }
 ateam-controls = { path = "../controls/ateam-controls", features = ["defmt"] }
+ateam-robot-motion = { path = "../robot-motion", features = ["defmt"] }
 credentials = { path = "../credentials" }
 
 [features]

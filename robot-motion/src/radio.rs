@@ -1,7 +1,5 @@
-//! Plumbing between the radio packets and the `ateam_controls` body controller:
-//! command conversion, extended telemetry and radio parameters.
-
-mod parameters;
+//! Radio packets to and from the control context: command conversion and
+//! extended telemetry packing.
 
 use ateam_common_packets::bindings::{
     BasicControl, BodyControlExtendedTelemetry, BodyControlMode, GlobalAccelerationCommand,
@@ -13,31 +11,32 @@ use ateam_controls::body_control::command::{
     ManeuverCommand, PivotLimits, PointLineCommand, PointPivotCommand, PositionCommand,
     VelocityCommand,
 };
-use ateam_controls::body_control::{BodyController, SensorInput, WheelOutput};
+use crate::context::ControlContext;
+use ateam_controls::body_control::{SensorInput, WheelOutput};
 use ateam_controls::pivot_trajectory::PivotDirection;
 
-/// The body controller plus the radio-facing state the control task needs.
+/// The control context plus the radio-facing state the control task needs.
 pub struct RobotMotion {
-    pub controller: BodyController,
+    pub context: ControlContext,
     debug_telemetry: BodyControlExtendedTelemetry,
 }
 
 impl RobotMotion {
     pub fn new(dt: f32) -> Self {
         Self {
-            controller: BodyController::new(dt),
+            context: ControlContext::new(dt),
             debug_telemetry: Default::default(),
         }
     }
 
     pub fn reset(&mut self) {
-        self.controller.reset();
+        self.context.reset();
         self.debug_telemetry = Default::default();
     }
 
     /// Run one control tick for the radio command `cmd`.
     pub fn tick(&mut self, cmd: &BasicControl, sensors: &SensorInput) -> WheelOutput {
-        let out = self.controller.tick(&body_command(cmd), sensors);
+        let out = self.context.tick(&body_command(cmd), sensors);
         if out.error.is_none() {
             self.update_debug_telemetry(cmd);
         }
@@ -49,7 +48,7 @@ impl RobotMotion {
     }
 
     fn update_debug_telemetry(&mut self, cmd: &BasicControl) {
-        let t = self.controller.telemetry();
+        let t = self.context.telemetry();
         self.debug_telemetry = BodyControlExtendedTelemetry {
             _bitfield_align_1: Default::default(),
             _bitfield_1: BodyControlExtendedTelemetry::new_bitfield_1(

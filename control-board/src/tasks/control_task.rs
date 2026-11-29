@@ -16,14 +16,13 @@ use ateam_lib_stm32::{
 use embassy_executor::{SendSpawner, Spawner};
 use embassy_stm32::{usart::Uart, Peri};
 use ateam_controls::body_control::{SensorInput, WheelMode};
+use ateam_robot_motion::RobotMotion;
 use ateam_controls::state_estimation::VisionSample;
 use embassy_time::{Duration, Instant, Ticker, Timer};
 
 use crate::{
     include_external_cpp_bin,
-    motion::RobotMotion,
     motor::CurrentControlledMotor,
-    parameter_interface::ParameterInterface,
     pins::*,
     robot_state::{RobotState, SharedRobotState},
     SystemIrqs, DEBUG_MOTOR_UART_QUEUES,
@@ -243,7 +242,7 @@ impl<
         // the motor's UART receive and are both dropped.
         let phase = seq_number % WHEEL_PARAM_RESEND_PERIOD_TICKS;
         if phase < 4 {
-            let fb = robot_controller.controller.params().wheel_vel_loop;
+            let fb = robot_controller.context.params().wheel_vel_loop;
             let (param, value) = match phase {
                 0 => (CcmParameter::CCM_PARAM_VEL_CONTROLLER_GAIN_P, fb.kp),
                 1 => (CcmParameter::CCM_PARAM_VEL_CONTROLLER_GAIN_I, fb.ki),
@@ -276,8 +275,8 @@ impl<
             .dribbler_motor
             .hall_disconnected_error() as u32;
 
-        let state_est = robot_controller.controller.state_estimate();
-        let vel_local = robot_controller.controller.state_estimate_vel_local();
+        let state_est = robot_controller.context.state_estimate();
+        let vel_local = robot_controller.context.state_estimate_vel_local();
 
         let basic_telem = TelemetryPacket::Basic(BasicTelemetry {
             transmission_sequence_number: 0,
@@ -485,7 +484,7 @@ impl<
                         ticks_since_control_packet = 0;
                     }
                     ateam_common_packets::radio::DataPacket::ParameterCommand(latest_param_cmd) => {
-                        let param_cmd_resp = robot_controller.apply_command(&latest_param_cmd);
+                        let param_cmd_resp = robot_controller.apply_parameter(&latest_param_cmd);
 
                         if let Ok(resp) = param_cmd_resp {
                             defmt::info!("sending successful parameter update command response");
@@ -599,7 +598,7 @@ impl<
                         //     );
                         // }
                     }
-                    if robot_controller.controller.tracking_divergence_recovery_active()
+                    if robot_controller.context.tracking_divergence_recovery_active()
                         && self.tracking_diverged_err_limiter.is_allowed()
                     {
                         self.telemetry_publisher.publish_immediate(
@@ -689,8 +688,8 @@ impl<
             }
 
             if ticks_since_trace_print >= TRACE_PRINT_INTERVAL_TICKS {
-                let state = robot_controller.controller.state_estimate();
-                let wheel_torques = robot_controller.controller.wheel_torques();
+                let state = robot_controller.context.state_estimate();
+                let wheel_torques = robot_controller.context.wheel_torques();
                 defmt::trace!(
                     "state position: {}, {}, {}",
                     state[(0, 0)],
@@ -743,8 +742,8 @@ impl<
                 use super::hf_capture::q;
                 let tick = ctrl_seq_number as i16;
                 let gyro = self.last_imu_gyro_theta;
-                let state = robot_controller.controller.state_estimate();
-                let u = robot_controller.controller.body_vel_out();
+                let state = robot_controller.context.state_estimate();
+                let u = robot_controller.context.body_vel_out();
                 let (mfl, mbl, mbr, mfr) = (&self.motor_fl, &self.motor_bl, &self.motor_br, &self.motor_fr);
                 hf_capture.tick(|| {
                     [

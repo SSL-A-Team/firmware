@@ -35,7 +35,6 @@ pub mod robot_state;
 pub mod songs;
 
 pub mod drivers;
-pub mod motion;
 pub mod tasks;
 
 bind_interrupts!(pub struct SystemIrqs {

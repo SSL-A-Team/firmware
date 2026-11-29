@@ -1,7 +1,6 @@
 //! Radio parameter read/write for the body controller.
 
-use super::RobotMotion;
-use crate::parameter_interface::ParameterInterface;
+use crate::radio::RobotMotion;
 use ateam_common_packets::bindings::{
     ParameterCommand, ParameterCommandCode::*, ParameterDataFormat, ParameterName,
 };
@@ -11,7 +10,9 @@ use ateam_controls::body_control::params::{
 };
 use ateam_controls::ControlsError;
 
-fn expected_format(name: ParameterName::Type) -> Option<ParameterDataFormat::Type> {
+/// Data format of the parameter `name`, or `None` if the body controller does
+/// not handle it.
+pub fn expected_format(name: ParameterName::Type) -> Option<ParameterDataFormat::Type> {
     match name {
         ParameterName::EKF_PROCESS_STD => Some(ParameterDataFormat::VEC3_F32),
         ParameterName::EKF_MEASUREMENT_STD => Some(ParameterDataFormat::VEC2_F32),
@@ -32,7 +33,7 @@ fn expected_format(name: ParameterName::Type) -> Option<ParameterDataFormat::Typ
 
 impl RobotMotion {
     fn read_param(&self, name: ParameterName::Type, reply: &mut ParameterCommand) {
-        let c = &self.controller;
+        let c = &self.context;
         let phys = c.physical_params();
         let p = c.params();
         match name {
@@ -81,7 +82,7 @@ impl RobotMotion {
     }
 
     fn write_param(&mut self, cmd: &ParameterCommand) -> Result<(), ControlsError> {
-        let c = &mut self.controller;
+        let c = &mut self.context;
         let mut phys = c.physical_params();
         let mut p: ControllerParams = c.params();
         // SAFETY: the data format was checked against the parameter name.
@@ -155,30 +156,30 @@ impl RobotMotion {
     }
 }
 
-impl ParameterInterface for RobotMotion {
-    fn processes_cmd(&self, param_cmd: &ParameterCommand) -> bool {
-        self.has_name(param_cmd.parameter_name)
+impl RobotMotion {
+    /// Whether the body controller handles the parameter `name`.
+    pub fn has_parameter(&self, name: ParameterName::Type) -> bool {
+        expected_format(name).is_some()
     }
 
-    fn has_name(&self, param_name: ParameterName::Type) -> bool {
-        expected_format(param_name).is_some()
-    }
-
-    fn apply_command(
+    /// Apply a radio parameter read or write. Writes reset the controller.
+    /// Returns the reply to send: `Ok` with `PCC_ACK`, or `Err` with a NACK
+    /// code (unchanged command code if it was not a read or write).
+    pub fn apply_parameter(
         &mut self,
         param_cmd: &ParameterCommand,
     ) -> Result<ParameterCommand, ParameterCommand> {
         let mut reply = *param_cmd;
 
         if param_cmd.command_code != PCC_READ && param_cmd.command_code != PCC_WRITE {
-            defmt::warn!("asked to apply a command without an actionable command code");
+            crate::log_warn!("asked to apply a command without an actionable command code");
             return Err(reply);
         }
 
         let fmt = match expected_format(param_cmd.parameter_name) {
             Some(f) => f,
             None => {
-                defmt::warn!(
+                crate::log_warn!(
                     "unexpected parameter name {}, cannot apply command",
                     param_cmd.parameter_name
                 );
@@ -188,21 +189,21 @@ impl ParameterInterface for RobotMotion {
         };
 
         if param_cmd.command_code == PCC_READ {
-            defmt::info!("Reading parameter {}", param_cmd.parameter_name);
+            crate::log_info!("Reading parameter {}", param_cmd.parameter_name);
             reply.data_format = fmt;
             self.read_param(param_cmd.parameter_name, &mut reply);
         } else {
-            defmt::info!("Writing parameter {}", param_cmd.parameter_name);
+            crate::log_info!("Writing parameter {}", param_cmd.parameter_name);
             if param_cmd.data_format != fmt {
                 reply.command_code = PCC_NACK_INVALID_TYPE_FOR_NAME;
                 return Err(reply);
             }
             // Invalid values are ignored (the packet format has no value NACK).
-            if let Err(e) = self.write_param(param_cmd) {
-                defmt::warn!(
+            if let Err(_e) = self.write_param(param_cmd) {
+                crate::log_warn!(
                     "rejected value for parameter {}: {}",
                     param_cmd.parameter_name,
-                    e
+                    _e
                 );
             }
             self.reset();
