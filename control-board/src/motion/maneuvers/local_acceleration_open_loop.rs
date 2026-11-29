@@ -1,8 +1,9 @@
-use crate::motion::accel_trajectory::{AccelFrame, AccelTrajectory};
-use crate::motion::control_context::{ControlContext, ManeuverSetpoints, TrackedTrajectory};
+use ateam_controls::accel_trajectory::{AccelFrame, AccelTrajectory};
+use crate::motion::control_context::{ControlContext, ManeuverSetpoints};
 use crate::motion::maneuvers::MotionManeuver;
 use ateam_common_packets::bindings::ExtendedLocalAccelerationTelemetry;
 use ateam_common_packets::radio::{ManeuverCommand, ManeuverExtendedTelemetry};
+use ateam_controls::trajectory::TrackedTrajectory;
 use ateam_controls::ControlsError;
 
 /// Integrates the commanded robot-frame acceleration into the trajectory and commands

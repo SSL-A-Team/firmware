@@ -1,9 +1,10 @@
-use crate::motion::control_context::{ControlContext, ManeuverSetpoints, TrackedTrajectory};
+use crate::motion::control_context::{ControlContext, ManeuverSetpoints};
 use crate::motion::maneuvers::build_pivot_params;
 use crate::motion::maneuvers::MotionManeuver;
 use ateam_common_packets::bindings::ExtendedHeadingPivotTelemetry;
 use ateam_common_packets::radio::{ManeuverCommand, ManeuverExtendedTelemetry};
 use ateam_controls::pivot_trajectory::PivotTrajectory;
+use ateam_controls::trajectory::TrackedTrajectory;
 use ateam_controls::ControlsError;
 
 pub struct HeadingPivotManeuver;

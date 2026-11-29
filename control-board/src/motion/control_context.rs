@@ -3,17 +3,13 @@ use crate::motion::params::controller_params::{
     TRACKING_DIVERGENCE_RECOVERY_REST_TICKS,
     TRACKING_DIVERGENCE_RECOVERY_REST_WHEEL_VEL,
 };
-use crate::motion::accel_trajectory::AccelTrajectory;
-use crate::motion::velocity_ramp::{VelocityFrame, VelocityRamp};
+use ateam_controls::velocity_ramp::{VelocityFrame, VelocityRamp};
 use ateam_common_packets::bindings::{ParameterCommand, ParameterDataFormat, ParameterName};
 use ateam_common_packets::radio::ManeuverCommand;
 use ateam_controls::defaults::{DEFAULT_EKF_BUFF_LEN, DEFAULT_VISION_BUFF_LEN, EKF_INPUT_LEN, EKF_MEAS_LEN, EKF_STATE_LEN};
 use ateam_controls::state_estimation::{BufferedEKF, Odometer, StateEstimator, VisionFilter, VisionSample};
-use ateam_controls::bangbang_trajectory::BangBangTraj3D;
-use ateam_controls::linear_trajectory::LinearTrajectory;
-use ateam_controls::pivot_trajectory::PivotTrajectory;
 use ateam_controls::robot_model::{RobotModel, RobotPhysicalParams};
-use ateam_controls::trajectory::Trajectory;
+use ateam_controls::trajectory::{TrackedTrajectory, Trajectory};
 use ateam_controls::{
     sqrtf, ControlsError, Vector3f, Vector4f, Vector6f, Vector8f,
 };
@@ -31,40 +27,6 @@ pub(crate) const VISION_ACTIVE_TIMEOUT_S: f32 = 0.5;
 pub const FEASIBLE_ACCEL_MARGIN: f32 = 0.9;
 /// Floor for the planned linear acceleration (m/s^2) so a fully derated robot still moves.
 pub const MIN_PLANNED_ACCEL_LINEAR: f32 = 0.3;
-
-/// All trajectory types the firmware can track.
-///
-/// Provides static dispatch over trajectory types that each implement the
-/// `Trajectory` trait directly (owning their own state).
-pub enum TrackedTrajectory {
-    BangBang(BangBangTraj3D),
-    Pivot(PivotTrajectory),
-    Linear(LinearTrajectory),
-    Accel(AccelTrajectory),
-    VelocityRamp(VelocityRamp),
-}
-
-impl Trajectory for TrackedTrajectory {
-    fn tick(&mut self, dt: f32) {
-        match self {
-            Self::BangBang(t) => t.tick(dt),
-            Self::Pivot(t) => t.tick(dt),
-            Self::Linear(t) => t.tick(dt),
-            Self::Accel(t) => t.tick(dt),
-            Self::VelocityRamp(t) => t.tick(dt),
-        }
-    }
-
-    fn sample(&self) -> (Vector6f, Vector3f) {
-        match self {
-            Self::BangBang(t) => t.sample(),
-            Self::Pivot(t) => t.sample(),
-            Self::Linear(t) => t.sample(),
-            Self::Accel(t) => t.sample(),
-            Self::VelocityRamp(t) => t.sample(),
-        }
-    }
-}
 
 /// Body-frame setpoints produced by a maneuver each tick.
 /// `body_controller` applies friction compensation and wheel transforms.

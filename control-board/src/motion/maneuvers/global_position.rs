@@ -1,11 +1,12 @@
 use crate::motion::control_context::{
-    ControlContext, ManeuverSetpoints, TrackedTrajectory, FEASIBLE_ACCEL_MARGIN,
+    ControlContext, ManeuverSetpoints, FEASIBLE_ACCEL_MARGIN,
     MIN_PLANNED_ACCEL_LINEAR,
 };
 use crate::motion::maneuvers::MotionManeuver;
 use ateam_common_packets::bindings::ExtendedGlobalPositionTelemetry;
 use ateam_common_packets::radio::{ManeuverCommand, ManeuverExtendedTelemetry};
 use ateam_controls::bangbang_trajectory::{BangBangTraj3D, TrajectoryParams};
+use ateam_controls::trajectory::TrackedTrajectory;
 use ateam_controls::ControlsError;
 use core::f32::consts::PI;
 use libm::{fabsf, remainderf};

@@ -1,9 +1,10 @@
-use crate::motion::control_context::{ControlContext, ManeuverSetpoints, TrackedTrajectory};
+use crate::motion::control_context::{ControlContext, ManeuverSetpoints};
 use crate::motion::maneuvers::build_linear_params;
 use crate::motion::maneuvers::MotionManeuver;
 use ateam_common_packets::bindings::ExtendedPointLineTelemetry;
 use ateam_common_packets::radio::{ManeuverCommand, ManeuverExtendedTelemetry};
 use ateam_controls::linear_trajectory::LinearTrajectory;
+use ateam_controls::trajectory::TrackedTrajectory;
 use ateam_controls::{ControlsError, Vector2f};
 
 pub struct PointLineManeuver;

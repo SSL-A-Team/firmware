@@ -1,5 +1,5 @@
 use crate::motion::control_context::{ControlContext, ManeuverSetpoints};
-use crate::motion::velocity_ramp::VelocityFrame;
+use ateam_controls::velocity_ramp::VelocityFrame;
 use crate::motion::maneuvers::MotionManeuver;
 use ateam_common_packets::bindings::ExtendedLocalVelocityTelemetry;
 use ateam_common_packets::radio::{ManeuverCommand, ManeuverExtendedTelemetry};
