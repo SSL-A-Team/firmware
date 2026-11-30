@@ -1,0 +1,115 @@
+# yass firmware plugin
+
+Runs the A-Team robot body controller for simulated robots in
+[yass](https://github.com/SSL-A-Team/yass). Each simulated robot:
+
+- speaks the robot radio protocol to the software's `ateam_radio_bridge`: a
+  discovery hello on `224.4.20.69:42069`, then `BasicControl` and
+  `ParameterCommand` packets in and basic/extended telemetry out, on its own
+  loopback address (`127.0.0.2` for robot 0, `127.0.0.3` for robot 1, ...).
+- runs the control board's per-tick sequence every 1 ms yass frame: one radio
+  packet, `BodyController::control_update` (the `robot-motion` crate, the same
+  code as the control board), then the shared drive selection (off / active
+  brake / track) and per-wheel feed-forward current clamp.
+- sends each wheel's speed setpoint and feed-forward current to an emulated
+  wheel motor board (`motor-controller/bin/wheel-torque`): 4000-count encoder
+  with a 100 Hz low-pass, P velocity loop (1.03 A/(rad/s), 1.45 rad/s
+  anti-jitter) plus the feed-forward current, 6.65 A clamp, I2T thermal budget
+  (11.3 A^2s above 2.16 A), and an ideal current loop limited by the bus voltage.
+  With `wheel_vel_control_enabled` off, or while active braking, the motors run
+  current only, as on hardware.
+- turns the motor currents into a body acceleration with a drive and floor
+  model (torque through the drive efficiency, Coulomb friction scaled by the
+  omni-wheel roller direction, stiction, optional wheel slip) and commands it to
+  yass as a local acceleration. yass integrates it and resolves collisions.
+- takes the IMU from the simulator state and the wheel speeds from the emulated
+  motor boards. Kick, chip and dribbler requests map to yass kick and dribbler
+  commands.
+
+The software stack is unchanged: run `ateam_radio_bridge` instead of
+`ateam_ssl_simulation_radio_bridge`, and the vision bridge on yass's vision
+port.
+
+## Build
+
+From the firmware repo root:
+
+```shell
+make sim--yass-plugin        # -> sim/yass-plugin/target/release/libateam_yass_plugin.so
+make sim--yass-plugin--test  # unit tests and an end-to-end radio test against a fake bridge
+```
+
+It builds with the stable Rust toolchain or in `nix develop`. `libclang` is
+needed for the packet bindings.
+
+## Use
+
+Reference the plugin in a yass config:
+
+```yaml
+blue_team:
+  firmware:
+    lib: /path/to/firmware/sim/yass-plugin/target/release/libateam_yass_plugin.so
+    name: ateam_firmware
+  robot_count: 6
+vision_plugins:
+- lib: libyass_standard_plugins.so
+  name: league_proto_vision
+```
+
+```shell
+yass_headless -c ateam.yaml
+ros2 run ateam_radio_bridge radio_bridge_node
+```
+
+Options (all optional, under `firmware:`):
+
+| Key | Default | |
+|---|---|---|
+| `robot_ips` | `127.0.0.(2 + id)` | Per-robot radio address, indexed by robot id. Must be distinct. |
+| `discovery_address`, `discovery_port` | `224.4.20.69`, `42069` | The radio bridge's discovery group and port. |
+| `multicast_interface` | `127.0.0.1` | Interface hellos are sent on. |
+| `coms_hash` | this build's `software-communication` commit | Packet version sent in the hello (8 hex digits). The radio bridge ignores robots whose hash differs from its own. |
+| `vision_min_latency_ms` | `10` | Vision latency the estimator assumes (the real camera pipeline uses 56 ms). |
+| `plant` | the controller's model | Simulated drive and floor: `mass_kg`, `iz_kgm2`, `motor_torque_constant_nmpa`, `coulomb_xy_n`, `coulomb_w_nm`, `efficiency_xy`, `efficiency_w`, `static_friction_mult` (1), `wheel_slip_rads_per_a` (0). |
+| `motor` | the wheel firmware constants | Emulated motor board: `encoder_counts`, `encoder_lpf_hz`, `vel_kp_a_per_rads`, `vel_anti_jitter_rads`, `current_limit_a`, `continuous_current_a`, `i2t_budget_a2s`, `bus_voltage_v`, `resistance_ohm`, `ke_v_per_rads`. |
+| `com_offset_m` | `[-0.0017, 0]` | yass body center of mass relative to the pose origin (robot frame). yass rotates bodies about the center of mass; the plugin moves the robot about its origin, as the drive does. The default is for yass's default robot shape. |
+| `log_dir` | off | Per-robot logs: `blue<id>.csv` (1 kHz controller and simulator signals) and `blue<id>_hfcap_stages_<n>.log` (controller stage captures in the control board's `hf-capture-stages` format, one per continuous tracking segment). |
+| `sticky_dribbler` | `true` | Dribbler holds the ball instead of spinning it. |
+| `chip_angle_deg` | `45` | Chip angle. |
+
+## Scenarios
+
+`examples/scenarios.rs` checks the controller in `yass_headless` without the
+software stack. It acts as the radio bridge (hello, vision forwarded with an
+emulated 56 ms pipeline latency, `GlobalPosition` commands at 100 Hz) and runs
+the host controller simulation's stage scenarios (hold, 180 deg turn, 0.5 m
+forward, 0.5 m sideways, 0.4/0.4 m with a 90 deg turn), each in a fresh yass
+process. It reports settle time, final error, tracking lag, path deviation,
+peak motor current and time spent I2T limited:
+
+```shell
+cargo build --release
+cargo run --release --example scenarios -- --yass-dir ~/workspace/yass/target/release
+```
+
+`--plant host` uses the host simulation's heavier plant, `--vision-noise MM MRAD`
+adds vision noise, and `--compare DIR` scores host simulation stage CSVs
+alongside. The stage captures can be checked stage by stage:
+
+```shell
+python3 controls/analysis/hf_stage_check.py \
+  sim/yass-plugin/target/scenarios/x_forward/blue0_hfcap_stages_000.log --mode track
+```
+
+With noise-free vision a pure x or y move has no rotation at all, which leaves
+two checks of `hf_stage_check.py` without samples (NaN); add `--vision-noise`.
+
+## Notes
+
+- yass must step at 1 ms (`yass_headless` does). The robot clock is wall time,
+  like the vision timestamps, so the simulation should keep up with real time.
+- Without a game controller the radio bridge sends HALT, and the robots brake,
+  as on hardware.
+- The yass plugin interface passes structs by value, so `yass-corelib` in
+  `Cargo.toml` must match the yass build the plugin is loaded into.

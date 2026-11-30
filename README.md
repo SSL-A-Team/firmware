@@ -30,6 +30,8 @@ The primary command `make control-board--control--run` will build all robot firm
 | motor-controller        | firmware binaries for stspin32 motor controllers (wheels, dribbler, tests)            |
 | kicker-board            | fimrware binaries for the kicker board                                                |
 | [control-board](control-board/README.md) | firwmare binaries for the control board                                               |
+| robot\-motion           | body motion control (body controller, control context, maneuvers); `no_std`, builds for the control board and the desktop |
+| [sim/yass-plugin](sim/yass-plugin/README.md) | [yass](https://github.com/SSL-A-Team/yass) firmware plugin running the robot body controller in simulation |
 
 ### List of Binaries
 

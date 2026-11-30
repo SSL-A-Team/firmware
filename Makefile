@@ -208,6 +208,39 @@ control-board--clean: kicker-board--clean motor-controller--clean
 	cargo clean
 
 ##################
+#  robot motion  #
+##################
+
+.PHONY: robot-motion--test
+robot-motion--test:
+	cd robot-motion && \
+	cargo test
+test:: robot-motion--test
+
+robot-motion--clean:
+	cd robot-motion && \
+	cargo clean
+
+##################
+#  simulation    #
+##################
+
+.PHONY: sim--yass-plugin
+sim--yass-plugin:
+	cd sim/yass-plugin && \
+	cargo build --release
+
+.PHONY: sim--yass-plugin--test
+sim--yass-plugin--test:
+	cd sim/yass-plugin && \
+	cargo test --release
+test:: sim--yass-plugin--test
+
+sim--clean:
+	cd sim/yass-plugin && \
+	cargo clean
+
+##################
 #  meta targets  #
 ##################
 
@@ -219,4 +252,4 @@ control:: control-board--control--run
 all:: kicker-board--all motor-controller--all control-board--all
 
 .PHONY: clean
-clean: software-communication--clean kicker-board--clean motor-controller--clean control-board--clean
+clean: software-communication--clean kicker-board--clean motor-controller--clean control-board--clean robot-motion--clean sim--clean
