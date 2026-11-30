@@ -1,6 +1,6 @@
-use crate::motion::control_context::{ControlContext, ManeuverSetpoints};
-use crate::motion::velocity_ramp::VelocityFrame;
-use crate::motion::maneuvers::MotionManeuver;
+use crate::control_context::{ControlContext, ManeuverSetpoints};
+use crate::velocity_ramp::VelocityFrame;
+use crate::maneuvers::MotionManeuver;
 use ateam_common_packets::bindings::ExtendedLocalVelocityTelemetry;
 use ateam_common_packets::radio::{ManeuverCommand, ManeuverExtendedTelemetry};
 use ateam_controls::bangbang_trajectory::TrajectoryParams;

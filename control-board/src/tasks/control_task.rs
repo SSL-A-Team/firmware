@@ -9,7 +9,6 @@ use ateam_controls::defaults::DEFAULT_CONTROL_DT_US;
 use ateam_controls::{Vector3f, Vector4f};
 
 use crate::create_error_telemetry_from_string;
-use crate::motion::params::controller_params::WHEEL_FF_CURRENT_LIMIT_A;
 use ateam_lib_stm32::{
     drivers::boot::stm32_interface, idle_buffered_uart_spawn_tasks, static_idle_buffered_uart,
     util::RateLimiter,
@@ -21,7 +20,9 @@ use embassy_time::{Duration, Instant, Ticker, Timer};
 use crate::{
     include_external_cpp_bin,
     motion::{
-        active_brake::ActiveBrakeController, body_controller::BodyController,
+        active_brake::ActiveBrakeController,
+        body_controller::BodyController,
+        drive::{clamp_ff_current_ma, drive_mode, DriveMode, COMMAND_TIMEOUT_S},
     },
     motor::CurrentControlledMotor,
     parameter_interface::ParameterInterface,
@@ -61,7 +62,6 @@ const CONTROL_FREQ: f32 = 1.0 / (DEFAULT_CONTROL_DT_US as f32 * 1e-6); // Hz
 const BASIC_TELEM_FREQ: f32 = 100.0; // Hz, send basic telemetry at this frequency
 const EXTENDED_TELEM_FREQ: f32 = 100.0; // Hz, send extended telemetry at this frequency, or immediately when a vision update is received
 const TRACE_PRINT_FREQ: f32 = 10.0; // Hz, print trace info at this frequency
-const TIME_WITHOUT_PACKET_STOP: f32 = 0.5; // seconds, time without receiving a control packet before locking out motor commands
 
 // rate limit for error telemetry — prevents 1kHz error flood from starving radio
 // value is a diagnostic choice: UART at 5.25 Mbaud has negligible bandwidth constraint
@@ -69,7 +69,7 @@ const ERROR_TELEM_RATE_LIMIT_MS: u64 = 50;
 const BASIC_TELEM_INTERVAL_TICKS: usize = (1.0 / BASIC_TELEM_FREQ * CONTROL_FREQ) as usize; // number of control loop ticks between basic telemetry sends
 const EXTENDED_TELEM_INTERVAL_TICKS: usize = (1.0 / EXTENDED_TELEM_FREQ * CONTROL_FREQ) as usize; // number of control loop ticks between extended telemetry sends
 const TRACE_PRINT_INTERVAL_TICKS: usize = (1.0 / TRACE_PRINT_FREQ * CONTROL_FREQ) as usize; // number of control loop ticks between trace prints
-const TICKS_WITHOUT_PACKET_STOP: usize = (TIME_WITHOUT_PACKET_STOP * CONTROL_FREQ) as usize; // number of control loop ticks without receiving a control packet before locking out motor commands
+const TICKS_WITHOUT_PACKET_STOP: usize = (COMMAND_TIMEOUT_S * CONTROL_FREQ) as usize; // number of control loop ticks without receiving a control packet before locking out motor commands
 
 #[macro_export]
 macro_rules! create_control_task {
@@ -376,6 +376,7 @@ impl<
         let mut loop_rate_ticker = Ticker::every(loop_period);
 
         let mut robot_controller = BodyController::new(DEFAULT_CONTROL_DT_US as f32 * 1e-6);
+        robot_controller.set_trace_clock(|| Instant::now().as_micros());
 
         let mut _cmd_mode = BodyControlMode::BCM_OFF;
         let mut _cmd = BodyControlCommand::default();
@@ -518,6 +519,7 @@ impl<
             }
 
             match robot_controller.control_update(
+                Instant::now().as_micros(),
                 self.last_command,
                 last_vision_pos_meas,
                 last_vision_t_capture_host_us,
@@ -580,15 +582,13 @@ impl<
             }
             vision_update = false; // reset vision update flag after use
 
-            let in_hard_stop = self.stop_wheels()
-                || ticks_since_control_packet >= TICKS_WITHOUT_PACKET_STOP
-                || _cmd_mode == BodyControlMode::BCM_OFF;
-
-            let in_active_brake = !in_hard_stop
-                && (self.last_command.game_state_in_halt() != 0
-                    || self.last_command.emergency_stop() != 0
-                    || _cmd_mode == BodyControlMode::BCM_ESTOP_BRAKE
-                    || robot_controller.active_brake_requested());
+            let drive = drive_mode(
+                &self.last_command,
+                self.stop_wheels() || ticks_since_control_packet >= TICKS_WITHOUT_PACKET_STOP,
+                &robot_controller,
+            );
+            let in_hard_stop = drive == DriveMode::Off;
+            let in_active_brake = drive == DriveMode::Brake;
 
             // wheel_current_cmd in Amperes; converted to mA below.
             if in_hard_stop != motors_locked_out {
@@ -638,10 +638,9 @@ impl<
 
             // Per-wheel clamp of the feed-forward current (the wheel firmware clamps
             // the total current again, independently).
-            let ff_limit_ma = WHEEL_FF_CURRENT_LIMIT_A * 1000.0;
-            let unclamped_ma = wheel_current_cmd * 1000.0;
-            let wheel_ma = unclamped_ma.map(|c| c.clamp(-ff_limit_ma, ff_limit_ma));
-            if wheel_ma != unclamped_ma && self.high_current_err_limiter.is_allowed() {
+            let (wheel_ma, ff_clamped) = clamp_ff_current_ma(wheel_current_cmd);
+            if ff_clamped && self.high_current_err_limiter.is_allowed() {
+                let unclamped_ma = wheel_current_cmd * 1000.0;
                 defmt::warn!(
                     "wheel FF current clamped: {} {} {} {}",
                     unclamped_ma.x as i16,

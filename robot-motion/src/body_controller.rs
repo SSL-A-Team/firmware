@@ -1,9 +1,9 @@
-use crate::motion::control_context::{
+use crate::control_context::{
     stage_bypass, ControlContext, ManeuverSetpoints, TrackingDebug, TrackingDivergenceState,
 };
-use crate::motion::maneuvers::{requires_vision, ManeuverManager};
-use crate::motion::encoder_model::EncoderModel;
-use crate::motion::params::controller_params::{
+use crate::maneuvers::{requires_vision, ManeuverManager};
+use crate::encoder_model::EncoderModel;
+use crate::params::controller_params::{
     BODY_VEL_CLAMP_ANGULAR, BODY_VEL_CLAMP_LINEAR, STOP_STATE_LINEAR_SPEED_LIMIT,
     WHEEL_CURRENT_SLOPE_LIMIT_A_PER_S,
 };
@@ -16,7 +16,6 @@ use ateam_common_packets::bindings::{
 use ateam_common_packets::radio::ManeuverExtendedTelemetry;
 use ateam_controls::trajectory::Trajectory;
 use ateam_controls::{z_rotation_mat, ControlsError, Vector2f, Vector3f, Vector4f};
-use embassy_time::Instant;
 use libm::hypotf;
 
 // ---------------------------------------------------------------------------
@@ -57,6 +56,8 @@ pub struct BodyController {
     /// Commanded maneuver requires vision and vision is inactive: maneuvers are
     /// held and the control task active-brakes.
     pub vision_hold: bool,
+    /// Microsecond clock for the per-stage execution time trace (optional).
+    trace_clock: Option<fn() -> u64>,
 }
 
 impl BodyController {
@@ -74,7 +75,14 @@ impl BodyController {
             output_debug: OutputDebug::default(),
             telemetry: Default::default(),
             debug_telemetry: Default::default(),
+            trace_clock: None,
         }
+    }
+
+    /// Set the microsecond clock `control_update` times its stages with when
+    /// `trace` is set. Without one the trace is not logged.
+    pub fn set_trace_clock(&mut self, clock: fn() -> u64) {
+        self.trace_clock = Some(clock);
     }
 
     pub fn reset(&mut self) {
@@ -108,8 +116,11 @@ impl BodyController {
         self.tracking_divergence_recovery_active() || self.vision_hold
     }
 
+    /// Run one control tick. `t_us` is the robot clock (microseconds), the time
+    /// base vision capture timestamps are related to.
     pub fn control_update(
         &mut self,
+        t_us: u64,
         last_command: BasicControl,
         vision_pos_meas: Vector3f,
         vision_t_capture_host_us: u64,
@@ -120,9 +131,12 @@ impl BodyController {
         imu_accel_y_meas: f32,
         trace: bool,
     ) -> Result<bool, ControlsError> {
-        let t_start = Instant::now();
+        let clock = self.trace_clock.filter(|_| trace);
+        let now_us = || clock.map_or(0, |f| f());
+        let t_start = now_us();
 
         let state_prediction = self.control_context.update_state_estimate(
+            t_us,
             vision_pos_meas,
             vision_t_capture_host_us,
             vision_update,
@@ -132,7 +146,7 @@ impl BodyController {
             imu_accel_y_meas,
         )?;
 
-        let t_after_state_est = Instant::now();
+        let t_after_state_est = now_us();
 
         // While the robot is halted (SSL HALT game state), recovering from a
         // trajectory divergence (e.g. a collision), or commanded into a maneuver
@@ -261,7 +275,7 @@ impl BodyController {
 
         self.wheel_vel_out = robot_model.transform_vel2wheel_local() * vel_comp;
 
-        let t_after_effort = Instant::now();
+        let t_after_effort = now_us();
 
         // Report vision in telemetry when the buffered EKF applies the
         // measurement. A measurement present at the horizon but too old to use
@@ -316,13 +330,14 @@ impl BodyController {
         };
         self.debug_telemetry.set_maneuver_telemetry(maneuver_telem);
 
-        let t_after_telem = Instant::now();
-        if trace {
-            defmt::trace!(
+        let t_after_telem = now_us();
+        if clock.is_some() {
+            let _ = (t_start, t_after_state_est, t_after_effort, t_after_telem);
+            log_trace!(
                 "CONTROL UPDATE TRACE - state estimate: {} us, effort compute: {} us, control outputs: {} us",
-                (t_after_state_est - t_start).as_micros(),
-                (t_after_effort - t_after_state_est).as_micros(),
-                (t_after_telem - t_after_effort).as_micros(),
+                t_after_state_est - t_start,
+                t_after_effort - t_after_state_est,
+                t_after_telem - t_after_effort,
             );
         }
 
@@ -366,14 +381,14 @@ impl ParameterInterface for BodyController {
         let mut reply = *param_cmd;
 
         if param_cmd.command_code != PCC_READ && param_cmd.command_code != PCC_WRITE {
-            defmt::warn!("asked to apply a command without an actionable command code");
+            log_warn!("asked to apply a command without an actionable command code");
             return Err(reply);
         }
 
         let fmt = match ControlContext::expected_format(param_cmd.parameter_name) {
             Some(f) => f,
             None => {
-                defmt::warn!(
+                log_warn!(
                     "unexpected parameter name {}, cannot apply command",
                     param_cmd.parameter_name
                 );
@@ -383,12 +398,12 @@ impl ParameterInterface for BodyController {
         };
 
         if param_cmd.command_code == PCC_READ {
-            defmt::info!("Reading parameter {}", param_cmd.parameter_name);
+            log_info!("Reading parameter {}", param_cmd.parameter_name);
             reply.data_format = fmt;
             self.control_context
                 .read_param(param_cmd.parameter_name, &mut reply);
         } else {
-            defmt::info!("Writing parameter {}", param_cmd.parameter_name);
+            log_info!("Writing parameter {}", param_cmd.parameter_name);
             if param_cmd.data_format != fmt {
                 reply.command_code = PCC_NACK_INVALID_TYPE_FOR_NAME;
                 return Err(reply);

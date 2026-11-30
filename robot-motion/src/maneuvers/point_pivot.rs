@@ -1,20 +1,20 @@
-use crate::motion::control_context::{ControlContext, ManeuverSetpoints, TrackedTrajectory};
-use crate::motion::maneuvers::build_pivot_params;
-use crate::motion::maneuvers::MotionManeuver;
-use ateam_common_packets::bindings::ExtendedHeadingPivotTelemetry;
+use crate::control_context::{ControlContext, ManeuverSetpoints, TrackedTrajectory};
+use crate::maneuvers::build_pivot_params;
+use crate::maneuvers::MotionManeuver;
+use ateam_common_packets::bindings::ExtendedPointPivotTelemetry;
 use ateam_common_packets::radio::{ManeuverCommand, ManeuverExtendedTelemetry};
 use ateam_controls::pivot_trajectory::PivotTrajectory;
 use ateam_controls::ControlsError;
 
-pub struct HeadingPivotManeuver;
+pub struct PointPivotManeuver;
 
-impl HeadingPivotManeuver {
+impl PointPivotManeuver {
     pub fn new() -> Self {
         Self
     }
 }
 
-impl MotionManeuver for HeadingPivotManeuver {
+impl MotionManeuver for PointPivotManeuver {
     fn entry(&mut self, _cmd: ManeuverCommand, _ctx: &mut ControlContext) {}
 
     fn update(
@@ -22,7 +22,7 @@ impl MotionManeuver for HeadingPivotManeuver {
         cmd: ManeuverCommand,
         ctx: &mut ControlContext,
     ) -> Result<(ManeuverSetpoints, ManeuverExtendedTelemetry), ControlsError> {
-        let ManeuverCommand::HeadingPivot(c) = cmd else {
+        let ManeuverCommand::PointPivot(c) = cmd else {
             return Ok((ManeuverSetpoints::zero(), ManeuverExtendedTelemetry::Off));
         };
 
@@ -35,12 +35,13 @@ impl MotionManeuver for HeadingPivotManeuver {
             c.compute_inset_angle,
         );
         let setpoints = ctx.run_traj_track(cmd, traj_params.max_accel_angular, |seed| {
-            let traj = PivotTrajectory::from_target_heading(seed, c.global_theta, traj_params)?;
+            let traj =
+                PivotTrajectory::from_target_point(seed, c.target_x, c.target_y, traj_params)?;
             Ok(TrackedTrajectory::Pivot(traj))
         })?;
 
         let telem =
-            ManeuverExtendedTelemetry::HeadingPivot(ExtendedHeadingPivotTelemetry { cmd_echo: c });
+            ManeuverExtendedTelemetry::PointPivot(ExtendedPointPivotTelemetry { cmd_echo: c });
         Ok((setpoints, telem))
     }
 

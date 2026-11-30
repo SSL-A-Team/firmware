@@ -10,25 +10,25 @@ pub mod local_velocity;
 pub mod point_line;
 pub mod point_pivot;
 
-use crate::motion::control_context::ControlContext;
-pub use crate::motion::control_context::ManeuverSetpoints;
+use crate::control_context::ControlContext;
+pub use crate::control_context::ManeuverSetpoints;
 use ateam_common_packets::bindings::{BasicControl, BodyControlMode, PivotDirection};
 use ateam_common_packets::radio::{ManeuverCommand, ManeuverExtendedTelemetry};
 use ateam_controls::linear_trajectory::LinearParams;
 use ateam_controls::pivot_trajectory::{PivotDirection as TrajPivotDirection, PivotParams};
 use ateam_controls::ControlsError;
 
-use crate::motion::maneuvers::global_acceleration::GlobalAccelerationManeuver;
-use crate::motion::maneuvers::global_acceleration_open_loop::GlobalAccelerationOpenLoopManeuver;
-use crate::motion::maneuvers::global_position::GlobalPositionManeuver;
-use crate::motion::maneuvers::global_velocity::GlobalVelocityManeuver;
-use crate::motion::maneuvers::heading_line::HeadingLineManeuver;
-use crate::motion::maneuvers::heading_pivot::HeadingPivotManeuver;
-use crate::motion::maneuvers::local_acceleration::LocalAccelerationManeuver;
-use crate::motion::maneuvers::local_acceleration_open_loop::LocalAccelerationOpenLoopManeuver;
-use crate::motion::maneuvers::local_velocity::LocalVelocityManeuver;
-use crate::motion::maneuvers::point_line::PointLineManeuver;
-use crate::motion::maneuvers::point_pivot::PointPivotManeuver;
+use crate::maneuvers::global_acceleration::GlobalAccelerationManeuver;
+use crate::maneuvers::global_acceleration_open_loop::GlobalAccelerationOpenLoopManeuver;
+use crate::maneuvers::global_position::GlobalPositionManeuver;
+use crate::maneuvers::global_velocity::GlobalVelocityManeuver;
+use crate::maneuvers::heading_line::HeadingLineManeuver;
+use crate::maneuvers::heading_pivot::HeadingPivotManeuver;
+use crate::maneuvers::local_acceleration::LocalAccelerationManeuver;
+use crate::maneuvers::local_acceleration_open_loop::LocalAccelerationOpenLoopManeuver;
+use crate::maneuvers::local_velocity::LocalVelocityManeuver;
+use crate::maneuvers::point_line::PointLineManeuver;
+use crate::maneuvers::point_pivot::PointPivotManeuver;
 
 /// Build [`PivotParams`] from the fields common to both pivot commands, falling
 /// back to the per-field defaults when a limit is left at zero.

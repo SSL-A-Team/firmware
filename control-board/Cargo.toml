@@ -55,8 +55,9 @@ smart-leds = "0.4.0"
 apa102-spi = "0.5.1"
 
 ateam-lib-stm32 = { path = "../lib-stm32", default-features = false  }
-ateam-common-packets = { path = "../software-communication/ateam-common-packets/rust-lib" }
+ateam-common-packets = { path = "../software-communication/ateam-common-packets/rust-lib", features = ["embedded"] }
 ateam-controls = { path = "../controls/ateam-controls", features = ["defmt"] }
+ateam-robot-motion = { path = "../robot-motion", features = ["defmt"] }
 credentials = { path = "../credentials" }
 
 [features]
@@ -67,8 +68,8 @@ hf-capture = []
 # hf-capture with the controller stage signal set instead of the actuator set
 hf-capture-stages = ["hf-capture"]
 # Stage isolation tests: radio parameter id 10 (FF_WHEEL_SLIP_COMP) sets a stage
-# bypass mask (motion/control_context.rs stage_bypass). Never for matches.
-stage-test = []
+# bypass mask (robot-motion control_context.rs stage_bypass). Never for matches.
+stage-test = ["ateam-robot-motion/stage-test"]
 
 [dev-dependencies]
 defmt-test = "0.4.0"

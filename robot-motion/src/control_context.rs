@@ -1,8 +1,8 @@
-use crate::motion::params::controller_params::{
+use crate::params::controller_params::{
     TRACKING_DIVERGENCE_RECOVERY_REST_TICKS, TRACKING_DIVERGENCE_RECOVERY_REST_WHEEL_VEL,
 };
-use crate::motion::accel_trajectory::AccelTrajectory;
-use crate::motion::velocity_ramp::{VelocityFrame, VelocityRamp};
+use crate::accel_trajectory::AccelTrajectory;
+use crate::velocity_ramp::{VelocityFrame, VelocityRamp};
 use ateam_common_packets::bindings::{ParameterCommand, ParameterDataFormat, ParameterName};
 use ateam_common_packets::radio::ManeuverCommand;
 use ateam_controls::defaults::{DEFAULT_EKF_BUFF_LEN, DEFAULT_VISION_BUFF_LEN, EKF_INPUT_LEN, EKF_MEAS_LEN, EKF_STATE_LEN};
@@ -16,7 +16,6 @@ use ateam_controls::{
     sqrtf, z_rotation_mat, ControlsError, Vector2f, Vector3f, Vector4f, Vector6f, Vector8f,
 };
 use core::f32::consts::PI;
-use embassy_time::Instant;
 use libm::{cosf, fabsf, hypotf, remainderf, sinf};
 use nalgebra::{SMatrix, SVector};
 
@@ -181,7 +180,7 @@ pub struct ControlContext {
 
 impl ControlContext {
     pub fn new(dt: f32) -> Self {
-        use crate::motion::params::controller_params;
+        use crate::params::controller_params;
 
         Self {
             robot_model: RobotModel::new(RobotPhysicalParams::default())
@@ -209,6 +208,16 @@ impl ControlContext {
 
     pub fn vision_active(&self) -> bool {
         self.state_estimator.vision_active()
+    }
+
+    /// Minimum capture-to-robot vision latency the state estimator assumes when
+    /// relating the vision capture clock to the robot clock. Defaults to the
+    /// camera pipeline's `DEFAULT_VISION_MIN_LATENCY_US`; a simulated vision
+    /// pipeline is faster. Takes effect on the next vision (re)seed.
+    pub fn set_vision_min_latency_us(&mut self, min_latency_us: u64) {
+        let mut params = self.state_estimator.vision_filter.get_params();
+        params.min_latency_us = min_latency_us;
+        self.state_estimator.vision_filter = VisionFilter::new(params);
     }
 
     /// Whether stage `bit` is bypassed. Always false outside `stage-test` builds.
@@ -248,10 +257,12 @@ impl ControlContext {
     }
 
     /// Run KF vision handling, measurement construction, and state update.
-    /// Returns the EKF buffer-horizon state for telemetry: global position, then
-    /// velocity in the robot's local frame.
+    /// `t_us` is the robot clock (the time base the vision capture timestamps are
+    /// related to). Returns the EKF buffer-horizon state for telemetry: global
+    /// position, then velocity in the robot's local frame.
     pub fn update_state_estimate(
         &mut self,
+        t_us: u64,
         vision_pos_meas: Vector3f,
         vision_t_capture_host_us: u64,
         vision_update: bool,
@@ -281,7 +292,7 @@ impl ControlContext {
         let encoder_vel = self.robot_model.wheel_to_local_vel(&wheel_vel_meas);
 
         self.state_estimator.tick(
-            Instant::now().as_micros(),
+            t_us,
             &imu,
             &encoder_vel,
             vision,
@@ -326,7 +337,7 @@ impl ControlContext {
                 {
                     self.tracking_divergence_state = TrackingDivergenceState::Recovering;
                     self.tracking_recovery_at_rest_ticks = 0;
-                    defmt::warn!("tracking diverged (possible collision), braking");
+                    log_warn!("tracking diverged (possible collision), braking");
                     true
                 } else {
                     false
@@ -348,7 +359,7 @@ impl ControlContext {
                     self.reset_trajectory();
                     self.tracking_divergence_state = TrackingDivergenceState::Normal;
                     self.tracking_recovery_at_rest_ticks = 0;
-                    defmt::warn!("recovery complete, trajectory reset");
+                    log_warn!("recovery complete, trajectory reset");
                     false
                 } else {
                     true
@@ -924,7 +935,7 @@ impl ControlContext {
                 let v = unsafe { cmd.data.f32_ };
                 if v.is_finite() && (0.0..=255.0).contains(&v) {
                     self.stage_bypass = v as u32;
-                    defmt::warn!("STAGE TEST: bypass mask {=u32:#x}", self.stage_bypass);
+                    log_warn!("STAGE TEST: bypass mask {=u32:#x}", self.stage_bypass);
                 }
             }
             ParameterName::FB_POS_LINEAR => {

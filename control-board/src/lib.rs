@@ -29,14 +29,16 @@ pub mod image_hash;
 pub mod imu_calibration;
 pub mod motor;
 // pub mod stspin_motor; // disabled: uses removed stspin bindings, no active users
-pub mod parameter_interface;
+pub use ateam_robot_motion::parameter_interface;
 pub mod pins;
 pub mod robot_state;
 pub mod songs;
 
 pub mod drivers;
-pub mod motion;
 pub mod tasks;
+
+/// Body motion control, in the `ateam-robot-motion` crate (builds on desktop too).
+pub use ateam_robot_motion as motion;
 
 bind_interrupts!(pub struct SystemIrqs {
     USART2 => usart::InterruptHandler<peripherals::USART2>;

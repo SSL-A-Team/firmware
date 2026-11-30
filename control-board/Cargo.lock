@@ -80,6 +80,7 @@ dependencies = [
  "ateam-common-packets",
  "ateam-controls",
  "ateam-lib-stm32",
+ "ateam-robot-motion",
  "const_format",
  "cortex-m",
  "cortex-m-rt",
@@ -141,6 +142,17 @@ dependencies = [
  "num-traits",
  "paste",
  "smart-leds",
+]
+
+[[package]]
+name = "ateam-robot-motion"
+version = "0.1.0"
+dependencies = [
+ "ateam-common-packets",
+ "ateam-controls",
+ "defmt 1.1.1",
+ "libm",
+ "nalgebra",
 ]
 
 [[package]]

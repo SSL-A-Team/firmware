@@ -1,21 +1,21 @@
-use crate::motion::accel_trajectory::{AccelFrame, AccelTrajectory};
-use crate::motion::control_context::{ControlContext, ManeuverSetpoints, TrackedTrajectory};
-use crate::motion::maneuvers::MotionManeuver;
-use ateam_common_packets::bindings::ExtendedGlobalAccelerationTelemetry;
+use crate::accel_trajectory::{AccelFrame, AccelTrajectory};
+use crate::control_context::{ControlContext, ManeuverSetpoints, TrackedTrajectory};
+use crate::maneuvers::MotionManeuver;
+use ateam_common_packets::bindings::ExtendedLocalAccelerationTelemetry;
 use ateam_common_packets::radio::{ManeuverCommand, ManeuverExtendedTelemetry};
 use ateam_controls::ControlsError;
 
-/// Integrates the commanded global-frame acceleration into the trajectory and tracks it
+/// Integrates the commanded robot-frame acceleration into the trajectory and tracks it
 /// closed loop (position PID + feedforward), like the velocity and position maneuvers.
-pub struct GlobalAccelerationManeuver;
+pub struct LocalAccelerationManeuver;
 
-impl GlobalAccelerationManeuver {
+impl LocalAccelerationManeuver {
     pub fn new() -> Self {
         Self
     }
 }
 
-impl MotionManeuver for GlobalAccelerationManeuver {
+impl MotionManeuver for LocalAccelerationManeuver {
     fn entry(&mut self, _cmd: ManeuverCommand, _ctx: &mut ControlContext) {}
 
     fn update(
@@ -23,7 +23,7 @@ impl MotionManeuver for GlobalAccelerationManeuver {
         cmd: ManeuverCommand,
         ctx: &mut ControlContext,
     ) -> Result<(ManeuverSetpoints, ManeuverExtendedTelemetry), ControlsError> {
-        let ManeuverCommand::GlobalAcceleration(c) = cmd else {
+        let ManeuverCommand::LocalAcceleration(c) = cmd else {
             return Ok((ManeuverSetpoints::zero(), ManeuverExtendedTelemetry::Off));
         };
 
@@ -32,11 +32,11 @@ impl MotionManeuver for GlobalAccelerationManeuver {
             Ok(TrackedTrajectory::Accel(AccelTrajectory::new(
                 seed,
                 accel,
-                AccelFrame::Global,
+                AccelFrame::Local,
             )))
         })?;
 
-        let telem = ManeuverExtendedTelemetry::GlobalAcceleration(ExtendedGlobalAccelerationTelemetry { cmd_echo: c });
+        let telem = ManeuverExtendedTelemetry::LocalAcceleration(ExtendedLocalAccelerationTelemetry { cmd_echo: c });
         Ok((setpoints, telem))
     }
 

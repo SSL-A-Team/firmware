@@ -4,7 +4,7 @@
 //! model one control step ahead, and the model is then stepped with the
 //! compensated command.
 
-use crate::motion::params::controller_params::{ENC_MODEL_K, ENC_MODEL_T};
+use crate::params::controller_params::{ENC_MODEL_K, ENC_MODEL_T};
 use ateam_controls::Vector2f;
 use libm::fabsf;
 

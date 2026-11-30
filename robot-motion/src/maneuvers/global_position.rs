@@ -1,6 +1,6 @@
-use crate::motion::control_context::{ControlContext, ManeuverSetpoints, TrackedTrajectory};
-use crate::motion::maneuvers::MotionManeuver;
-use crate::motion::params::controller_params::MAX_CENTRIPETAL_ACC;
+use crate::control_context::{ControlContext, ManeuverSetpoints, TrackedTrajectory};
+use crate::maneuvers::MotionManeuver;
+use crate::params::controller_params::MAX_CENTRIPETAL_ACC;
 use ateam_common_packets::bindings::ExtendedGlobalPositionTelemetry;
 use ateam_common_packets::radio::{ManeuverCommand, ManeuverExtendedTelemetry};
 use ateam_controls::bangbang_trajectory::{BangBangTraj3D, TrajectoryParams};

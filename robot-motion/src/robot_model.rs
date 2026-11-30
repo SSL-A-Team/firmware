@@ -43,7 +43,7 @@ impl RobotModel {
         let t_body_to_wheel = Self::t_body_to_wheel_from_model(robot_constants);
         let ta = t_body_to_wheel.transpose() * t_body_to_wheel;
         if !ta.is_invertible() {
-            defmt::error!("Body velocity to wheel TA matrix is not invertible, cannot calculate the forward dynamics!")
+            log_error!("Body velocity to wheel TA matrix is not invertible, cannot calculate the forward dynamics!")
         }
         let t_wheel_to_body = ta.try_inverse().unwrap() * t_body_to_wheel.transpose();
 
