@@ -74,6 +74,47 @@ impl ManeuverSetpoints {
     }
 }
 
+/// Stage bypass bits for on-robot stage isolation tests. Only settable in
+/// `stage-test` builds (see `ControlContext::stage_bypass`); always clear otherwise.
+pub mod stage_bypass {
+    /// Wheel speed setpoint straight from the commanded velocity (no encoder model).
+    pub const ENC_MODEL: u32 = 1 << 0;
+    /// No acceleration feed-forward current.
+    pub const ACCEL_FF: u32 = 1 << 1;
+    /// No friction feed-forward current.
+    pub const FRICTION_FF: u32 = 1 << 2;
+    /// No half-period rotation compensation of the outputs.
+    pub const ROT_COMP: u32 = 1 << 3;
+    /// No XY position feedback.
+    pub const XY_FB: u32 = 1 << 4;
+    /// No angular position or rate feedback.
+    pub const W_FB: u32 = 1 << 5;
+    /// Anti-jitter scales held at 1.
+    pub const ANTI_JITTER: u32 = 1 << 6;
+    /// No wheel current slope limit.
+    pub const SLOPE_LIMIT: u32 = 1 << 7;
+}
+
+/// Per-tick values of the tracking stages (reference, errors, feedback terms) for
+/// test instrumentation (HF capture, stage tests). Written every tick, never read
+/// by the controller.
+#[derive(Copy, Clone, Default)]
+pub struct TrackingDebug {
+    /// Reference state used this tick (global position and velocity).
+    pub ref_state: Vector6f,
+    /// Reference acceleration used this tick (global; angular: numeric difference).
+    pub ref_accel: Vector3f,
+    /// Anti-jitter scales.
+    pub scale_xy: f32,
+    pub scale_w: f32,
+    /// XY position feedback after the anti-jitter scale, robot frame (m/s).
+    pub p_xy_local: Vector2f,
+    /// Angular position feedback after the anti-jitter scale (rad/s).
+    pub p_w: f32,
+    /// Angular rate feedback after the anti-jitter scale (rad/s).
+    pub rate_fb_w: f32,
+}
+
 /// Trajectory-divergence recovery state. A large unexpected tracking error
 /// (e.g. a collision knocks the robot off course) trips the controller into
 /// `Recovering`, where it commands an active brake until the wheels stop; only
@@ -132,6 +173,10 @@ pub struct ControlContext {
     /// XY acceleration of the trajectory at the end of the previous tick (after its
     /// advance), used as this tick's reference XY acceleration.
     next_ref_accel_xy: Option<Vector2f>,
+    /// Stage values of the current tick (test instrumentation).
+    pub tracking_debug: TrackingDebug,
+    /// Stage bypass mask (`stage_bypass::*`), settable only in `stage-test` builds.
+    pub stage_bypass: u32,
 }
 
 impl ControlContext {
@@ -157,11 +202,19 @@ impl ControlContext {
             last_ref_pos_xy: None,
             last_ref_vel_w: None,
             next_ref_accel_xy: None,
+            tracking_debug: TrackingDebug::default(),
+            stage_bypass: 0,
         }
     }
 
     pub fn vision_active(&self) -> bool {
         self.state_estimator.vision_active()
+    }
+
+    /// Whether stage `bit` is bypassed. Always false outside `stage-test` builds.
+    #[inline(always)]
+    pub fn bypassed(&self, bit: u32) -> bool {
+        cfg!(feature = "stage-test") && (self.stage_bypass & bit) != 0
     }
 
     pub fn applied_vision_measurement(&self) -> Option<(Vector3f, u32, bool)> {
@@ -374,6 +427,8 @@ impl ControlContext {
         let accel_w = self.reference_accel_w(traj_state[5], max_accel_angular);
         self.set_reference(&traj_state);
         let traj_accel = Vector3f::new(accel_xy.x, accel_xy.y, accel_w);
+        self.tracking_debug.ref_state = traj_state;
+        self.tracking_debug.ref_accel = traj_accel;
         Ok(self.calc_tracking_setpoints(traj_state, traj_accel))
     }
 
@@ -395,6 +450,8 @@ impl ControlContext {
     {
         let (traj_state, traj_accel) = self.advance_open_loop(cmd, make_traj)?;
         self.set_reference(&traj_state);
+        self.tracking_debug.ref_state = traj_state;
+        self.tracking_debug.ref_accel = traj_accel;
         let to_local = z_rotation_mat(-self.state_estimate.z);
         let traj_vel: Vector3f = traj_state.fixed_rows::<3>(3).into();
         Ok(ManeuverSetpoints {
@@ -452,9 +509,13 @@ impl ControlContext {
         let traj_vel: Vector3f = traj_state.fixed_rows::<3>(3).into();
         let mut vel = to_local * traj_vel;
         let mut accel = to_local * traj_accel;
-        let k_vel_w = self.pos_fb_w[3];
-        vel.z = traj_vel.z + (traj_vel.z - self.state_estimate[5]) * k_vel_w;
+        let k_vel_w = if self.bypassed(stage_bypass::W_FB) { 0.0 } else { self.pos_fb_w[3] };
+        let rate_fb_w = (traj_vel.z - self.state_estimate[5]) * k_vel_w;
+        vel.z = traj_vel.z + rate_fb_w;
         accel.z = accel_w;
+        self.tracking_debug.ref_state = traj_state;
+        self.tracking_debug.ref_accel = Vector3f::new(traj_accel.x, traj_accel.y, accel_w);
+        self.tracking_debug.rate_fb_w = rate_fb_w;
         Ok(ManeuverSetpoints { body_vel: vel, body_accel: accel })
     }
 
@@ -569,7 +630,7 @@ impl ControlContext {
     /// against the estimate, both scaled by the orientation anti-jitter ramp and
     /// added to the reference angular velocity; the acceleration is scaled by the
     /// same ramp.
-    fn calc_tracking_setpoints(&self, traj_state: Vector6f, traj_accel: Vector3f) -> ManeuverSetpoints {
+    fn calc_tracking_setpoints(&mut self, traj_state: Vector6f, traj_accel: Vector3f) -> ManeuverSetpoints {
         let est = self.state_estimate;
         let heading = est.z;
         let traj_heading = traj_state[2];
@@ -582,7 +643,13 @@ impl ControlContext {
         let mut vel_xy = heading_err_rot * Vector2f::new(traj_vel_local.x, traj_vel_local.y);
         let mut acc_xy = heading_err_rot * Vector2f::new(traj_acc_local.x, traj_acc_local.y);
 
-        let [k_xy, max_xy, aj_xy] = [self.pos_fb_xy[0], self.pos_fb_xy[1], self.pos_fb_xy[2]];
+        let [mut k_xy, max_xy, mut aj_xy] = [self.pos_fb_xy[0], self.pos_fb_xy[1], self.pos_fb_xy[2]];
+        if self.bypassed(stage_bypass::XY_FB) {
+            k_xy = 0.0;
+        }
+        if self.bypassed(stage_bypass::ANTI_JITTER) {
+            aj_xy = 0.0;
+        }
         let err_x = traj_state[0] - est.x;
         let err_y = traj_state[1] - est.y;
         let mut ctrl = Vector2f::new(err_x * k_xy, err_y * k_xy);
@@ -592,18 +659,33 @@ impl ControlContext {
         }
         let scale_xy = anti_jitter_scale(hypotf(err_x, err_y), aj_xy);
         ctrl *= scale_xy;
-        vel_xy += rotate2(-heading) * ctrl;
+        let p_xy_local = rotate2(-heading) * ctrl;
+        vel_xy += p_xy_local;
         acc_xy *= scale_xy;
 
         // W
-        let [k_w, max_w, aj_w, k_vel_w] =
+        let [mut k_w, max_w, mut aj_w, mut k_vel_w] =
             [self.pos_fb_w[0], self.pos_fb_w[1], self.pos_fb_w[2], self.pos_fb_w[3]];
+        if self.bypassed(stage_bypass::W_FB) {
+            k_w = 0.0;
+            k_vel_w = 0.0;
+        }
+        if self.bypassed(stage_bypass::ANTI_JITTER) {
+            aj_w = 0.0;
+        }
         let orient_err = remainderf(traj_heading - heading, 2.0 * PI);
         let pos_ctrl_w = (orient_err * k_w).clamp(-max_w, max_w);
         let scale_w = anti_jitter_scale(fabsf(orient_err), aj_w);
         let ang_vel_err = traj_state[5] - est[5];
         let vel_w = traj_state[5] + (pos_ctrl_w + ang_vel_err * k_vel_w) * scale_w;
         let acc_w = traj_accel.z * scale_w;
+
+        let dbg = &mut self.tracking_debug;
+        dbg.scale_xy = scale_xy;
+        dbg.scale_w = scale_w;
+        dbg.p_xy_local = p_xy_local;
+        dbg.p_w = pos_ctrl_w * scale_w;
+        dbg.rate_fb_w = ang_vel_err * k_vel_w * scale_w;
 
         ManeuverSetpoints {
             body_vel: Vector3f::new(vel_xy.x, vel_xy.y, vel_w),
@@ -652,6 +734,11 @@ impl ControlContext {
             ParameterName::FB_POS_LINEAR => Some(ParameterDataFormat::VEC3_F32),
             ParameterName::FB_POS_ANGULAR => Some(ParameterDataFormat::VEC4_F32),
             ParameterName::VISION_SEED_SAMPLES => Some(ParameterDataFormat::F32),
+            // stage-test builds only: the (otherwise unused) FF_WHEEL_SLIP_COMP id
+            // carries the stage bypass mask, since the radio bridge only forwards
+            // the parameter ids it knows.
+            #[cfg(feature = "stage-test")]
+            ParameterName::FF_WHEEL_SLIP_COMP => Some(ParameterDataFormat::F32),
             _ => None,
         }
     }
@@ -702,6 +789,10 @@ impl ControlContext {
             }
             ParameterName::VISION_SEED_SAMPLES => {
                 reply.data.f32_ = self.state_estimator.vision_filter.get_params().seed_samples as f32;
+            }
+            #[cfg(feature = "stage-test")]
+            ParameterName::FF_WHEEL_SLIP_COMP => {
+                reply.data.f32_ = self.stage_bypass as f32;
             }
             ParameterName::FB_POS_LINEAR => {
                 reply.data.vec3_f32 = self.pos_fb_xy.into();
@@ -827,6 +918,14 @@ impl ControlContext {
                 };
                 // Takes effect on the next vision reseed (apply_command resets afterwards).
                 self.state_estimator.vision_filter = VisionFilter::new(params);
+            }
+            #[cfg(feature = "stage-test")]
+            ParameterName::FF_WHEEL_SLIP_COMP => {
+                let v = unsafe { cmd.data.f32_ };
+                if v.is_finite() && (0.0..=255.0).contains(&v) {
+                    self.stage_bypass = v as u32;
+                    defmt::warn!("STAGE TEST: bypass mask {=u32:#x}", self.stage_bypass);
+                }
             }
             ParameterName::FB_POS_LINEAR => {
                 let v = unsafe { cmd.data.vec3_f32 };
