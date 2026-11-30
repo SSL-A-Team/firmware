@@ -9,6 +9,7 @@ use ateam_controls::defaults::DEFAULT_CONTROL_DT_US;
 use ateam_controls::{Vector3f, Vector4f};
 
 use crate::create_error_telemetry_from_string;
+use crate::motion::params::controller_params::WHEEL_FF_CURRENT_LIMIT_A;
 use ateam_lib_stm32::{
     drivers::boot::stm32_interface, idle_buffered_uart_spawn_tasks, static_idle_buffered_uart,
     util::RateLimiter,
@@ -31,7 +32,6 @@ use crate::{
 
 include_external_cpp_bin! {WHEEL_FW_IMG, "wheel-torque.bin"}
 
-const MAX_CURRENT_MA: f32 = 5000.0; // mA
 /// Loop period beyond DEFAULT_CONTROL_DT_US (us) reported as a scheduling lag.
 const LOOP_PERIOD_LAG_MARGIN_US: u64 = 200;
 /// Period (control ticks) for re-sending wheel velocity loop parameters to the motors.
@@ -636,27 +636,23 @@ impl<
 
             ////////////////// TODO: Move this/delete this //////////////////////
 
-            let mut wheel_ma = wheel_current_cmd * 1000.0;
-            // TODO: remove this safety clamp after testing
-            if wheel_ma.x.abs() > MAX_CURRENT_MA
-                || wheel_ma.y.abs() > MAX_CURRENT_MA
-                || wheel_ma.z.abs() > MAX_CURRENT_MA
-                || wheel_ma.w.abs() > MAX_CURRENT_MA
-            {
-                if self.high_current_err_limiter.is_allowed() {
-                    defmt::warn!(
-                        "high wheel current command detected: {} {} {} {}",
-                        wheel_ma.x as i16,
-                        wheel_ma.y as i16,
-                        wheel_ma.z as i16,
-                        wheel_ma.w as i16
-                    );
-                    self.telemetry_publisher
-                        .publish_immediate(TelemetryPacket::ErrorTelemetry(
-                            create_error_telemetry_from_string("high wheel current rejected"),
-                        ));
-                }
-                wheel_ma = Vector4f::default();
+            // Per-wheel clamp of the feed-forward current (the wheel firmware clamps
+            // the total current again, independently).
+            let ff_limit_ma = WHEEL_FF_CURRENT_LIMIT_A * 1000.0;
+            let unclamped_ma = wheel_current_cmd * 1000.0;
+            let wheel_ma = unclamped_ma.map(|c| c.clamp(-ff_limit_ma, ff_limit_ma));
+            if wheel_ma != unclamped_ma && self.high_current_err_limiter.is_allowed() {
+                defmt::warn!(
+                    "wheel FF current clamped: {} {} {} {}",
+                    unclamped_ma.x as i16,
+                    unclamped_ma.y as i16,
+                    unclamped_ma.z as i16,
+                    unclamped_ma.w as i16
+                );
+                self.telemetry_publisher
+                    .publish_immediate(TelemetryPacket::ErrorTelemetry(
+                        create_error_telemetry_from_string("wheel FF current clamped"),
+                    ));
             }
 
             if ticks_since_trace_print >= TRACE_PRINT_INTERVAL_TICKS {
@@ -709,7 +705,56 @@ impl<
             self.motor_br.set_current_setpoint(wheel_ma.z as i16);
             self.motor_fr.set_current_setpoint(wheel_ma.w as i16);
 
-            #[cfg(feature = "hf-capture")]
+            #[cfg(feature = "hf-capture-stages")]
+            {
+                use super::hf_capture::q;
+                let tick = ctrl_seq_number as i16;
+                let ctx = &robot_controller.control_context;
+                let tr = ctx.tracking_debug;
+                let od = robot_controller.output_debug;
+                let est = ctx.state_estimate;
+                let r = tr.ref_state;
+                let ra = tr.ref_accel;
+                let vu = robot_controller.body_vel_out;
+                let au = robot_controller.body_accel_out;
+                let ws = wheel_vel_cmd;
+                let wm = wheel_vel_meas;
+                let wk = od.wheel_vel_kinematic;
+                let it = od.wheel_current_target;
+                let iff = wheel_ma;
+                let (fa, ff) = (od.ff_accel, od.ff_friction);
+                let vt = od.vel_track;
+                let (mfl, mbl, mbr, mfr) = (&self.motor_fl, &self.motor_bl, &self.motor_br, &self.motor_fr);
+                let ew = libm::remainderf(r[2] - est[(2, 0)], core::f32::consts::TAU);
+                hf_capture.tick(|| {
+                    [
+                        tick,
+                        q(r[0], 1e3), q(r[1], 1e3), q(r[2], 1e3),
+                        q(r[0] - est[(0, 0)], 1e5), q(r[1] - est[(1, 0)], 1e5), q(ew, 1e5),
+                        q(r[3], 1e3), q(r[4], 1e3), q(r[5], 1e3),
+                        q(ra.x, 1e3), q(ra.y, 1e3), q(ra.z, 1e2),
+                        q(est[(5, 0)], 1e3),
+                        q(tr.scale_xy, 1e4), q(tr.scale_w, 1e4),
+                        q(tr.p_xy_local.x, 1e3), q(tr.p_xy_local.y, 1e3), q(tr.p_w, 1e3), q(tr.rate_fb_w, 1e3),
+                        q(vt.x, 1e3), q(vt.y, 1e3), q(vt.z, 1e3),
+                        q(vu.x, 1e3), q(vu.y, 1e3), q(vu.z, 1e3),
+                        q(au.x, 1e3), q(au.y, 1e3), q(au.z, 1e2),
+                        q(fa.x, 1e3), q(fa.y, 1e3), q(fa.z, 1e2),
+                        q(ff.x, 1e3), q(ff.y, 1e3), q(ff.z, 1e2),
+                        q(wk.x, 100.0), q(wk.y, 100.0), q(wk.z, 100.0), q(wk.w, 100.0),
+                        q(ws.x, 100.0), q(ws.y, 100.0), q(ws.z, 100.0), q(ws.w, 100.0),
+                        q(it.x, 1e3), q(it.y, 1e3), q(it.z, 1e3), q(it.w, 1e3),
+                        iff.x as i16, iff.y as i16, iff.z as i16, iff.w as i16,
+                        q(wm.x, 100.0), q(wm.y, 100.0), q(wm.z, 100.0), q(wm.w, 100.0),
+                        mfl.read_current_setpoint_ma(),
+                        mbl.read_current_setpoint_ma(),
+                        mbr.read_current_setpoint_ma(),
+                        mfr.read_current_setpoint_ma(),
+                    ]
+                });
+            }
+
+            #[cfg(all(feature = "hf-capture", not(feature = "hf-capture-stages")))]
             {
                 use super::hf_capture::q;
                 let tick = ctrl_seq_number as i16;
