@@ -30,6 +30,11 @@ const PEAK_ACCEL_RATIO: f32 = (MOTOR_PEAK_CURRENT_A * DEFAULT_PHYS_MOTOR_TORQUE_
     / (DEFAULT_PHYS_R * DEFAULT_PHYS_MASS))
     / (REF_MOTOR_PEAK_CURRENT_A * REF_MOTOR_KM_NM_PER_A / (REF_WHEEL_RADIUS_M * REF_MASS_KG));
 
+/// Per-wheel feed-forward current clamp on the control board (A): the reference
+/// clamps each motor's current command at 9.0 A of its 9.5 A peak motor; the same
+/// fraction of ours (~6.63 A).
+pub const WHEEL_FF_CURRENT_LIMIT_A: f32 = 9.0 / REF_MOTOR_PEAK_CURRENT_A * MOTOR_PEAK_CURRENT_A;
+
 // The wheel velocity loop (gain, anti-jitter) and wheel current limit (95% of motor
 // peak) are scaled the same way and compiled into the wheel motor firmware
 // (motor-controller/bin/wheel-torque/main.h).
@@ -115,7 +120,7 @@ pub const STOP_STATE_LINEAR_SPEED_LIMIT: f32 = 1.25; // m/s (SSL rule limit: 1.5
 /// threshold (via PidController anti-jitter) to avoid fighting encoder
 /// quantization noise near rest.
 ///
-/// BRAKE_MAX_CURRENT_A must stay below MAX_CURRENT_MA / 1000 (5 A).
+/// BRAKE_MAX_CURRENT_A must stay below WHEEL_FF_CURRENT_LIMIT_A.
 pub const BRAKE_KP: f32 = 0.01; // A / (rad/s)
 pub const BRAKE_ANTI_JITTER_RADS: f32 = 5.0; // rad/s
 pub const BRAKE_MAX_CURRENT_A: f32 = 1.0; // A

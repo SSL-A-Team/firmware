@@ -32,3 +32,12 @@
 #define CURRENT_MODE_VOLTAGE_CAP_HEADROOM_PCT 25U
 #define CURRENT_MODE_VOLTAGE_CAP_MARGIN_MA 500U
 #define CURRENT_MODE_VOLTAGE_CAP_KE_TOL_PCT 10U
+
+// TEST ONLY - voltage cap validation (controls test plan, safety section): makes
+// the current sense read CS_FAULT_INJECT_PCT percent of the real current, so the
+// current loop over-drives and only the voltage cap limits the motor current.
+// Never flash this to a robot outside that test.
+// #define CS_FAULT_INJECT_PCT 50U
+#ifdef CS_FAULT_INJECT_PCT
+#warning "CS_FAULT_INJECT_PCT is set: current sensing deliberately reads low (test build)"
+#endif

@@ -1,4 +1,6 @@
-use crate::motion::control_context::{ControlContext, ManeuverSetpoints, TrackingDivergenceState};
+use crate::motion::control_context::{
+    stage_bypass, ControlContext, ManeuverSetpoints, TrackingDebug, TrackingDivergenceState,
+};
 use crate::motion::maneuvers::{requires_vision, ManeuverManager};
 use crate::motion::encoder_model::EncoderModel;
 use crate::motion::params::controller_params::{
@@ -21,6 +23,22 @@ use libm::hypotf;
 // BodyController
 // ---------------------------------------------------------------------------
 
+/// Per-tick values of the output stages (robot frame) for test instrumentation
+/// (HF capture, stage tests). Written every tick, never read by the controller.
+#[derive(Copy, Clone, Default)]
+pub struct OutputDebug {
+    /// Tracking output velocity before rotation compensation and clamping.
+    pub vel_track: Vector3f,
+    /// Acceleration feed-forward part, divided by the output efficiency.
+    pub ff_accel: Vector3f,
+    /// Friction feed-forward part, divided by the output efficiency.
+    pub ff_friction: Vector3f,
+    /// Wheel speeds from the commanded velocity, before the encoder model (rad/s).
+    pub wheel_vel_kinematic: Vector4f,
+    /// Wheel feed-forward current before the slope limit (A).
+    pub wheel_current_target: Vector4f,
+}
+
 pub struct BodyController {
     pub control_context: ControlContext,
     pub maneuver_manager: ManeuverManager,
@@ -32,6 +50,8 @@ pub struct BodyController {
     pub wheel_current_out: Vector4f,
     /// Encoder model the local XY velocity command is pre-compensated with.
     enc_model: EncoderModel,
+    /// Output stage values of the current tick (test instrumentation).
+    pub output_debug: OutputDebug,
     pub telemetry: BodyControlTelemetry,
     pub debug_telemetry: BodyControlExtendedTelemetry,
     /// Commanded maneuver requires vision and vision is inactive: maneuvers are
@@ -51,6 +71,7 @@ impl BodyController {
             wheel_torque_out: Vector4f::default(),
             wheel_current_out: Vector4f::default(),
             enc_model: EncoderModel::new(dt),
+            output_debug: OutputDebug::default(),
             telemetry: Default::default(),
             debug_telemetry: Default::default(),
         }
@@ -135,6 +156,7 @@ impl BodyController {
             || last_command.body_control_mode == BCM_OFF
             || last_command.body_control_mode == BCM_ESTOP_BRAKE;
 
+        self.control_context.tracking_debug = TrackingDebug::default();
         let (setpoints, maneuver_telem) = if hold_maneuvers {
             self.maneuver_manager.reset();
             self.control_context.reset_trajectory();
@@ -153,6 +175,7 @@ impl BodyController {
         // Setpoints are in the local frame at the estimated heading.
         let mut vel = setpoints.body_vel;
         let mut accel = setpoints.body_accel;
+        self.output_debug.vel_track = vel;
 
         // SSL stop state: limit the linear speed of the output (feedback included).
         if last_command.game_state_in_stop() != 0 {
@@ -167,9 +190,11 @@ impl BodyController {
         // Rotation compensation: turn the XY outputs back by half the rotation
         // during the control period.
         let dt = self.control_context.dt;
-        let rot_comp = z_rotation_mat(-self.control_context.state_estimate[5] * dt * 0.5);
-        vel = rot_comp * vel;
-        accel = rot_comp * accel;
+        if !self.control_context.bypassed(stage_bypass::ROT_COMP) {
+            let rot_comp = z_rotation_mat(-self.control_context.state_estimate[5] * dt * 0.5);
+            vel = rot_comp * vel;
+            accel = rot_comp * accel;
+        }
 
         // Clamp body-level velocity before converting to wheel velocity setpoints.
         let vel_clamped_out = Vector3f::new(
@@ -184,19 +209,45 @@ impl BodyController {
 
         // Feed-forward: friction compensation for the commanded velocity plus the
         // commanded acceleration, divided by the output efficiency, to wheel current.
-        let robot_model = &self.control_context.robot_model;
-        let ff_accel = robot_model.feedforward_local_accel(vel, accel);
+        // (acc + F/m) / efficiency is linear, so it is formed as the sum of its
+        // acceleration and friction parts.
+        let ctx = &self.control_context;
+        let robot_model = &ctx.robot_model;
+        let ff_accel_part = if ctx.bypassed(stage_bypass::ACCEL_FF) {
+            Vector3f::zeros()
+        } else {
+            robot_model.feedforward_local_accel(Vector3f::zeros(), accel)
+        };
+        let ff_friction_part = if ctx.bypassed(stage_bypass::FRICTION_FF) {
+            Vector3f::zeros()
+        } else {
+            robot_model.feedforward_local_accel(vel, Vector3f::zeros())
+        };
+        let ff_accel = ff_accel_part + ff_friction_part;
         let target_currents =
             robot_model.torques_to_currents(robot_model.transform_accel2wheel_local() * ff_accel);
 
         // Encoder model: pre-compensate the XY velocity command, then step the model
         // with the compensated command.
-        let vel_comp_xy = self.enc_model.invert(&Vector2f::new(vel.x, vel.y));
-        self.enc_model.step(&vel_comp_xy);
-        let vel_comp = Vector3f::new(vel_comp_xy.x, vel_comp_xy.y, vel.z);
+        let vel_comp = if ctx.bypassed(stage_bypass::ENC_MODEL) {
+            vel
+        } else {
+            let vel_comp_xy = self.enc_model.invert(&Vector2f::new(vel.x, vel.y));
+            self.enc_model.step(&vel_comp_xy);
+            Vector3f::new(vel_comp_xy.x, vel_comp_xy.y, vel.z)
+        };
+
+        self.output_debug.ff_accel = ff_accel_part;
+        self.output_debug.ff_friction = ff_friction_part;
+        self.output_debug.wheel_vel_kinematic = robot_model.transform_vel2wheel_local() * vel;
+        self.output_debug.wheel_current_target = target_currents;
 
         // Wheel current slope limit.
-        let max_step = WHEEL_CURRENT_SLOPE_LIMIT_A_PER_S * dt;
+        let max_step = if ctx.bypassed(stage_bypass::SLOPE_LIMIT) {
+            f32::INFINITY
+        } else {
+            WHEEL_CURRENT_SLOPE_LIMIT_A_PER_S * dt
+        };
         for i in 0..4 {
             let step = (target_currents[i] - self.wheel_current_out[i]).clamp(-max_step, max_step);
             self.wheel_current_out[i] += step;

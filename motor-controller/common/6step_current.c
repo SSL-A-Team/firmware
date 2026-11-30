@@ -636,6 +636,10 @@ void DMA1_Channel1_IRQHandler() {
 
     // read current
     Uint32FixedPoint_t current_measurement = currsen_get_shunt_current_ma();  // U15
+#ifdef CS_FAULT_INJECT_PCT
+    // TEST ONLY (see motor_config.h): current sense reads low by this factor
+    current_measurement = (current_measurement * CS_FAULT_INJECT_PCT) / 100U;
+#endif
     // we need to normalize some values so the fixed point arith has reasonable intermediate computation sizes (32bit)
     // quantize current_measurement to 4096 (12 bits)
     // Max current the sense network should read is ~9A -> 9000mA
