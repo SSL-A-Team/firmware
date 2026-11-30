@@ -129,6 +129,9 @@ pub struct ControlContext {
     /// Previous tick's reference angular velocity, for the numeric-difference
     /// angular acceleration.
     last_ref_vel_w: Option<f32>,
+    /// XY acceleration of the trajectory at the end of the previous tick (after its
+    /// advance), used as this tick's reference XY acceleration.
+    next_ref_accel_xy: Option<Vector2f>,
 }
 
 impl ControlContext {
@@ -153,6 +156,7 @@ impl ControlContext {
             tracking_recovery_at_rest_ticks: 0,
             last_ref_pos_xy: None,
             last_ref_vel_w: None,
+            next_ref_accel_xy: None,
         }
     }
 
@@ -174,6 +178,7 @@ impl ControlContext {
         self.trajectory_open_loop = false;
         self.last_ref_pos_xy = None;
         self.last_ref_vel_w = None;
+        self.next_ref_accel_xy = None;
         self.tracking_divergence_state = TrackingDivergenceState::Normal;
         self.tracking_recovery_at_rest_ticks = 0;
     }
@@ -186,6 +191,7 @@ impl ControlContext {
         self.trajectory_open_loop = false;
         self.last_ref_pos_xy = None;
         self.last_ref_vel_w = None;
+        self.next_ref_accel_xy = None;
     }
 
     /// Run KF vision handling, measurement construction, and state update.
@@ -326,9 +332,12 @@ impl ControlContext {
     /// - No trajectory, or an open-loop one → seed from `state_estimate`.
     ///
     /// # Reference
-    /// Position and velocity are the trajectory sample; the XY acceleration is the
-    /// trajectory's acceleration at the sample, the angular acceleration the
-    /// difference to the previous tick's reference angular velocity, clamped to
+    /// Position and velocity are the trajectory sample. The XY acceleration is the
+    /// acceleration of the previous tick's trajectory one period after its sample (the
+    /// current instant), so a replan's sub-period first segment (float rounding at a
+    /// segment boundary) does not set the whole tick's feed-forward; it is 0 on the
+    /// first tick of a trajectory started from the estimate. The angular acceleration
+    /// is the difference to the previous tick's reference angular velocity, clamped to
     /// `max_accel_angular`.
     pub fn run_traj_track<F>(
         &mut self,
@@ -340,6 +349,7 @@ impl ControlContext {
         F: FnOnce(Vector6f) -> Result<TrackedTrajectory, ControlsError>,
     {
         self.restart_if_xy_error_large();
+        let fresh = self.trajectory.is_none();
         let seed_from_traj = !self.trajectory_open_loop;
         self.plan_if_needed(cmd, seed_from_traj, make_traj)?;
         self.trajectory_open_loop = false;
@@ -349,13 +359,21 @@ impl ControlContext {
             .trajectory
             .as_mut()
             .ok_or(ControlsError::InvalidInput)?;
-        let (traj_state, traj_accel) = traj.sample();
+        let (traj_state, sample_accel) = traj.sample();
         // After this, traj.sample() returns the state at the start of the next tick.
         traj.tick(dt);
+        let end_accel = traj.sample().1;
+        let accel_xy = if fresh {
+            Vector2f::zeros()
+        } else {
+            self.next_ref_accel_xy
+                .unwrap_or(Vector2f::new(sample_accel.x, sample_accel.y))
+        };
+        self.next_ref_accel_xy = Some(Vector2f::new(end_accel.x, end_accel.y));
 
         let accel_w = self.reference_accel_w(traj_state[5], max_accel_angular);
         self.set_reference(&traj_state);
-        let traj_accel = Vector3f::new(traj_accel.x, traj_accel.y, accel_w);
+        let traj_accel = Vector3f::new(accel_xy.x, accel_xy.y, accel_w);
         Ok(self.calc_tracking_setpoints(traj_state, traj_accel))
     }
 
@@ -453,6 +471,7 @@ impl ControlContext {
     {
         self.plan_if_needed(cmd, true, make_traj)?;
         self.trajectory_open_loop = true;
+        self.next_ref_accel_xy = None;
 
         let heading = self.state_estimate.z;
         let traj = self
