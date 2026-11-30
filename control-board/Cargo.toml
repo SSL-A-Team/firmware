@@ -64,6 +64,11 @@ default = []
 no-private-credentials = ["credentials/no-private-credentials"]
 # 1 kHz control-loop signal capture streamed over defmt (tasks/hf_capture.rs)
 hf-capture = []
+# hf-capture with the controller stage signal set instead of the actuator set
+hf-capture-stages = ["hf-capture"]
+# Stage isolation tests: radio parameter id 10 (FF_WHEEL_SLIP_COMP) sets a stage
+# bypass mask (motion/control_context.rs stage_bypass). Never for matches.
+stage-test = []
 
 [dev-dependencies]
 defmt-test = "0.4.0"
