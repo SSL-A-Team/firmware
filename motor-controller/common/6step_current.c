@@ -28,6 +28,15 @@ typedef enum _MotorControlMode {
 
 static volatile MotorControlMode motor_control_mode = DUTY;
 static volatile MotorDirection_t commanded_motor_direction = CLOCKWISE;
+
+#ifdef CURRENT_MODE_VOLTAGE_CAP_HEADROOM_PCT
+// Current-mode voltage cap (see motor_config.h): commanded current magnitude, and the
+// largest voltage the current loop may apply for it.
+static volatile uint16_t cap_commanded_current_ma = 0;
+static volatile uint16_t current_mode_voltage_cap_mv = 0;
+static volatile bool current_mode_voltage_cap_active = false;
+static void update_current_mode_voltage_cap();
+#endif
 static volatile uint16_t current_duty_cycle = 0;
 static volatile uint8_t hall_recorded_state_on_transition = 0;
 static volatile bool motor_output_enabled = false;
@@ -684,6 +693,14 @@ void DMA1_Channel1_IRQHandler() {
     // if we're not in CURRENT mode, then the user has directly set the voltage/dc via the public function
     // in that case, this callback is collecting logging data and averaging/update bus voltage for VOLTAGE mode
     if (motor_control_mode == CURRENT) {
+#ifdef CURRENT_MODE_VOLTAGE_CAP_HEADROOM_PCT
+        // Independent of the current measurement: never apply more voltage than the
+        // motor model needs to drive the allowed current.
+        current_mode_voltage_cap_active = voltage_sp_mv > current_mode_voltage_cap_mv;
+        if (current_mode_voltage_cap_active) {
+            voltage_sp_mv = current_mode_voltage_cap_mv;
+        }
+#endif
         set_voltage(voltage_sp_mv);    
     }
 
@@ -732,6 +749,9 @@ void DMA1_Channel1_IRQHandler() {
         flag_1ms = true;
 
         cs_update_estimates((uint16_t) avg_current);
+#ifdef CURRENT_MODE_VOLTAGE_CAP_HEADROOM_PCT
+        update_current_mode_voltage_cap();
+#endif
         if (measured_vbus_voltage > 0) {
             duty_per_mv_s0f16 = ((uint32_t) MAX_DUTYCYCLE_COMMAND << 16) / (uint32_t) measured_vbus_voltage;
         }
@@ -1089,7 +1109,50 @@ static void set_current(uint16_t current_ma) {
     // map current_ma to 4096
     Uint16FixedPoint_t scaled_current = (current_ma * S0F16_4096_OVER_9000) >> 16;
     fxptpi_setpoint(&current_controller, (Int16FixedPoint_t) scaled_current);
+
+#ifdef CURRENT_MODE_VOLTAGE_CAP_HEADROOM_PCT
+    // recompute right away so a current step is not held to the previous command's cap
+    cap_commanded_current_ma = current_ma;
+    update_current_mode_voltage_cap();
+#endif
 }
+
+#ifdef CURRENT_MODE_VOLTAGE_CAP_HEADROOM_PCT
+/**
+ * @brief largest voltage the current loop may apply for the commanded current
+ *
+ * V_cap = R_loop * I_allow + back-EMF, I_allow = |I_cmd| * (1 + headroom) + margin.
+ * Speed comes from the halls only (the encoder is a separate failure domain), and
+ * the back-EMF estimate is biased by the Ke tolerance in the conservative
+ * direction: reduced when it opposes the applied voltage, increased when the rotor
+ * turns against the commanded direction (plugging, where it adds to it).
+ */
+static void update_current_mode_voltage_cap() {
+    uint32_t i_allow_ma = ((uint32_t) cap_commanded_current_ma * (100U + CURRENT_MODE_VOLTAGE_CAP_HEADROOM_PCT)) / 100U
+            + CURRENT_MODE_VOLTAGE_CAP_MARGIN_MA;
+    int32_t cap_mv = (int32_t) ((i_allow_ma * MOTOR_R_LOOP_MOHM) / 1000U);
+
+    int16_t vel_drads = pwm6step_hall_get_rps_estimate();  // 0 when stale/invalid
+    int32_t vel_mag = (vel_drads < 0) ? -((int32_t) vel_drads) : (int32_t) vel_drads;
+    int32_t bemf_mv = ((int32_t) MOTOR_KE_MV_PER_DRAD_Q8 * vel_mag) >> 8;
+    if (hall_detected_direction != commanded_motor_direction) {
+        cap_mv -= (bemf_mv * (100 + CURRENT_MODE_VOLTAGE_CAP_KE_TOL_PCT)) / 100;
+    } else {
+        cap_mv += (bemf_mv * (100 - CURRENT_MODE_VOLTAGE_CAP_KE_TOL_PCT)) / 100;
+    }
+
+    if (cap_mv < 0) {
+        cap_mv = 0;
+    } else if (cap_mv > (int32_t) UINT16_MAX) {
+        cap_mv = UINT16_MAX;
+    }
+    current_mode_voltage_cap_mv = (uint16_t) cap_mv;
+}
+
+bool pwm6step_current_mode_voltage_cap_active() {
+    return current_mode_voltage_cap_active;
+}
+#endif
 
 void pwm6step_set_current(int16_t current_ma) {
     MotorDirection_t prev_direction = commanded_motor_direction;
