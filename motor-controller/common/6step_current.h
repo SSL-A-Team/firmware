@@ -116,9 +116,6 @@ void pwm6step_set_duty_cycle(int16_t duty_cycle);
 void pwm6step_set_duty_cycle_f(float duty_cycle_pct);
 void pwm6step_set_voltage(int16_t voltage_mv);
 void pwm6step_set_current(int16_t current_ma);
-#ifdef CURRENT_MODE_VOLTAGE_CAP_HEADROOM_PCT
-bool pwm6step_current_mode_voltage_cap_active();
-#endif
 void pwm6step_set_output_current_limit(int16_t output_current_limit_ma);
 
 // timekeeping

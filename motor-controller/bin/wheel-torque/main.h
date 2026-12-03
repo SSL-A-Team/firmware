@@ -63,14 +63,14 @@
 // Current allowed while the wheel is (nearly) stalled: the same as turning (the
 // reference design has no speed-dependent limit). Bounded by the I2T budget below.
 #define MAX_CURR_WHEEL_BOOST MAX_CURR_WHEEL_TURNING
-// Wheel velocity loop defaults, scaled from a reference direct-drive design (P only,
-// 1.100 A/(rad/s), anti-jitter 1.364 rad/s; 2.78 kg robot, 32 mm wheels, 0.0369 N*m/A
-// motors) by our hardware (2.7 kg, 30 mm wheels, 0.0335 N*m/A; see ateam-controls
-// defaults.rs):
-// - gain for the same body velocity-loop bandwidth, x (m * r^2 / Km)_ours / (...)_ref
-// - anti-jitter for the same body speed, x r_ref / r_ours
-#define WHEEL_VEL_KP_MA_PER_RADS (1100.0f * (2.7f * 0.030f * 0.030f / 0.0335f) / (2.78f * 0.032f * 0.032f / 0.0369f))
-#define WHEEL_VEL_ANTI_JITTER_RADS (1.364f * 0.032f / 0.030f)
+// Wheel velocity loop defaults (P only). The gain scaled from a reference direct-drive
+// design (1.100 A/(rad/s); 2.78 kg robot, 32 mm wheels, 0.0369 N*m/A motors) by our
+// hardware (2.7 kg, 30 mm wheels, 0.0335 N*m/A), 1.034 A/(rad/s), limit-cycled at the
+// current clamp on robot 2 (on the stand and holding still on the floor), so the loop
+// runs at a lower hand-set gain and a wider anti-jitter band until it is tuned (test
+// plan 1.5).
+#define WHEEL_VEL_KP_MA_PER_RADS 300.0f
+#define WHEEL_VEL_ANTI_JITTER_RADS 1.57f
 // I2T thermal budget above the continuous limit (MAX_CURR_WHEEL_NOT_TURNING), in A^2*s
 // (1 s at 4 A; ~0.29 s at MAX_CURR_WHEEL_TURNING). Once spent, current is limited to
 // the continuous limit at any speed until it recovers (~2.4 s at zero current).

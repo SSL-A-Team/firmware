@@ -433,6 +433,9 @@ impl<
                 .set_enable_telemetry(self.telemetry_enabled as u32);
             cmd.data
                 .motion
+                .set_enable_motion(self.motion_enabled as u32);
+            cmd.data
+                .motion
                 .set_cs_vel_source_encoder(self.cs_vel_source_encoder as u32);
             cmd.data.motion.motion_control_type = self.motion_type;
             cmd.data.motion.setpoint = self.setpoint;
@@ -507,6 +510,10 @@ impl<
     pub fn check_hall_error(&self) -> bool {
         return self.current_state.hall_power_error() != 0
             || self.current_state.hall_disconnected_error() != 0;
+    }
+
+    pub fn read_torque_limited(&self) -> bool {
+        return self.current_state.torque_limited() != 0;
     }
 
     pub fn read_rads(&self) -> f32 {

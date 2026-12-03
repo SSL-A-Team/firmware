@@ -309,8 +309,11 @@ int main() {
         // process any command or parameter packets
         read_packets();
 
-        // "soft" error conditions zero out the motor setpoint
-        if (!allow_motor_to_run()) {
+        // "soft" error conditions (command timeout, motor error, UART fault) and a
+        // cleared enable_motion turn the motor off, not just zero the setpoints: a
+        // velocity loop left running against a zero setpoint can still drive current.
+        if (!allow_motor_to_run() || !motor_command_packet.enable_motion) {
+            motor_command_packet.motion_control_type = CCM_MCT_MOTOR_OFF;
             motor_command_packet.current_setpoint_ma = 0;
             motor_command_packet.setpoint = 0.0f;
         }
@@ -328,6 +331,10 @@ int main() {
         switch (motor_command_packet.motion_control_type) {
             case CCM_MCT_MOTOR_OFF:
                 pwm6step_set_duty_cycle(0);
+                vel_velcur_controller.eI = 0.0f;
+                vel_velcur_controller.prev_err = 0.0f;
+                vel_cur_component = 0.0f;
+                response_packet.current_telemetry.current_setpoint_ma = 0;
                 break;
             case CCM_MCT_DUTY_OPENLOOP:
                 pwm6step_set_duty_cycle_f(motor_command_packet.setpoint);
