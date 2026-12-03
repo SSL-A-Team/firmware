@@ -175,6 +175,7 @@ impl BodyController {
         // Setpoints are in the local frame at the estimated heading.
         let mut vel = setpoints.body_vel;
         let mut accel = setpoints.body_accel;
+        let mut vel_ref = setpoints.body_vel_ref;
         self.output_debug.vel_track = vel;
 
         // SSL stop state: limit the linear speed of the output (feedback included).
@@ -185,6 +186,12 @@ impl BodyController {
                 vel.x *= scale;
                 vel.y *= scale;
             }
+            let ref_speed = hypotf(vel_ref.x, vel_ref.y);
+            if ref_speed > STOP_STATE_LINEAR_SPEED_LIMIT {
+                let scale = STOP_STATE_LINEAR_SPEED_LIMIT / ref_speed;
+                vel_ref.x *= scale;
+                vel_ref.y *= scale;
+            }
         }
 
         // Rotation compensation: turn the XY outputs back by half the rotation
@@ -194,6 +201,7 @@ impl BodyController {
             let rot_comp = z_rotation_mat(-self.control_context.state_estimate[5] * dt * 0.5);
             vel = rot_comp * vel;
             accel = rot_comp * accel;
+            vel_ref = rot_comp * vel_ref;
         }
 
         // Clamp body-level velocity before converting to wheel velocity setpoints.
@@ -207,7 +215,7 @@ impl BodyController {
         self.body_vel_out = vel;
         self.body_accel_out = accel;
 
-        // Feed-forward: friction compensation for the commanded velocity plus the
+        // Feed-forward: friction compensation (body_vel_ref) plus the
         // commanded acceleration, divided by the output efficiency, to wheel current.
         // (acc + F/m) / efficiency is linear, so it is formed as the sum of its
         // acceleration and friction parts.
@@ -218,10 +226,18 @@ impl BodyController {
         } else {
             robot_model.feedforward_local_accel(Vector3f::zeros(), accel)
         };
+        // Friction direction from the output velocity without the angular rate
+        // feedback (see ManeuverSetpoints::body_vel_ref), stop-limited, rotation-
+        // compensated and clamped like vel_u.
+        let vel_ref = Vector3f::new(
+            vel_ref.x.clamp(-BODY_VEL_CLAMP_LINEAR, BODY_VEL_CLAMP_LINEAR),
+            vel_ref.y.clamp(-BODY_VEL_CLAMP_LINEAR, BODY_VEL_CLAMP_LINEAR),
+            vel_ref.z.clamp(-BODY_VEL_CLAMP_ANGULAR, BODY_VEL_CLAMP_ANGULAR),
+        );
         let ff_friction_part = if ctx.bypassed(stage_bypass::FRICTION_FF) {
             Vector3f::zeros()
         } else {
-            robot_model.feedforward_local_accel(vel, Vector3f::zeros())
+            robot_model.feedforward_local_accel(vel_ref, Vector3f::zeros())
         };
         let ff_accel = ff_accel_part + ff_friction_part;
         let target_currents =

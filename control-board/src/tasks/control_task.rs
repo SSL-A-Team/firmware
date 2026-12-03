@@ -606,6 +606,16 @@ impl<
             }
             let (wheel_current_cmd, wheel_vel_cmd) = if in_hard_stop {
                 self.active_brake_controller.reset();
+                // Motors off (no drive, the wheel speed loop does not run). The next
+                // command packet restores the motion type.
+                self.motor_fl
+                    .set_motion_type(CcmMotionControlType::CCM_MCT_MOTOR_OFF);
+                self.motor_bl
+                    .set_motion_type(CcmMotionControlType::CCM_MCT_MOTOR_OFF);
+                self.motor_br
+                    .set_motion_type(CcmMotionControlType::CCM_MCT_MOTOR_OFF);
+                self.motor_fr
+                    .set_motion_type(CcmMotionControlType::CCM_MCT_MOTOR_OFF);
                 (Vector4f::default(), Vector4f::default())
             } else if in_active_brake {
                 // Force current-only mode every tick while braking so the motion
