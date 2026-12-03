@@ -63,6 +63,12 @@ impl Trajectory for TrackedTrajectory {
 pub struct ManeuverSetpoints {
     pub body_vel: Vector3f,
     pub body_accel: Vector3f,
+    /// Velocity that sets the friction feed-forward direction: `body_vel` without the
+    /// angular rate feedback (local frame at the estimated heading). The rate feedback
+    /// carries gyro noise well above the friction deadband, which flipped the Coulomb
+    /// term nearly every tick; the position feedback is kept so friction is still
+    /// compensated for the corrections it commands (else holds stick short).
+    pub body_vel_ref: Vector3f,
 }
 
 impl ManeuverSetpoints {
@@ -70,6 +76,7 @@ impl ManeuverSetpoints {
         Self {
             body_vel: Vector3f::zeros(),
             body_accel: Vector3f::zeros(),
+            body_vel_ref: Vector3f::zeros(),
         }
     }
 }
@@ -457,6 +464,7 @@ impl ControlContext {
         Ok(ManeuverSetpoints {
             body_vel: to_local * traj_vel,
             body_accel: to_local * traj_accel,
+            body_vel_ref: to_local * traj_vel,
         })
     }
 
@@ -507,7 +515,8 @@ impl ControlContext {
 
         let to_local = z_rotation_mat(-heading);
         let traj_vel: Vector3f = traj_state.fixed_rows::<3>(3).into();
-        let mut vel = to_local * traj_vel;
+        let vel_ref = to_local * traj_vel;
+        let mut vel = vel_ref;
         let mut accel = to_local * traj_accel;
         let k_vel_w = if self.bypassed(stage_bypass::W_FB) { 0.0 } else { self.pos_fb_w[3] };
         let rate_fb_w = (traj_vel.z - self.state_estimate[5]) * k_vel_w;
@@ -516,7 +525,7 @@ impl ControlContext {
         self.tracking_debug.ref_state = traj_state;
         self.tracking_debug.ref_accel = Vector3f::new(traj_accel.x, traj_accel.y, accel_w);
         self.tracking_debug.rate_fb_w = rate_fb_w;
-        Ok(ManeuverSetpoints { body_vel: vel, body_accel: accel })
+        Ok(ManeuverSetpoints { body_vel: vel, body_accel: accel, body_vel_ref: vel_ref })
     }
 
     /// Plan if needed (seeded from the current trajectory state when one exists),
@@ -690,6 +699,7 @@ impl ControlContext {
         ManeuverSetpoints {
             body_vel: Vector3f::new(vel_xy.x, vel_xy.y, vel_w),
             body_accel: Vector3f::new(acc_xy.x, acc_xy.y, acc_w),
+            body_vel_ref: Vector3f::new(vel_xy.x, vel_xy.y, traj_state[5] + pos_ctrl_w * scale_w),
         }
     }
 
