@@ -45,7 +45,7 @@ checkers and the Foxglove stage view).
 | S10 | Wheel FF current slope limit (0.37 A per 1 ms tick); per-wheel clamp 6.63 A | `body_controller.rs`, `control_task.rs` |
 | S11 | Encoder model: XY command pre-compensated by inverting a first-order lag (K, T·\|u\| + 1 ms), 10 iterations | `encoder_model.rs` |
 | S12 | Wheel speed loop on the motor board (4000-count encoder, 100 Hz LPF, 0.3 A/(rad/s), anti-jitter 1.57 rad/s) | `motor-controller/bin/wheel-torque` |
-| S13 | Motor current: FF + speed loop, clamp 6.65 A, I²t (11.3 A²s above 2.16 A) | `motor-controller/common/6step_current.c` |
+| S13 | Motor current: FF + speed loop, clamp 6.65 A, I²t (11.3 A²s above 2.12 A) | `motor-controller/common/6step_current.c` |
 | S14 | Robot (plant) | |
 | S15 | State estimator (unchanged by this work; validated only where the stages depend on it) | `ateam-controls/src/state_estimation.rs` |
 
@@ -153,7 +153,7 @@ supply current or clamp meter on one motor lead.
 1. Command 3 A, then 6 A, then 8 A, each for 1 s. Measured phase current follows
    the setpoint up to 6.65 A and is clamped there (8 A → ≤ 6.65 A).
 2. Command 6.6 A held for 3 s. Expect full current for ~0.29 s
-   (11.3 A²s / (6.65² − 2.16²) A²), then a drop to ≤ 2.2 A continuous.
+   (11.3 A²s / (6.65² − 2.12²) A²), then a drop to ≤ 2.15 A continuous.
 3. Wait 10 s, repeat: the budget recovers (it is not latched).
 
 Fail → wheel firmware limits (`main.h`, `6step_current.c`): do not continue.
