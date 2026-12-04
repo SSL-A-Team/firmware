@@ -121,7 +121,7 @@ gain or bypass claim fails exactly the expected stage.
 
 - Until Phase 0 passes, the robot is on the stand or on the bench only.
 - On the floor, always use a test script with a safety monitor (tether box, speed,
-  current, telemetry and vision staleness); keep a hand on the e-stop / kill switch.
+  current, telemetry and vision staleness).
   The firmware stops the robot itself 0.5 s after commands stop.
 - After any test that drove high current, touch-check (or IR) motors and the JST
   ACHF phase and ZE power connectors. These connectors are rated 2.5 A and 2 A per
