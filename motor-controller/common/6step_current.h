@@ -64,7 +64,12 @@ typedef struct MotorErrors {
 #define MAP_MAX_DUTY_TO_ARR_DUTY(dc) (dc / SCALING_FACTOR)
 
 #define ARR_VALUE (NUM_RAW_DC_STEPS)
-#define ARR_REG_VALUE (ARR_VALUE - 1)
+// TIM1 runs center-aligned, period = 2 * ARR clocks, so the register holds
+// ARR_VALUE itself: 600 -> 1200 clocks -> 40.000 kHz at 48 MHz. It held
+// ARR_VALUE - 1 before, which ran the PWM, and every rate derived from the
+// period count (1 ms loop tick, CcmResponse timestamp), 0.167% fast.
+// Duty compares span 0..ARR_VALUE: CCR = 0 is 0%, CCR >= ARR holds OCxREF high.
+#define ARR_REG_VALUE (ARR_VALUE)
 
 ///////////////////////////////////
 //  CURRENT SENSE INSTRUMENTATION //
@@ -120,6 +125,13 @@ void pwm6step_set_output_current_limit(int16_t output_current_limit_ma);
 
 // timekeeping
 bool pwm6step_1ms_flag();
+// count of 1 ms ticks since boot, wrapping; raised together with the 1 ms flag
+uint16_t pwm6step_get_1ms_tick_count();
+// worst single current loop interrupt, SysTick cycles, since the last call
+uint16_t pwm6step_prof_take_irq_max_cyc();
+// most current loop interrupt time within one 1 ms tick, SysTick cycles,
+// since the last call
+uint16_t pwm6step_prof_take_irq_per_ms_cyc();
 uint32_t pwm6step_get_pwm_period_count();
 
 // hall velocity estimate

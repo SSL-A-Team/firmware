@@ -16,6 +16,15 @@
 //! Acceptance: every interval of every wheel within 1000 us +- 100 us, with no
 //! lost packets. Each window reports PASS/FAIL for both `rx` and `mc`.
 //!
+//! Hall vs encoder: each telemetry frame carries two independent motor shaft
+//! velocity estimates, `hall_vel_est_drads` (hall edge period) and
+//! `wheel_vel_rads` (encoder, filtered). A `VEL` line per wheel per window
+//! compares them, to catch a wheel running away on a bad estimate.
+//!
+//! Profiling: each telemetry frame also carries one multiplexed main loop
+//! profiling value (CcmProfSlot). A `PRF` line per wheel per window gives the
+//! worst stage times, interrupt cost and overrun ticks.
+//!
 //! Buttons:
 //!   LEFT / RIGHT  cycle mode (OFF, CURRENT 0 mA, CURRENT spin, VEL_CURRENT spin)
 //!   UP / DOWN     adjust the spin setpoint for the active spin mode
@@ -32,7 +41,9 @@
 use core::cell::RefCell;
 
 use ateam_common_packets::bindings::{
-    CcmMotionControlType, CcmResponse, CcmResponseType::CCM_RESP_TELEM,
+    CcmCurrentSenseTelemetry, CcmCurrentTelemetry, CcmMotionControlType, CcmProfSlot,
+    CCM_PROF_CYCLES_PER_US, CcmMotionTelemetry, CcmResponse,
+    CcmResponseType::CCM_RESP_TELEM, CcmTelemetry, CcmVelocityTelemetry,
     CCM_RESP_TIMESTAMP_US_PER_COUNT,
 };
 use ateam_lib_stm32::{
@@ -100,6 +111,33 @@ const CMD_PERIOD_US: u64 = 1000;
 const REPORT_PERIOD_MS: u32 = 1000;
 /// Print the cumulative summary every this many windows.
 const TOTAL_REPORT_EVERY: u32 = 5;
+
+/// Run the AUTO_STEPS sequence instead of waiting for buttons. Each step lasts
+/// AUTO_STEP_S seconds: one settle window, then totals printed every
+/// TOTAL_REPORT_EVERY seconds. After the last step the motors are turned off.
+const AUTO_SEQUENCE: bool = true;
+// one settle window, three totals periods, then two more windows so the last
+// VTOT and PTOT lines print before the step changes
+const AUTO_STEP_S: u32 = 1 + 3 * TOTAL_REPORT_EVERY + 2;
+/// (mode, burst). Spin steps use the default spin setpoints.
+const AUTO_STEPS: [(Mode, bool); 5] = [
+    (Mode::Off, false),
+    (Mode::CurrentZero, false),
+    (Mode::CurrentSpin, false),
+    (Mode::VelCurrentSpin, false),
+    (Mode::VelCurrentSpin, true),
+];
+
+/// Print per wheel WIN lines on non-totals windows. Off by default: with the
+/// VEL lines every window that is too much for the RTT buffer.
+const PRINT_WIN_LINES: bool = false;
+
+/// Hall and encoder velocity disagree when they differ by more than this
+/// floor plus a fraction of the encoder speed (motor shaft rad/s). The floor
+/// covers hall quantization at low speed; the fraction covers the encoder IIR
+/// lag against the unfiltered hall estimate while accelerating.
+const VEL_MISMATCH_FLOOR_RADS: f32 = 5.0;
+const VEL_MISMATCH_FRAC: f32 = 0.25;
 
 /// Acceptance band for every interval, us.
 const NOMINAL_US: u32 = 1000;
@@ -273,6 +311,136 @@ impl SignedStats {
     }
 }
 
+/// One telemetry frame's velocity and fault fields.
+#[derive(Clone, Copy)]
+struct VelSample {
+    /// hall estimate, motor shaft rad/s
+    hall: f32,
+    /// encoder estimate, motor shaft rad/s
+    enc: f32,
+    /// CcmTelemetry error and reset bits, raw
+    flags: u16,
+}
+
+fn vel_mismatch(err: f32, enc: f32) -> bool {
+    libm::fabsf(err) > VEL_MISMATCH_FLOOR_RADS + VEL_MISMATCH_FRAC * libm::fabsf(enc)
+}
+
+/// Hall vs encoder agreement. The two estimates may use opposite sign
+/// conventions, so both `enc - hall` and `enc + hall` are tracked and the
+/// report uses whichever fits better.
+#[derive(Clone, Copy)]
+struct VelStats {
+    n: u32,
+    sum_enc: f32,
+    sum_hall: f32,
+    max_abs_enc: f32,
+    max_abs_hall: f32,
+    /// [same sign, opposite sign]
+    sum_abs_err: [f32; 2],
+    mismatches: [u32; 2],
+    /// (err, hall, enc) of the largest |err|
+    worst: [(f32, f32, f32); 2],
+    /// hall reported 0 (no valid estimate) while the encoder said moving
+    hall_dropouts: u32,
+    flags_or: u16,
+}
+
+impl VelStats {
+    const fn new() -> Self {
+        Self {
+            n: 0,
+            sum_enc: 0.0,
+            sum_hall: 0.0,
+            max_abs_enc: 0.0,
+            max_abs_hall: 0.0,
+            sum_abs_err: [0.0; 2],
+            mismatches: [0; 2],
+            worst: [(0.0, 0.0, 0.0); 2],
+            hall_dropouts: 0,
+            flags_or: 0,
+        }
+    }
+
+    fn add(&mut self, v: &VelSample) {
+        self.n += 1;
+        self.sum_enc += v.enc;
+        self.sum_hall += v.hall;
+        self.max_abs_enc = self.max_abs_enc.max(libm::fabsf(v.enc));
+        self.max_abs_hall = self.max_abs_hall.max(libm::fabsf(v.hall));
+        self.flags_or |= v.flags;
+        if v.hall == 0.0 && libm::fabsf(v.enc) > VEL_MISMATCH_FLOOR_RADS {
+            self.hall_dropouts += 1;
+        }
+        for (i, err) in [v.enc - v.hall, v.enc + v.hall].into_iter().enumerate() {
+            self.sum_abs_err[i] += libm::fabsf(err);
+            if vel_mismatch(err, v.enc) {
+                self.mismatches[i] += 1;
+            }
+            if libm::fabsf(err) > libm::fabsf(self.worst[i].0) {
+                self.worst[i] = (err, v.hall, v.enc);
+            }
+        }
+    }
+
+    fn merge(&mut self, o: &Self) {
+        self.n += o.n;
+        self.sum_enc += o.sum_enc;
+        self.sum_hall += o.sum_hall;
+        self.max_abs_enc = self.max_abs_enc.max(o.max_abs_enc);
+        self.max_abs_hall = self.max_abs_hall.max(o.max_abs_hall);
+        self.hall_dropouts += o.hall_dropouts;
+        self.flags_or |= o.flags_or;
+        for i in 0..2 {
+            self.sum_abs_err[i] += o.sum_abs_err[i];
+            self.mismatches[i] += o.mismatches[i];
+            if libm::fabsf(o.worst[i].0) > libm::fabsf(self.worst[i].0) {
+                self.worst[i] = o.worst[i];
+            }
+        }
+    }
+
+    /// 0 if the estimates share a sign convention, 1 if opposite.
+    fn sign_idx(&self) -> usize {
+        if self.sum_abs_err[1] < self.sum_abs_err[0] {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+/// Main loop profiling, worst case per CcmProfSlot (SysTick cycles) plus
+/// overrun ticks accumulated from the cumulative counter.
+#[derive(Clone, Copy)]
+struct ProfStats {
+    max_cyc: [u16; CcmProfSlot::CCM_PROF_NUM_SLOTS as usize],
+    overrun_ticks: u32,
+    frames: u32,
+}
+
+impl ProfStats {
+    const fn new() -> Self {
+        Self {
+            max_cyc: [0; CcmProfSlot::CCM_PROF_NUM_SLOTS as usize],
+            overrun_ticks: 0,
+            frames: 0,
+        }
+    }
+
+    fn merge(&mut self, o: &Self) {
+        for (a, b) in self.max_cyc.iter_mut().zip(o.max_cyc.iter()) {
+            *a = (*a).max(*b);
+        }
+        self.overrun_ticks += o.overrun_ticks;
+        self.frames += o.frames;
+    }
+
+    fn us(&self, slot: CcmProfSlot::Type) -> f32 {
+        self.max_cyc[slot as usize] as f32 / CCM_PROF_CYCLES_PER_US as f32
+    }
+}
+
 #[derive(Clone, Copy)]
 struct WindowStats {
     /// Telemetry packets received.
@@ -292,6 +460,8 @@ struct WindowStats {
     /// for the clock ratio.
     host_us: u64,
     motor_us: u64,
+    vel: VelStats,
+    prof: ProfStats,
 }
 
 impl WindowStats {
@@ -307,6 +477,8 @@ impl WindowStats {
             d: SignedStats::new(),
             host_us: 0,
             motor_us: 0,
+            vel: VelStats::new(),
+            prof: ProfStats::new(),
         }
     }
 
@@ -321,6 +493,8 @@ impl WindowStats {
         self.d.merge(&other.d);
         self.host_us += other.host_us;
         self.motor_us += other.motor_us;
+        self.vel.merge(&other.vel);
+        self.prof.merge(&other.prof);
     }
 
     /// Motor clock error relative to the control board clock, ppm.
@@ -354,6 +528,29 @@ fn take_window(wheel: usize) -> WindowStats {
 const OFFSET_TYPE: usize = core::mem::offset_of!(CcmResponse, type_);
 const OFFSET_SEQ: usize = core::mem::offset_of!(CcmResponse, seq_num);
 const OFFSET_TIMESTAMP: usize = core::mem::offset_of!(CcmResponse, timestamp);
+// every union member starts at the union's offset
+const OFFSET_TELEM: usize =
+    core::mem::offset_of!(CcmResponse, data) + core::mem::offset_of!(CcmMotionTelemetry, telemetry);
+// the error/reset bitfield is CcmTelemetry's first member
+const OFFSET_FLAGS: usize = OFFSET_TELEM;
+const OFFSET_HALL_DRADS: usize = OFFSET_TELEM
+    + core::mem::offset_of!(CcmTelemetry, current_telemetry)
+    + core::mem::offset_of!(CcmCurrentTelemetry, hall_vel_est_drads);
+const OFFSET_ENC_RADS: usize = OFFSET_TELEM
+    + core::mem::offset_of!(CcmTelemetry, velocity_telemetry)
+    + core::mem::offset_of!(CcmVelocityTelemetry, wheel_vel_rads);
+
+const OFFSET_CS: usize =
+    core::mem::offset_of!(CcmResponse, data) + core::mem::offset_of!(CcmMotionTelemetry, current_sense);
+const OFFSET_PROF_SLOT: usize = OFFSET_CS + core::mem::offset_of!(CcmCurrentSenseTelemetry, prof_slot);
+const OFFSET_PROF_VALUE: usize = OFFSET_CS + core::mem::offset_of!(CcmCurrentSenseTelemetry, prof_value);
+
+/// Names of the CcmTelemetry bitfield, LSB first.
+const FLAG_NAMES: [&str; 15] = [
+    "master", "hall_power", "hall_disconn", "bldc_transition", "bldc_comm_wdg",
+    "enc_disconn", "overcurrent", "undervolt", "overvolt", "torque_limited",
+    "loop_time", "rst_iwdg", "rst_wwdg", "rst_lowpower", "rst_sw",
+];
 
 /// Awaits each frame from one motor UART and stamps it on arrival. Runs on the
 /// UART queue interrupt executor, next to the read task that fills the queue,
@@ -362,6 +559,8 @@ const OFFSET_TIMESTAMP: usize = core::mem::offset_of!(CcmResponse, timestamp);
 async fn rx_stamp_task(wheel: usize, queue: &'static MotorReadQueue) {
     // (rx time us, motor period count, seq)
     let mut prev: Option<(u64, u32, u8)> = None;
+    // last cumulative overrun tick count; reset with the motor (resync)
+    let mut prev_overrun: Option<u16> = None;
 
     loop {
         let frame = queue
@@ -374,9 +573,15 @@ async fn rx_stamp_task(wheel: usize, queue: &'static MotorReadQueue) {
                     return Err(false);
                 }
                 let seq = buf[OFFSET_SEQ];
-                let mut ts = [0u8; 4];
-                ts.copy_from_slice(&buf[OFFSET_TIMESTAMP..OFFSET_TIMESTAMP + 4]);
-                Ok((now_us, u32::from_le_bytes(ts), seq))
+                let rd4 = |o: usize| [buf[o], buf[o + 1], buf[o + 2], buf[o + 3]];
+                let rd2 = |o: usize| [buf[o], buf[o + 1]];
+                let vel = VelSample {
+                    hall: i16::from_le_bytes(rd2(OFFSET_HALL_DRADS)) as f32 / 10.0,
+                    enc: f32::from_le_bytes(rd4(OFFSET_ENC_RADS)),
+                    flags: u16::from_le_bytes(rd2(OFFSET_FLAGS)),
+                };
+                let prof = (buf[OFFSET_PROF_SLOT], u16::from_le_bytes(rd2(OFFSET_PROF_VALUE)));
+                Ok((now_us, u32::from_le_bytes(rd4(OFFSET_TIMESTAMP)), seq, vel, prof))
             })
             .await;
 
@@ -385,8 +590,22 @@ async fn rx_stamp_task(wheel: usize, queue: &'static MotorReadQueue) {
             match frame {
                 Err(true) => s.bad_len += 1,
                 Err(false) => s.other_type += 1,
-                Ok((now_us, count, seq)) => {
+                Ok((now_us, count, seq, vel, (slot, value))) => {
                     s.packets += 1;
+                    s.vel.add(&vel);
+                    s.prof.frames += 1;
+                    if slot == CcmProfSlot::CCM_PROF_OVERRUN_TICKS as u8 {
+                        // a motor reset restarts the counter at 0
+                        if let Some(p) = prev_overrun {
+                            if value >= p {
+                                s.prof.overrun_ticks += (value - p) as u32;
+                            }
+                        }
+                        prev_overrun = Some(value);
+                    } else if (slot as usize) < s.prof.max_cyc.len() {
+                        let m = &mut s.prof.max_cyc[slot as usize];
+                        *m = (*m).max(value);
+                    }
                     if let Some((prev_us, prev_count, prev_seq)) = prev {
                         let rx_us = (now_us - prev_us) as u32;
                         let mc_us = count
@@ -508,6 +727,59 @@ fn report_line(tag: &str, wheel: usize, s: &WindowStats) {
         s.clock_ppm(),
         if s.rx_pass() { "PASS" } else { "FAIL" },
         if s.mc_pass() { "PASS" } else { "FAIL" },
+    );
+}
+
+fn vel_line(tag: &str, wheel: usize, s: &WindowStats) {
+    let v = &s.vel;
+    let n = v.n.max(1) as f32;
+    let i = v.sign_idx();
+    defmt::info!(
+        "{} {} n={} | enc mean={} max|{}| | hall mean={} max|{}| | sign={} err mean|{}| mismatch={} worst={} (hall={} enc={}) hall_dropout={} | flags={=u16:#06x}",
+        tag,
+        WHEEL_NAMES[wheel],
+        v.n,
+        v.sum_enc / n,
+        v.max_abs_enc,
+        v.sum_hall / n,
+        v.max_abs_hall,
+        if i == 0 { "same" } else { "opposite" },
+        v.sum_abs_err[i] / n,
+        v.mismatches[i],
+        v.worst[i].0,
+        v.worst[i].1,
+        v.worst[i].2,
+        v.hall_dropouts,
+        v.flags_or,
+    );
+    // fault bits only; the reset cause bits are expected after boot
+    let faults = v.flags_or & 0x07ff;
+    if faults != 0 {
+        for (bit, name) in FLAG_NAMES.iter().enumerate().take(11) {
+            if faults & (1 << bit) != 0 {
+                defmt::warn!("{} {} fault seen: {}", tag, WHEEL_NAMES[wheel], name);
+            }
+        }
+    }
+}
+
+fn prof_line(tag: &str, wheel: usize, s: &WindowStats) {
+    use CcmProfSlot::*;
+    let p = &s.prof;
+    let irq_ms = p.us(CCM_PROF_IRQ_PER_MS);
+    defmt::info!(
+        "{} {} overrun_ticks={} | busy max={}us | read={} ctrl={} telem={} send={} us | irq max={}us per_ms={}us ({}%)",
+        tag,
+        WHEEL_NAMES[wheel],
+        p.overrun_ticks,
+        p.us(CCM_PROF_LOOP_BUSY),
+        p.us(CCM_PROF_STAGE_READ),
+        p.us(CCM_PROF_STAGE_CONTROL),
+        p.us(CCM_PROF_STAGE_TELEM),
+        p.us(CCM_PROF_STAGE_SEND),
+        p.us(CCM_PROF_IRQ_MAX),
+        irq_ms,
+        irq_ms / 10.0,
     );
 }
 
@@ -695,6 +967,9 @@ async fn main(_main_spawner: embassy_executor::Spawner) {
     let mut totals = [WindowStats::new(); 4];
     // windows to discard after a mode or setpoint change (spin-up transient)
     let mut settle_windows: u32 = 1;
+    // automatic sequence state: seconds elapsed, next step index
+    let mut auto_s: u32 = 0;
+    let mut auto_step: usize = 0;
     let mut windows_since_reset: u32 = 0;
 
     // Per-button edge detection and debounce (1 ms ticks)
@@ -730,6 +1005,26 @@ async fn main(_main_spawner: embassy_executor::Spawner) {
         let [back, enter, left, right, up, down] = pressed_edge;
 
         let mut changed = false;
+
+        // automatic sequence: advance at step boundaries (whole report windows)
+        if AUTO_SEQUENCE && ms_ctr == 0 && auto_step <= AUTO_STEPS.len() {
+            if auto_s % AUTO_STEP_S == 0 {
+                if auto_step < AUTO_STEPS.len() {
+                    let (mode, step_burst) = AUTO_STEPS[auto_step];
+                    mode_idx = MODES.iter().position(|&m| m == mode).unwrap();
+                    burst = step_burst;
+                    defmt::info!("AUTO step {}/{}", auto_step + 1, AUTO_STEPS.len());
+                } else {
+                    mode_idx = 0;
+                    burst = false;
+                    defmt::info!("AUTO sequence done, motors off");
+                }
+                auto_step += 1;
+                changed = true;
+            }
+            auto_s += 1;
+        }
+
         if left {
             mode_idx = (mode_idx + MODES.len() - 1) % MODES.len();
             changed = true;
@@ -781,12 +1076,19 @@ async fn main(_main_spawner: embassy_executor::Spawner) {
                 windows_since_reset += 1;
                 // On totals windows print only the totals: eight long lines in
                 // one burst overflow the RTT buffer and get dropped.
-                let print_totals = windows_since_reset % TOTAL_REPORT_EVERY == 0;
+                // RTT drops output when too many long lines go out in one
+                // window, so the cumulative report is spread over three
+                // windows: TOT, then VTOT, then PTOT. Other windows print the
+                // per-window profiling lines.
+                let phase = windows_since_reset % TOTAL_REPORT_EVERY;
                 let mut all_pass = true;
                 for (wheel, w) in windows.iter().enumerate() {
                     totals[wheel].merge(w);
-                    if !print_totals {
-                        report_line("WIN", wheel, w);
+                    if phase > 2 {
+                        if PRINT_WIN_LINES {
+                            report_line("WIN", wheel, w);
+                        }
+                        prof_line("PRF", wheel, w);
                     }
                     all_pass &= w.rx_pass() && w.mc_pass();
                 }
@@ -796,18 +1098,31 @@ async fn main(_main_spawner: embassy_executor::Spawner) {
                     if all_pass { "ALL PASS" } else { "FAIL" }
                 );
 
-                if print_totals {
-                    let mut all_pass = true;
-                    for (wheel, t) in totals.iter().enumerate() {
-                        report_line("TOT", wheel, t);
-                        all_pass &= t.rx_pass() && t.mc_pass();
+                match phase {
+                    0 => {
+                        let mut all_pass = true;
+                        for (wheel, t) in totals.iter().enumerate() {
+                            report_line("TOT", wheel, t);
+                            all_pass &= t.rx_pass() && t.mc_pass();
+                        }
+                        defmt::info!(
+                            "TOT {} over {} s: {}",
+                            MODES[mode_idx],
+                            windows_since_reset,
+                            if all_pass { "ALL PASS" } else { "FAIL" }
+                        );
                     }
-                    defmt::info!(
-                        "TOT {} over {} s: {}",
-                        MODES[mode_idx],
-                        windows_since_reset,
-                        if all_pass { "ALL PASS" } else { "FAIL" }
-                    );
+                    1 => {
+                        for (wheel, t) in totals.iter().enumerate() {
+                            vel_line("VTOT", wheel, t);
+                        }
+                    }
+                    2 => {
+                        for (wheel, t) in totals.iter().enumerate() {
+                            prof_line("PTOT", wheel, t);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }

@@ -51,6 +51,12 @@ static volatile ImgHash_t wheel_img_hash_struct = {
 static CcmMotionCommand motor_command_packet;
 static CcmTelemetry response_packet;
 static CcmCurrentSenseTelemetry cs_telemetry;
+
+// main loop profiling (see CcmProfSlot): worst case per slot since that slot
+// was last published, SysTick cycles
+static uint16_t prof_max_cyc[CCM_PROF_NUM_SLOTS];
+static uint16_t prof_overrun_ticks = 0;
+static uint8_t prof_next_slot = 0;
 static uart_logging_status_rx_t uart_logging_status_receive;
 static uart_logging_status_tx_t uart_logging_status_send;
 static bool params_return_packet_requested = false;
@@ -151,6 +157,8 @@ static void update_current_i2t();
 
 static void update_errors();
 static void read_packets();
+static void prof_stage_end(CcmProfSlot slot, uint32_t *stage_start);
+static void prof_publish();
 static void send_packets();
 static void set_leds();
 
@@ -308,8 +316,13 @@ int main() {
     /////////////////
 
     while (true) {
+        // profiling: the pass starts at the 1 ms tick that released the wait
+        const uint32_t prof_pass_start = time_cyc_now();
+        const uint16_t prof_tick_start = pwm6step_get_1ms_tick_count();
+        uint32_t prof_t = prof_pass_start;
+
         IWDG->KR = 0x0000AAAA; // feed the watchdog
-        
+
         // increment the soft watchdog
         ticks_since_last_command_packet++;
 #ifdef COMP_MODE
@@ -320,6 +333,7 @@ int main() {
 
         // process any command or parameter packets
         read_packets();
+        prof_stage_end(CCM_PROF_STAGE_READ, &prof_t);
 
         // "soft" error conditions (command timeout, motor error, UART fault) and a
         // cleared enable_motion turn the motor off, not just zero the setpoints: a
@@ -381,6 +395,7 @@ int main() {
         }
 
         update_current_i2t();
+        prof_stage_end(CCM_PROF_STAGE_CONTROL, &prof_t);
 
         response_packet.velocity_telemetry.vel_setpoint_rads = motor_command_packet.setpoint;
         response_packet.current_telemetry.bus_voltage_mv = pwm6step_get_vbus_voltage();
@@ -393,11 +408,21 @@ int main() {
 
         // load errors into packets and set LEDs
         update_errors();
+        prof_stage_end(CCM_PROF_STAGE_TELEM, &prof_t);
 
         // send response packets
+        prof_publish();
         send_packets();
+        prof_stage_end(CCM_PROF_STAGE_SEND, &prof_t);
 
         set_leds();
+
+        // profiling: whole pass, and every 1 ms tick that fired during it
+        uint16_t prof_busy = time_cyc_sat_u16(time_cyc_since(prof_pass_start));
+        if (prof_busy > prof_max_cyc[CCM_PROF_LOOP_BUSY]) {
+            prof_max_cyc[CCM_PROF_LOOP_BUSY] = prof_busy;
+        }
+        prof_overrun_ticks += (uint16_t) (pwm6step_get_1ms_tick_count() - prof_tick_start);
 
         // sync to ADC
         while (!pwm6step_1ms_flag()) {}
@@ -474,14 +499,61 @@ static int16_t apply_current_limits(int16_t desired_current) {
     return applied_current;
 }
 
+static void handle_command(const CcmCommand *cmd) {
+    if (cmd->type == CCM_CMD_MOTION) {
+        // We got a motion packet!
+        ticks_since_last_command_packet = 0;
+
+        if (motor_command_packet.reset) {
+            // Does a software reset.
+            NVIC_SystemReset();
+        }
+
+        motor_command_packet = cmd->data.motion;
+    } else if (cmd->type == CCM_CMD_PARAMS) {
+        CcmParameterPacket param = cmd->data.param;
+        if (param.parameter_operation == CCM_PARAMOP_WRITE) {
+            float v = param.value.val_f32;
+            bool changed = true;
+            switch (param.parameter) {
+                case CCM_PARAM_VEL_CONTROLLER_GAIN_P:
+                    changed = vel_velcur_controller_constants.kP != v;
+                    vel_velcur_controller_constants.kP = v;
+                    break;
+                case CCM_PARAM_VEL_CONTROLLER_GAIN_I:
+                    changed = vel_velcur_controller_constants.kI != v;
+                    vel_velcur_controller_constants.kI = v;
+                    break;
+                case CCM_PARAM_VEL_CONTROLLER_ANTIJITTER:
+                    changed = vel_velcur_controller_constants.anti_jitter_thresh != v;
+                    vel_velcur_controller_constants.anti_jitter_thresh = v;
+                    break;
+                case CCM_PARAM_MOTION_CURRENT_LIMIT:
+                    if (v >= 0.0f && v <= (float) MAX_CURR_WHEEL_TURNING) {
+                        motion_current_limit_ma = v;
+                    }
+                    changed = false;
+                    break;
+                default:
+                    changed = false;
+                    break;
+            }
+            if (changed) {
+                vel_velcur_controller.eI = 0.0f;
+            }
+        } else {
+            // reads just send the firmware hash back for now
+            params_return_packet_requested = true;
+        }
+    }
+}
+
 static void read_packets() {
     // process all available packets
-    CcmCommand command_packet;
-    // memset(&command_packet, 0, sizeof(CurrentControlledMotor_Command));
+    uint8_t chunk[IOQ_BUF_LENGTH];
 
     while (uart_can_read()) {
-        // Read in the new packet data.
-        uart_read(&command_packet, sizeof(CcmCommand));
+        uint16_t len = uart_read_chunk(chunk);
 
         // If something goes wrong with the UART, we need to flag it.
         if (uart_rx_get_logging_status() != UART_LOGGING_OK) {
@@ -493,64 +565,74 @@ static void read_packets() {
 
             // Go through the loop again to get the next packet.
             continue;
-        } else {
-            // If we are in COMP_MODE, don't latch the status
-            // and clear it out if we get UART working.
-            #ifdef COMP_MODE
-            uart_logging_status_receive = UART_LOGGING_OK;
-            #endif
         }
+
+        // The host can send two commands with no idle gap between them (a late
+        // control tick followed by a catch-up tick), and the RX DMA, which
+        // only ends a chunk on line idle, then stores both as one chunk. Take
+        // every whole command in it instead of throwing the chunk away: a
+        // steady stream of such pairs otherwise left the motor with no valid
+        // command until the COMP_MODE timeout parked it for the watchdog.
+        // A chunk that isn't whole commands (noise, a truncated frame) is
+        // dropped on its own.
+        if (len == 0 || (len % sizeof(CcmCommand)) != 0) {
+            if (len != 0) {
+                uart_logging_status_receive |= UART_LOGGING_UART_RX_SIZE_MISMATCH;
+            }
+            uart_rx_clear_logging_status();
+            continue;
+        }
+
+        // If we are in COMP_MODE, don't latch the status
+        // and clear it out if we get UART working.
+#ifdef COMP_MODE
+        uart_logging_status_receive = UART_LOGGING_OK;
+#endif
 
         // Clear the logging for the next UART receive.
         uart_rx_clear_logging_status();
 
-        if (command_packet.type == CCM_CMD_MOTION) {
-            // We got a motion packet!
-            ticks_since_last_command_packet = 0;
-
-            if (motor_command_packet.reset) {
-                // Does a software reset.
-                NVIC_SystemReset();
-            }
-
-            motor_command_packet = command_packet.data.motion;
-        } else if (command_packet.type == CCM_CMD_PARAMS) {
-            CcmParameterPacket param = command_packet.data.param;
-            if (param.parameter_operation == CCM_PARAMOP_WRITE) {
-                float v = param.value.val_f32;
-                bool changed = true;
-                switch (param.parameter) {
-                    case CCM_PARAM_VEL_CONTROLLER_GAIN_P:
-                        changed = vel_velcur_controller_constants.kP != v;
-                        vel_velcur_controller_constants.kP = v;
-                        break;
-                    case CCM_PARAM_VEL_CONTROLLER_GAIN_I:
-                        changed = vel_velcur_controller_constants.kI != v;
-                        vel_velcur_controller_constants.kI = v;
-                        break;
-                    case CCM_PARAM_VEL_CONTROLLER_ANTIJITTER:
-                        changed = vel_velcur_controller_constants.anti_jitter_thresh != v;
-                        vel_velcur_controller_constants.anti_jitter_thresh = v;
-                        break;
-                    case CCM_PARAM_MOTION_CURRENT_LIMIT:
-                        if (v >= 0.0f && v <= (float) MAX_CURR_WHEEL_TURNING) {
-                            motion_current_limit_ma = v;
-                        }
-                        changed = false;
-                        break;
-                    default:
-                        changed = false;
-                        break;
-                }
-                if (changed) {
-                    vel_velcur_controller.eI = 0.0f;
-                }
-            } else {
-                // reads just send the firmware hash back for now
-                params_return_packet_requested = true;
-            }
+        for (uint16_t off = 0; off < len; off += sizeof(CcmCommand)) {
+            CcmCommand command_packet;
+            memcpy(&command_packet, &chunk[off], sizeof(CcmCommand));
+            handle_command(&command_packet);
         }
     }
+}
+
+// Close a main loop stage: record its duration and start the next stage.
+static void prof_stage_end(CcmProfSlot slot, uint32_t *stage_start) {
+    uint32_t now = time_cyc_now();
+    uint16_t cyc = time_cyc_sat_u16(time_cyc_elapsed(*stage_start, now));
+    if (cyc > prof_max_cyc[slot]) {
+        prof_max_cyc[slot] = cyc;
+    }
+    *stage_start = now;
+}
+
+// Load the next profiling slot into the outgoing current sense telemetry and
+// restart that slot's worst case.
+static void prof_publish() {
+    uint8_t slot = prof_next_slot;
+    uint16_t value;
+    switch (slot) {
+        case CCM_PROF_OVERRUN_TICKS:
+            value = prof_overrun_ticks;
+            break;
+        case CCM_PROF_IRQ_MAX:
+            value = pwm6step_prof_take_irq_max_cyc();
+            break;
+        case CCM_PROF_IRQ_PER_MS:
+            value = pwm6step_prof_take_irq_per_ms_cyc();
+            break;
+        default:
+            value = prof_max_cyc[slot];
+            prof_max_cyc[slot] = 0;
+            break;
+    }
+    cs_telemetry.prof_slot = slot;
+    cs_telemetry.prof_value = value;
+    prof_next_slot = (uint8_t) ((slot + 1U) % CCM_PROF_NUM_SLOTS);
 }
 
 static void update_wheel_vel_est() {

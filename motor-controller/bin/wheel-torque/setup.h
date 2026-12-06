@@ -11,6 +11,12 @@
 
 #pragma once
 
+#include <stdbool.h>
+
+// true once setup_clocks() has the PLL on the 8 MHz crystal, false if it fell
+// back to HSI
+extern bool clock_source_is_hse;
+
 void setup();
 
 void setup_clocks();
