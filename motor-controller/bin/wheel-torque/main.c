@@ -57,6 +57,8 @@ static CcmCurrentSenseTelemetry cs_telemetry;
 static uint16_t prof_max_cyc[CCM_PROF_NUM_SLOTS];
 static uint16_t prof_overrun_ticks = 0;
 static uint8_t prof_next_slot = 0;
+// telemetry frames dropped because the previous transmit was still running
+static uint32_t tx_frames_skipped = 0;
 static uart_logging_status_rx_t uart_logging_status_receive;
 static uart_logging_status_tx_t uart_logging_status_send;
 static bool params_return_packet_requested = false;
@@ -331,6 +333,15 @@ int main() {
         }
 #endif
 
+        // Send first, at a fixed point right after the 1 ms tick: the frame was
+        // built at the end of the previous pass. Sending at the end of this pass
+        // instead put the send time, and so the control board's receive
+        // interval, at the mercy of how long this pass's control math took
+        // (+-150 us in velocity mode). The data is the same age either way.
+        prof_publish();
+        send_packets();
+        prof_stage_end(CCM_PROF_STAGE_SEND, &prof_t);
+
         // process any command or parameter packets
         read_packets();
         prof_stage_end(CCM_PROF_STAGE_READ, &prof_t);
@@ -409,11 +420,7 @@ int main() {
         // load errors into packets and set LEDs
         update_errors();
         prof_stage_end(CCM_PROF_STAGE_TELEM, &prof_t);
-
-        // send response packets
-        prof_publish();
-        send_packets();
-        prof_stage_end(CCM_PROF_STAGE_SEND, &prof_t);
+        // response packets go out at the start of the next pass
 
         set_leds();
 
@@ -774,9 +781,13 @@ static uint8_t seq_ctr = 0;
 static void send_packets() {
     CcmResponse response_pkt;
 
-    // If previous UART transmit is still occurring,
-    // wait for it to finish.
-    uart_wait_for_transmission();
+    // Never block the loop on the UART. The previous frame went out a full
+    // pass ago and takes ~460 us, so it is normally done; if it is not, drop
+    // this frame (the params reply stays requested) rather than stall.
+    if (uart_is_transmit_dma_pending()) {
+        tx_frames_skipped++;
+        return;
+    }
 
     // Send only one packet per frame to avoid back-to-back transmissions
     // that merge into a single UART idle-line frame on the receiver.
