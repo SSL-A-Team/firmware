@@ -61,7 +61,16 @@ typedef struct MotorErrors {
 
 #define NUM_RAW_DC_STEPS (((uint16_t) (F_SYS_CLK_HZ / ((uint32_t) PWM_FREQ_HZ * (PWM_TIM_PRESCALER + 1)))) / 2)
 #define SCALING_FACTOR (MAX_DUTYCYCLE_COMMAND / NUM_RAW_DC_STEPS + 1U)
-#define MAP_MAX_DUTY_TO_ARR_DUTY(dc) (dc / SCALING_FACTOR)
+// dc / SCALING_FACTOR as a Q16 reciprocal multiply. This runs in the current
+// loop interrupt every PWM period, and the M0 has no 32x32->64 multiply, so GCC
+// can't turn a divide by a constant into a multiply: it called __udivsi3.
+// Rounding the reciprocal up makes it exact for every dc in 0..MAX_DUTYCYCLE_COMMAND
+// (checked for the 7 this builds to; recheck if PWM_FREQ_HZ or the duty range
+// changes).
+#define SCALING_FACTOR_RECIP_Q16 ((65536U + SCALING_FACTOR - 1U) / SCALING_FACTOR)
+#define MAP_MAX_DUTY_TO_ARR_DUTY(dc) ((uint16_t) (((uint32_t) (dc) * SCALING_FACTOR_RECIP_Q16) >> 16))
+_Static_assert(SCALING_FACTOR == 7U,
+        "MAP_MAX_DUTY_TO_ARR_DUTY reciprocal was verified exact for SCALING_FACTOR 7 only");
 
 #define ARR_VALUE (NUM_RAW_DC_STEPS)
 // TIM1 runs center-aligned, period = 2 * ARR clocks, so the register holds

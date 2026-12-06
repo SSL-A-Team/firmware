@@ -784,6 +784,13 @@ void DMA1_Channel1_IRQHandler() {
 #endif
     cs_alt_tap_samples++;
 
+    // Refresh the duty-per-mV reciprocal once per ms, half way through the ms
+    // rather than at the tick: the tick's interrupt already carries the frame
+    // bookkeeping and is the longest one, and this is a software divide.
+    if (adc_callback_ctr == (PWM_FREQ_HZ / 1000) / 2 && measured_vbus_voltage > 0) {
+        duty_per_mv_s0f16 = ((uint32_t) MAX_DUTYCYCLE_COMMAND << 16) / (uint32_t) measured_vbus_voltage;
+    }
+
     pwm_period_count++;
     adc_callback_ctr++;
     if (adc_callback_ctr == PWM_FREQ_HZ / 1000) {
@@ -797,9 +804,6 @@ void DMA1_Channel1_IRQHandler() {
         prof_irq_this_ms_cyc = 0;
 
         cs_snapshot_frame((uint16_t) avg_current);
-        if (measured_vbus_voltage > 0) {
-            duty_per_mv_s0f16 = ((uint32_t) MAX_DUTYCYCLE_COMMAND << 16) / (uint32_t) measured_vbus_voltage;
-        }
 
         adc_callback_ctr = 0;
         double_buffer_ind = (double_buffer_ind + 1) & 0x1;
