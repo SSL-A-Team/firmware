@@ -133,6 +133,7 @@ int main() {
 #ifdef UART_ENABLED
     // Initialize UART and logging status.
     uart_initialize();
+    uart_start_receive();
 #endif
     // load reset vector data to response packet
     response_packet.reset_watchdog_independent = (rcc_csr & RCC_CSR_IWDGRSTF) != 0;
@@ -505,7 +506,7 @@ static void send_packets() {
         params_return_packet_requested = false;
 
         response_pkt.type = CCM_RESP_PARAMS;
-        response_pkt.timestamp = time_local_epoch_s();
+        response_pkt.timestamp = pwm6step_get_pwm_period_count();
 
         // responding with firmware image hash, read operation, as a reply message
         response_pkt.data.params.parameter = CCM_PARAM_FIRMWARE_IMAGE_HASH;
@@ -516,7 +517,7 @@ static void send_packets() {
         memcpy(response_pkt.data.params.value.val_u8x4, wheel_img_hash_struct.img_hash, sizeof(response_pkt.data.params.value));
     } else {
         response_pkt.type = CCM_RESP_TELEM;
-        response_pkt.timestamp = time_local_epoch_s();
+        response_pkt.timestamp = pwm6step_get_pwm_period_count();
 
         response_pkt.data.motion.telemetry = response_packet;
         response_pkt.data.motion.current_sense = cs_telemetry;

@@ -32,6 +32,11 @@
 #include "uart.h"
 #include "image_hash.h"
 
+// CcmResponse::timestamp is pwm6step_get_pwm_period_count(); keep the shared
+// conversion factor in step with the PWM frequency.
+_Static_assert(1000000UL / PWM_FREQ_HZ == CCM_RESP_TIMESTAMP_US_PER_COUNT,
+               "CCM_RESP_TIMESTAMP_US_PER_COUNT does not match PWM_FREQ_HZ");
+
 // timeout and error counters
 static uint32_t slipped_control_frame_count = 0;
 static uint32_t ticks_since_last_command_packet = 0;
@@ -290,6 +295,13 @@ int main() {
     turn_off_red_led();
     turn_off_yellow_led();
 
+
+    // Start receiving only now: the control board may already be streaming
+    // commands (e.g. after a watchdog reset mid-match), and receiving during
+    // boot left the motor permanently silent. See uart_start_receive().
+#ifdef UART_ENABLED
+    uart_start_receive();
+#endif
 
     /////////////////
     //  Main Loop  //
@@ -690,7 +702,7 @@ static void send_packets() {
         params_return_packet_requested = false;
 
         response_pkt.type = CCM_RESP_PARAMS;
-        response_pkt.timestamp = time_local_epoch_s();
+        response_pkt.timestamp = pwm6step_get_pwm_period_count();
         response_pkt.seq_num = params_seq_ctr;  // intentionally overflow
         params_seq_ctr++;
 
@@ -703,7 +715,7 @@ static void send_packets() {
         memcpy(response_pkt.data.params.value.val_u8x4, wheel_img_hash_struct.img_hash, sizeof(response_pkt.data.params.value));
     } else {
         response_pkt.type = CCM_RESP_TELEM;
-        response_pkt.timestamp = time_local_epoch_s();
+        response_pkt.timestamp = pwm6step_get_pwm_period_count();
         response_pkt.seq_num = seq_ctr;  // intentionally overflow
         seq_ctr++;
 

@@ -33,6 +33,10 @@ typedef enum {
 ////////////////////////
 
 void uart_initialize();
+// Starts reception. Call once, after uart_initialize(). Applications that can
+// boot while the peer is already sending should call it as late as possible,
+// right before their main loop.
+void uart_start_receive();
 
 void uart_wait_for_transmission();
 void uart_transmit(uint8_t *data_buf, uint16_t len);
