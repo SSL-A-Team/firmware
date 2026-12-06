@@ -204,6 +204,12 @@ int main() {
         }
 #endif
 
+        // Send first, at a fixed point right after the loop tick: the frame was
+        // built at the end of the previous pass. Sending at the end of this
+        // pass let the control math's run time move the send time (see
+        // wheel-torque).
+        send_packets();
+
         // process any command or parameter packets
         read_packets();
 
@@ -269,8 +275,7 @@ int main() {
         // load errors into packets and set LEDs
         update_errors();
 
-        // send response packets
-        send_packets();
+        // response packets go out at the start of the next pass
 
         set_leds();
 
@@ -318,6 +323,8 @@ static void update_dribbler_vel_est() {
 // ignored here. Note also that the observer constants in motor_config.h are
 // uncharacterized placeholders for this motor.
 static void update_current_sense_telemetry() {
+    pwm6step_update_current_estimates();
+
     cs_telemetry.current_filt_ma = pwm6step_get_current_est_filt_ma();
     cs_telemetry.current_unfilt_ma = pwm6step_get_current_est_unfilt_ma();
     cs_telemetry.current_duty_corrected_ma = pwm6step_get_current_est_duty_corrected_ma();
@@ -413,15 +420,15 @@ static void read_packets() {
     while (uart_can_read()) {
         uint16_t len = uart_read_chunk(chunk);
 
-        // If something goes wrong with the UART, we need to flag it.
-        if (uart_rx_get_logging_status() != UART_LOGGING_OK) {
-            // Capture the status of the UART.
-            uart_logging_status_receive = uart_rx_get_logging_status();
-
-            // If something went wrong, just purge all of the data.
+        // A receive error (parity, a fragment) is recorded and the queue purged.
+        // The driver status is cleared right away: left set, as it used to be, it
+        // made every later frame look bad, so one bad frame stopped the board taking
+        // commands until the COMP_MODE timeout and watchdog reset it.
+        uart_logging_status_rx_t rx_status = uart_rx_get_logging_status();
+        uart_rx_clear_logging_status();
+        if (rx_status != UART_LOGGING_OK) {
+            uart_logging_status_receive = rx_status;
             uart_discard();
-
-            // Go through the loop again to get the next packet.
             continue;
         }
 
@@ -432,7 +439,6 @@ static void read_packets() {
             if (len != 0) {
                 uart_logging_status_receive |= UART_LOGGING_UART_RX_SIZE_MISMATCH;
             }
-            uart_rx_clear_logging_status();
             continue;
         }
 
@@ -441,9 +447,6 @@ static void read_packets() {
 #ifdef COMP_MODE
         uart_logging_status_receive = UART_LOGGING_OK;
 #endif
-
-        // Clear the logging for the next UART receive.
-        uart_rx_clear_logging_status();
 
         for (uint16_t off = 0; off < len; off += sizeof(CcmCommand)) {
             CcmCommand command_packet;
@@ -456,9 +459,12 @@ static void read_packets() {
 static void send_packets() {
     CcmResponse response_pkt;
 
-    // If previous UART transmit is still occurring,
-    // wait for it to finish.
-    uart_wait_for_transmission();
+    // Never block the loop on the UART. The previous frame went out a full
+    // pass ago and takes ~460 us, so it is normally done; if it is not, drop
+    // this frame (the params reply stays requested) rather than stall.
+    if (uart_is_transmit_dma_pending()) {
+        return;
+    }
 
     // Send only one packet per frame to avoid back-to-back transmissions
     // that merge into a single UART idle-line frame on the receiver.
