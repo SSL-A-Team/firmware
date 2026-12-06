@@ -44,6 +44,11 @@ void uart_transmit(uint8_t *data_buf, uint16_t len);
 bool uart_can_read();
 void uart_discard();
 void uart_read(void *dest, uint16_t len);
+// Copies the oldest received chunk into dest and returns its length, or 0 if
+// nothing is queued. A chunk is everything received between two idle lines, so
+// frames the host sends back to back arrive as one chunk holding several
+// frames. dest must hold IOQ_BUF_LENGTH bytes.
+uint16_t uart_read_chunk(void *dest);
 
 void uart_tx_clear_logging_status();
 uart_logging_status_tx_t uart_tx_get_logging_status();

@@ -282,6 +282,14 @@ void uart_read(void *dest, uint16_t len) {
     }
 }
 
+uint16_t uart_read_chunk(void *dest) {
+    uint16_t len = 0;
+    if (!ioq_read(&uart_rx_queue, dest, IOQ_BUF_LENGTH, &len)) {
+        return 0;
+    }
+    return len;
+}
+
 void _uart_start_receive_dma() {
     // get the next data to read and send down the line
     IoBuf_t *rx_buf;

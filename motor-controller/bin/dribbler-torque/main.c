@@ -108,7 +108,6 @@ int main() {
 #ifdef UART_ENABLED
     // Initialize UART and logging status.
     uart_initialize();
-    uart_start_receive();
 #endif
 
     // load reset vector data to response packet
@@ -185,6 +184,14 @@ int main() {
     /////////////////
     //  Main Loop  //
     /////////////////
+
+#ifdef UART_ENABLED
+    // Start receiving only now, right before the loop that drains the queue.
+    // Same as wheel-torque: a board that boots while the control board is
+    // already streaming commands otherwise never answered. See
+    // uart_start_receive().
+    uart_start_receive();
+#endif
 
     while (true) {
         IWDG->KR = 0x0000AAAA; // feed the watchdog
@@ -382,13 +389,29 @@ static void update_errors() {
     response_packet.gain_stage_index = 0;
 }
 
+static void handle_command(const CcmCommand *cmd) {
+    if (cmd->type == CCM_CMD_MOTION) {
+        // We got a motion packet!
+        ticks_since_last_command_packet = 0;
+
+        motor_command_packet = cmd->data.motion;
+
+        if (motor_command_packet.reset) {
+            // Does a software reset.
+            NVIC_SystemReset();
+        }
+    } else if (cmd->type == CCM_CMD_PARAMS) {
+        // just sends the firmware hash back by default for now
+        params_return_packet_requested = true;
+    }
+}
+
 static void read_packets() {
     // process all available packets
-    CcmCommand command_packet;
+    uint8_t chunk[IOQ_BUF_LENGTH];
 
     while (uart_can_read()) {
-        // Read in the new packet data.
-        uart_read(&command_packet, sizeof(CcmCommand));
+        uint16_t len = uart_read_chunk(chunk);
 
         // If something goes wrong with the UART, we need to flag it.
         if (uart_rx_get_logging_status() != UART_LOGGING_OK) {
@@ -400,30 +423,32 @@ static void read_packets() {
 
             // Go through the loop again to get the next packet.
             continue;
-        } else {
-            // If we are in COMP_MODE, don't latch the status
-            // and clear it out if we get UART working.
-            #ifdef COMP_MODE
-            uart_logging_status_receive = UART_LOGGING_OK;
-            #endif
         }
+
+        // Commands sent back to back with no idle gap arrive as one chunk;
+        // take every whole command in it (see wheel-torque read_packets). A
+        // chunk that isn't whole commands is dropped on its own.
+        if (len == 0 || (len % sizeof(CcmCommand)) != 0) {
+            if (len != 0) {
+                uart_logging_status_receive |= UART_LOGGING_UART_RX_SIZE_MISMATCH;
+            }
+            uart_rx_clear_logging_status();
+            continue;
+        }
+
+        // If we are in COMP_MODE, don't latch the status
+        // and clear it out if we get UART working.
+#ifdef COMP_MODE
+        uart_logging_status_receive = UART_LOGGING_OK;
+#endif
 
         // Clear the logging for the next UART receive.
         uart_rx_clear_logging_status();
 
-        if (command_packet.type == CCM_CMD_MOTION) {
-            // We got a motion packet!
-            ticks_since_last_command_packet = 0;
-
-            motor_command_packet = command_packet.data.motion;
-
-            if (motor_command_packet.reset) {
-                // Does a software reset.
-                NVIC_SystemReset();
-            }
-        } else if (command_packet.type == CCM_CMD_PARAMS) {
-            // just sends the firmware hash back by default for now
-            params_return_packet_requested = true;
+        for (uint16_t off = 0; off < len; off += sizeof(CcmCommand)) {
+            CcmCommand command_packet;
+            memcpy(&command_packet, &chunk[off], sizeof(CcmCommand));
+            handle_command(&command_packet);
         }
     }
 }

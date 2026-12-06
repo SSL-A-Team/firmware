@@ -406,8 +406,10 @@ static void pwm6step_setup_commutation_timer() {
     // set the prescaler
     TIM1->PSC = PWM_TIM_PRESCALER;
 
-    // set PWM period relative to the scaled sysclk
-    TIM1->ARR = NUM_RAW_DC_STEPS - 1;
+    // set PWM period relative to the scaled sysclk. Center-aligned: the counter
+    // runs 0 -> ARR -> 0, so the period is 2 * ARR timer clocks (not
+    // 2 * (ARR + 1) as in edge-aligned mode).
+    TIM1->ARR = ARR_REG_VALUE;
 
 #ifdef CS_SYNC_SAMPLING
     // CMS = 0b10 flags capture/compare on up-count only. In CMS = 0b11 the CC4
@@ -490,6 +492,12 @@ static uint32_t logging_2frame_avg_cur = 0;
 static uint16_t adc_callback_ctr = 0;
 
 static volatile bool flag_1ms = false;
+static volatile uint16_t tick_1ms_count = 0;
+
+// current loop interrupt profiling, SysTick cycles
+static volatile uint16_t prof_irq_max_cyc = 0;
+static volatile uint16_t prof_irq_per_ms_max_cyc = 0;
+static uint32_t prof_irq_this_ms_cyc = 0;
 
 /**
  * @brief recompute the concurrent phase current estimates for a telemetry frame
@@ -624,6 +632,8 @@ static void cs_update_estimates(uint16_t avg_control_tap_ma) {
  */
 // void ADC1_IRQHandler() {
 void DMA1_Channel1_IRQHandler() {
+    const uint32_t prof_irq_start = time_cyc_now();
+
     // clear DMA interrupt flags
     DMA1->IFCR = DMA_IFCR_CGIF1;
 
@@ -735,6 +745,13 @@ void DMA1_Channel1_IRQHandler() {
     adc_callback_ctr++;
     if (adc_callback_ctr == PWM_FREQ_HZ / 1000) {
         flag_1ms = true;
+        tick_1ms_count++;
+
+        uint16_t prof_ms_cyc = time_cyc_sat_u16(prof_irq_this_ms_cyc);
+        if (prof_ms_cyc > prof_irq_per_ms_max_cyc) {
+            prof_irq_per_ms_max_cyc = prof_ms_cyc;
+        }
+        prof_irq_this_ms_cyc = 0;
 
         cs_update_estimates((uint16_t) avg_current);
         if (measured_vbus_voltage > 0) {
@@ -746,6 +763,15 @@ void DMA1_Channel1_IRQHandler() {
     }
 
     trigger_commutation();
+
+    // profiling: this interrupt's duration, and its total over the 1 ms tick.
+    // The tick boundary above closes the previous ms before this sample is
+    // added, so each ms total covers PWM_FREQ_HZ / 1000 interrupts.
+    uint16_t prof_irq_cyc = time_cyc_sat_u16(time_cyc_since(prof_irq_start));
+    if (prof_irq_cyc > prof_irq_max_cyc) {
+        prof_irq_max_cyc = prof_irq_cyc;
+    }
+    prof_irq_this_ms_cyc += prof_irq_cyc;
 }
 
 /**
@@ -1116,6 +1142,26 @@ void pwm6step_set_current(int16_t current_ma) {
 
 uint32_t pwm6step_get_pwm_period_count() {
     return pwm_period_count;
+}
+
+uint16_t pwm6step_get_1ms_tick_count() {
+    return tick_1ms_count;
+}
+
+uint16_t pwm6step_prof_take_irq_max_cyc() {
+    __disable_irq();
+    uint16_t v = prof_irq_max_cyc;
+    prof_irq_max_cyc = 0;
+    __enable_irq();
+    return v;
+}
+
+uint16_t pwm6step_prof_take_irq_per_ms_cyc() {
+    __disable_irq();
+    uint16_t v = prof_irq_per_ms_max_cyc;
+    prof_irq_per_ms_max_cyc = 0;
+    __enable_irq();
+    return v;
 }
 
 bool pwm6step_1ms_flag() {
