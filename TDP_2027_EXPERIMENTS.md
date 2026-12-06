@@ -208,6 +208,9 @@ Expected (Nick, robot 2): linear K ≈ 1.0, rotation ≈ 0; XY RMS 10.0 mm at K=
 Cross-check K with `python3 analysis/calibration/wheel_slip.py --home="$TDP_HOME" --heading-ref "$TDP_HEADING"`.
 If K=0 vs 1.2 is within the error bars, add repeats.
 
+**Caveat:** the recordings above run with the compiled K = 1.2 active, so the fit partly measures
+the compensation itself. See §6 before quoting the fitted K.
+
 ### E2. Current caps, item B (~20 min) → `sweep_caps`
 
 FF cap (18) and the wheel loop's total cap (4th value of 17) change together. Quote the
@@ -383,8 +386,85 @@ All write `.pdf` and `.png` at LNCS width and print their numbers; quote the pri
   `bag2npz.py` keeps float64.
 - `tdp_common.py` copies constants from `defaults.rs`, `controller_params.rs` and `wheel_thermal.rs`;
   update it if they change.
+- Telemetry `i_meas` is unsigned (|i_sp|, r = 0.95). Fit against `i_sp`.
 - For a reviewer-proof hold number, also give the vision-measured error (vision noise at rest:
   0.2 mm / 0.08°).
+
+---
+
+## 6. Future: is slip compensation really lead/lag? (open, revisit)
+
+Not in the current plan. Do this before the paper claims that excess wheel speed is linear in
+current (item A) or before choosing between slip compensation and Nick's encoder model.
+
+### Question
+
+Two corrections from Nick's branches overlap:
+
+| | Slip gain (`WHEEL_SLIP_COMP`, model-search) | Encoder model (`ENC_MODEL_K/T`, `dev/nick/controls-simplify`) |
+|---|---|---|
+| Correction | wheel setpoint += K · linear FF current | invert a first-order lag: u ≈ (v + T·\|v\|·a) / K |
+| Gap it targets | encoder → ground (wheel outruns the floor) | setpoint → encoder (fit from setpoints and encoders only) |
+| While accelerating | ∝ m·a, about the same at any speed | ∝ \|v\|·a, near zero at low speed |
+| At constant speed | ∝ friction current, about the same at any speed | ∝ v·(1/K − 1): 0 in x (K 1.0), 5 % in y (K 0.95) |
+| Rotation | off (linear part only) | off (XY only) |
+
+While accelerating, K = 1.2 is equivalent to a velocity lead of about 40–50 ms. T·|v| is
+25–48 ms at 0.5 m/s. The 0.2 m E1 moves peak near 0.5 m/s, so the two can't be told apart
+there. They differ when accelerating at low speed and when cruising.
+
+Hypotheses: **slip** (wheel creeps over the floor ∝ force), **droop** (the P-only wheel loop
+falls short ∝ current the feed-forward doesn't supply), **lag** (dynamic, ∝ a or |v|·a),
+**gain** (∝ v).
+
+### What robot 3 data shows (2026-12-05)
+
+`python3 analysis/tdp/slip_vs_lag.py analysis/data/tdp/slip_linear_r3.npz analysis/data/tdp/fit_moves_r3.npz`
+
+| Fit | encoder − kinematic (gap2) | setpoint − encoder (gap1) |
+|---|---|---|
+| K · current | R² 0.46–0.50, K 0.53–0.57 | R² 0.47–0.49, K 0.51–0.52 |
+| τ · acceleration (lag) | R² 0.07–0.09 | R² 0.22–0.26 |
+| c · speed (gain) | R² 0.19–0.23 | |
+| all three | no better than current alone | |
+
+- Current explains both gaps better than acceleration, even though current and acceleration
+  correlate only 0.43–0.45 (the friction part of the current decouples them).
+- The estimate lags the encoders by about 18 ms. Aligning them lowers K to 0.42–0.45, so
+  about 20 % of the fitted K is timing.
+- K is 0.51–0.57 while accelerating and 0.65–0.71 while decelerating (decel R² is low).
+- Too few constant-speed samples (14–18) to test the key prediction.
+- **The fit is circular.** Both recordings ran with `WHEEL_SLIP_COMP` = 1.2 (`params_start.json`
+  of the `e1_slip_r3` and `e3_fitmoves_r3` bags). The setpoint already contained 1.2·I, and the
+  loop delivered only part of it (gap1 ≈ 0.52·I). So gap2 partly measures the compensation
+  itself. `record.py slip-linear` and Nick's `wheel_slip.py` never zero param 19, so Nick's
+  robot 2 K ≈ 1.0 probably has the same problem.
+- Nick's encoder fit points the same way: T was unresolvable (fit to 0) and K_y 0.9. With the
+  friction feed-forward too low it fit K 0.56–0.79. His "encoder gain" may be the same
+  force-shaped residual, expressed in terms of velocity instead of current.
+
+### Experiments
+
+Model-search stack unless noted. Use `-r <robot>` everywhere. Restore param 19 afterwards
+(`config.py defaults`).
+
+| # | What | Time | Decides |
+|---|---|---|---|
+| S1 | **E1 with slip compensation off.** `config.py set -r N WHEEL_SLIP_COMP 0`, then `record.py slip-linear` and `fit-moves`; repeat at 1.2. Run `slip_vs_lag.py` on both. | 15 min | Real slip if gap2 ≈ K·I with 19=0; the old K was mostly the compensation feeding itself if gap2 collapses. Fixes the E1 method either way. |
+| S2 | **Constant-speed ladder.** Long straight moves at 0.2 / 0.4 / 0.6 (/ 0.8) m/s, a = 2, along x, y and diagonal; repeat with friction FF off (changes current at the same speed). Ground truth: velocity differentiated from vision at the plateau (latency doesn't matter at constant speed). | 20 min | gap2 flat in speed and tracking friction current (sideways > forward) → slip/droop. gap2 ∝ v → gain (encoder K). gap2 ≈ 0 → pure lag; the slip gain is only acting as lead. |
+| S3 | **Accelerate from different speeds.** Velocity steps 0 → 0.2 → 0.4 → 0.6 m/s at the same acceleration, and the matching decelerations. | 10 min | Slip: same jump at every step, accel > decel. T·\|v\| lag: lead grows with the starting speed, symmetric in accel/decel. |
+| S4 | **Ballast.** +0.5–1 kg, `PHYS_INERTIA` (param 4) updated so the FF current scales; same move set. | 20 min | gap2 scales with mass → force-driven (slip/droop). Unchanged → kinematic (lag). Cleanest single separator. |
+| S5 | **Stand step response** (either stack): wheel speed steps with the wheels unloaded (`bench_smoke.py`, or `stand_test.py --test speed-step` on simplify). | 5 min | Unloaded setpoint→encoder lag. If ≪ 10 ms, gap1 on the floor is load droop, and the encoder model's T·\|u\| is modelling load, not lag. |
+| S6 | **2×2 tracking A/B** (only if the paper keeps slip): slip {0, 1.2} × encoder lag compensation {off, on}. Lag compensation needs a cargo feature for `EncLagMode::FeedforwardOnly` with simplify's K/T. Move set plus the S2/S3 profiles, tracking error scored separately for accel / cruise / hold. | 1 h + image | Redundant if either alone gets most of the gain (interaction ≈ −main effect). |
+
+**Free first step:** split the existing `e1_slip_r3` sweep bag by phase. If K = 1.2 only helps
+while accelerating, it is acting as lead.
+
+**Order:** S1 and S5 first (about 20 min, S1 is needed anyway), then S2 and S4. Run S3 and S6
+only if those are ambiguous. S2 fits the patch up to about 0.6 m/s.
+
+**TODO:** S2/S3 need a velocity-profile preset (`record.py` has only 0.2 m position moves) and
+a vision-derived plateau speed in `slip_vs_lag.py`.
 
 ---
 
