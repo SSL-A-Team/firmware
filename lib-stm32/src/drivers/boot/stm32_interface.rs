@@ -15,6 +15,8 @@ pub const STM32_BOOTLOADER_MAX_BAUD_RATE: u32 = 115_200;
 pub const STM32_BOOTLOADER_ACK: u8 = 0x79;
 pub const STM32_BOOTLOADER_NACK: u8 = 0x1F;
 pub const STM32_BOOTLOADER_CODE_SEQUENCE_BYTE: u8 = 0x7F;
+/// Full reset + sync attempts before reset_into_bootloader gives up.
+pub const STM32_BOOTLOADER_SYNC_ATTEMPTS: usize = 2;
 
 pub const STM32_BOOTLOADER_CMD_GET: u8 = 0x00;
 pub const STM32_BOOTLOADER_CMD_GET_VERSION: u8 = 0x01;
@@ -149,19 +151,42 @@ impl<
     }
 
     pub async fn reset_into_bootloader(&mut self) -> Result<(), ()> {
+        for attempt in 1..=STM32_BOOTLOADER_SYNC_ATTEMPTS {
+            if self.try_reset_into_bootloader().await.is_ok() {
+                return Ok(());
+            }
+            defmt::warn!(
+                "bootloader sync attempt {} of {} failed",
+                attempt,
+                STM32_BOOTLOADER_SYNC_ATTEMPTS
+            );
+        }
+
+        // Don't leave the device parked in the ROM bootloader with boot0 high:
+        // boot the existing application so the device stays usable.
+        self.reset_into_program(false).await;
+        Err(())
+    }
+
+    async fn try_reset_into_bootloader(&mut self) -> Result<(), ()> {
+        self.in_bootloader = false;
+
+        // Hold the device in reset before touching the UART. A running
+        // application keeps streaming at its own baud rate; received at the
+        // bootloader rate those bytes arrive as junk frames, and any frame left
+        // in the read queue is taken as the reply to the sync byte below.
+        self.enter_reset().await;
+
         // ensure UART is in the expected config for the bootloader
         // this operation is unsafe because it takes the uart module offline
         // when the executor may be relying on rx interrupts to unblock a thread
         self.update_uart_config(STM32_BOOTLOADER_MAX_BAUD_RATE, Parity::ParityEven)
             .await;
-        Timer::after_millis(100).await;
 
-        // set the boot0 line high to enter the UART bootloader upon reset
+        // boot0 is sampled when reset is released: select the UART bootloader
         self.boot0_pin.set_high();
         Timer::after_millis(1).await;
-
-        // reset the device
-        self.hard_reset().await;
+        self.leave_reset().await;
 
         // ensure it has time to setup it's bootloader
         // this time isn't documented and can possibly be lowered.
@@ -169,6 +194,21 @@ impl<
 
         defmt::debug!("sending the bootloader baud calibration command...");
         Timer::after_millis(1000).await;
+
+        // The bootloader sends nothing until it sees the sync byte, so anything
+        // queued now is left over from the application (frames received before
+        // reset, or partial frames cut by the config change).
+        let mut stale_frames = 0;
+        while self.reader.try_dequeue().is_ok() {
+            stale_frames += 1;
+        }
+        if stale_frames > 0 {
+            defmt::info!(
+                "discarded {} stale rx frames before bootloader sync",
+                stale_frames
+            );
+        }
+
         if self
             .writer
             .write(|buf| {
@@ -178,7 +218,7 @@ impl<
             .await
             .is_err()
         {
-            defmt::debug!("failed to send bootloader start seq");
+            defmt::warn!("failed to send bootloader start seq");
             return Err(());
         }
         Timer::after_millis(10).await;
@@ -193,10 +233,14 @@ impl<
                         self.in_bootloader = true;
                         res = Ok(());
                     } else {
-                        defmt::debug!("bootloader replied with NACK after calibration.");
+                        defmt::warn!(
+                            "bootloader sync reply was not ACK (len {}): {:x}",
+                            buf.len(),
+                            &buf[..min(buf.len(), 16)]
+                        );
                     }
                 } else {
-                    defmt::debug!("bootloader reply too short after calibration.");
+                    defmt::warn!("bootloader reply too short after calibration.");
                 }
                 res
             }),

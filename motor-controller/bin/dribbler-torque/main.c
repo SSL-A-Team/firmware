@@ -108,6 +108,7 @@ int main() {
 #ifdef UART_ENABLED
     // Initialize UART and logging status.
     uart_initialize();
+    uart_start_receive();
 #endif
 
     // load reset vector data to response packet
@@ -440,7 +441,7 @@ static void send_packets() {
         params_return_packet_requested = false;
 
         response_pkt.type = CCM_RESP_PARAMS;
-        response_pkt.timestamp = time_local_epoch_s();
+        response_pkt.timestamp = pwm6step_get_pwm_period_count();
         response_pkt.seq_num = params_seq_ctr;  // intentionally overflow
         params_seq_ctr++;
 
@@ -453,7 +454,7 @@ static void send_packets() {
         memcpy(response_pkt.data.params.value.val_u8x4, (const char *)dribbler_torque_img_hash_struct.img_hash, sizeof(response_pkt.data.params.value));
     } else {
         response_pkt.type = CCM_RESP_TELEM;
-        response_pkt.timestamp = time_local_epoch_s();
+        response_pkt.timestamp = pwm6step_get_pwm_period_count();
         response_pkt.seq_num = seq_ctr;  // intentionally overflow
         seq_ctr++;
 
