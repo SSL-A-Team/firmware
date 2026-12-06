@@ -291,6 +291,13 @@ int main() {
     turn_off_yellow_led();
 
 
+    // Start receiving only now: the control board may already be streaming
+    // commands (e.g. after a watchdog reset mid-match), and receiving during
+    // boot left the motor permanently silent. See uart_start_receive().
+#ifdef UART_ENABLED
+    uart_start_receive();
+#endif
+
     /////////////////
     //  Main Loop  //
     /////////////////
@@ -462,81 +469,99 @@ static int16_t apply_current_limits(int16_t desired_current) {
     return applied_current;
 }
 
-static void read_packets() {
-    // process all available packets
-    CcmCommand command_packet;
-    // memset(&command_packet, 0, sizeof(CurrentControlledMotor_Command));
+static void handle_command(const CcmCommand *cmd) {
+    if (cmd->type == CCM_CMD_MOTION) {
+        // We got a motion packet!
+        ticks_since_last_command_packet = 0;
 
-    while (uart_can_read()) {
-        // Read in the new packet data.
-        uart_read(&command_packet, sizeof(CcmCommand));
-
-        // If something goes wrong with the UART, we need to flag it.
-        if (uart_rx_get_logging_status() != UART_LOGGING_OK) {
-            // Capture the status of the UART.
-            uart_logging_status_receive = uart_rx_get_logging_status();
-
-            // If something went wrong, just purge all of the data.
-            uart_discard();
-
-            // Go through the loop again to get the next packet.
-            continue;
-        } else {
-            // If we are in COMP_MODE, don't latch the status
-            // and clear it out if we get UART working.
-            #ifdef COMP_MODE
-            uart_logging_status_receive = UART_LOGGING_OK;
-            #endif
+        if (motor_command_packet.reset) {
+            // Does a software reset.
+            NVIC_SystemReset();
         }
 
-        // Clear the logging for the next UART receive.
+        motor_command_packet = cmd->data.motion;
+    } else if (cmd->type == CCM_CMD_PARAMS) {
+        CcmParameterPacket param = cmd->data.param;
+        if (param.parameter_operation == CCM_PARAMOP_WRITE) {
+            float v = param.value.val_f32;
+            bool changed = true;
+            switch (param.parameter) {
+                case CCM_PARAM_VEL_CONTROLLER_GAIN_P:
+                    changed = vel_velcur_controller_constants.kP != v;
+                    vel_velcur_controller_constants.kP = v;
+                    break;
+                case CCM_PARAM_VEL_CONTROLLER_GAIN_I:
+                    changed = vel_velcur_controller_constants.kI != v;
+                    vel_velcur_controller_constants.kI = v;
+                    break;
+                case CCM_PARAM_VEL_CONTROLLER_ANTIJITTER:
+                    changed = vel_velcur_controller_constants.anti_jitter_thresh != v;
+                    vel_velcur_controller_constants.anti_jitter_thresh = v;
+                    break;
+                case CCM_PARAM_MOTION_CURRENT_LIMIT:
+                    if (v >= 0.0f && v <= (float) MAX_CURR_WHEEL_TURNING) {
+                        motion_current_limit_ma = v;
+                    }
+                    changed = false;
+                    break;
+                default:
+                    changed = false;
+                    break;
+            }
+            if (changed) {
+                vel_velcur_controller.eI = 0.0f;
+            }
+        } else {
+            // reads just send the firmware hash back for now
+            params_return_packet_requested = true;
+        }
+    }
+}
+
+static void read_packets() {
+    // process all available packets
+    uint8_t chunk[IOQ_BUF_LENGTH];
+
+    while (uart_can_read()) {
+        uint16_t len = uart_read_chunk(chunk);
+
+        // A receive error (parity, a fragment) is recorded and the queue purged.
+        // The driver status is cleared right away: left set, as it used to be, it
+        // made every later frame look bad, so one bad frame stopped the board taking
+        // commands until the COMP_MODE timeout and watchdog reset it.
+        uart_logging_status_rx_t rx_status = uart_rx_get_logging_status();
         uart_rx_clear_logging_status();
+        if (rx_status != UART_LOGGING_OK) {
+            uart_logging_status_receive = rx_status;
+            uart_discard();
+            continue;
+        }
 
-        if (command_packet.type == CCM_CMD_MOTION) {
-            // We got a motion packet!
-            ticks_since_last_command_packet = 0;
-
-            if (motor_command_packet.reset) {
-                // Does a software reset.
-                NVIC_SystemReset();
+        // The host can send two commands with no idle gap between them (a late
+        // control tick followed by a catch-up tick), and the RX DMA, which
+        // only ends a chunk on line idle, then stores both as one chunk. Take
+        // every whole command in it instead of throwing the chunk away: a
+        // steady stream of such pairs otherwise left the motor with no valid
+        // command until the COMP_MODE timeout parked it for the watchdog.
+        // A chunk that isn't whole commands (noise, a truncated frame) is
+        // dropped on its own.
+        if (len == 0 || (len % sizeof(CcmCommand)) != 0) {
+            if (len != 0) {
+                uart_logging_status_receive |= UART_LOGGING_UART_RX_SIZE_MISMATCH;
             }
+            continue;
+        }
 
-            motor_command_packet = command_packet.data.motion;
-        } else if (command_packet.type == CCM_CMD_PARAMS) {
-            CcmParameterPacket param = command_packet.data.param;
-            if (param.parameter_operation == CCM_PARAMOP_WRITE) {
-                float v = param.value.val_f32;
-                bool changed = true;
-                switch (param.parameter) {
-                    case CCM_PARAM_VEL_CONTROLLER_GAIN_P:
-                        changed = vel_velcur_controller_constants.kP != v;
-                        vel_velcur_controller_constants.kP = v;
-                        break;
-                    case CCM_PARAM_VEL_CONTROLLER_GAIN_I:
-                        changed = vel_velcur_controller_constants.kI != v;
-                        vel_velcur_controller_constants.kI = v;
-                        break;
-                    case CCM_PARAM_VEL_CONTROLLER_ANTIJITTER:
-                        changed = vel_velcur_controller_constants.anti_jitter_thresh != v;
-                        vel_velcur_controller_constants.anti_jitter_thresh = v;
-                        break;
-                    case CCM_PARAM_MOTION_CURRENT_LIMIT:
-                        if (v >= 0.0f && v <= (float) MAX_CURR_WHEEL_TURNING) {
-                            motion_current_limit_ma = v;
-                        }
-                        changed = false;
-                        break;
-                    default:
-                        changed = false;
-                        break;
-                }
-                if (changed) {
-                    vel_velcur_controller.eI = 0.0f;
-                }
-            } else {
-                // reads just send the firmware hash back for now
-                params_return_packet_requested = true;
-            }
+        // If we are in COMP_MODE, don't latch the status
+        // and clear it out if we get UART working.
+#ifdef COMP_MODE
+        uart_logging_status_receive = UART_LOGGING_OK;
+#endif
+
+        for (uint16_t off = 0; off < len; off += sizeof(CcmCommand)) {
+            CcmCommand command_packet;
+            memcpy(&command_packet, &chunk[off], sizeof(CcmCommand));
+            handle_command(&command_packet);
         }
     }
 }

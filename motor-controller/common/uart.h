@@ -33,13 +33,23 @@ typedef enum {
 ////////////////////////
 
 void uart_initialize();
+// Starts reception. Call once, after uart_initialize(). Applications that can
+// boot while the peer is already sending should call it as late as possible,
+// right before their main loop.
+void uart_start_receive();
 
+bool uart_is_transmit_dma_pending();
 void uart_wait_for_transmission();
 void uart_transmit(uint8_t *data_buf, uint16_t len);
 
 bool uart_can_read();
 void uart_discard();
 void uart_read(void *dest, uint16_t len);
+// Copies the oldest received chunk into dest and returns its length, or 0 if
+// nothing is queued. A chunk is everything received between two idle lines, so
+// frames the host sends back to back arrive as one chunk holding several
+// frames. dest must hold IOQ_BUF_LENGTH bytes.
+uint16_t uart_read_chunk(void *dest);
 
 void uart_tx_clear_logging_status();
 uart_logging_status_tx_t uart_tx_get_logging_status();

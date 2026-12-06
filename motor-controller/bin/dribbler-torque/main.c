@@ -108,6 +108,7 @@ int main() {
 #ifdef UART_ENABLED
     // Initialize UART and logging status.
     uart_initialize();
+    uart_start_receive();
 #endif
 
     // load reset vector data to response packet
