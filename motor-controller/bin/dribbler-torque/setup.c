@@ -112,8 +112,8 @@ inline void setup_clocks() {
     // https://developer.arm.com/documentation/dui0552/a/cortex-m3-peripherals/system-timer--systick/systick-reload-value-register
     // set source to sysclk (48MHz)
     SysTick->CTRL |= SysTick_CTRL_CLKSOURCE_Msk;
-    // timer counts down to fire approximately every 1ms
-    SysTick->LOAD = (F_SYS_CLK_HZ / 1000UL);
+    // timer counts down and fires every LOAD + 1 cycles: exactly 1 ms
+    SysTick->LOAD = (F_SYS_CLK_HZ / 1000UL) - 1;
     // current value set to 0, e.g. no trigger event
     SysTick->VAL = (F_SYS_CLK_HZ / 1000UL) - 1;
     // enable the interrupt

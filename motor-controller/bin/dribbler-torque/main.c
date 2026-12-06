@@ -493,7 +493,7 @@ static void send_packets() {
         response_pkt.data.motion.current_sense = cs_telemetry;
     }
 
-    // takes ~270uS, mostly hardware DMA, but should be cleared out by now.
+    // TX DMA is idle (checked above): this starts the transfer and returns.
     uart_transmit((uint8_t *) &response_pkt, sizeof(CcmResponse));
     // Capture the status for the response packet / LED.
     if (uart_tx_get_logging_status() != UART_LOGGING_OK) {

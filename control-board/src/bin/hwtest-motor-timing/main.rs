@@ -8,9 +8,9 @@
 //!   jitter, UART transfer, and control board queue latency.
 //! - `mc`: send interval on the motor controller, from `CcmResponse::timestamp`,
 //!   which carries the motor's 40 kHz PWM period count (25 us per count). This
-//!   is the motor main loop pass time, on the motor's own (HSI) clock.
+//!   is the motor main loop pass time, on the motor's own (HSE crystal) clock.
 //! - `d`:  `rx - mc` per packet. Its spread is the link + queue jitter; its mean
-//!   is the clock rate difference (about 1 us per 1000 ppm of HSI error).
+//!   is the clock rate difference (about 1 us per 1000 ppm of clock error).
 //! - `ppm`: cumulative motor clock error vs the control board clock.
 //!
 //! Acceptance: every interval of every wheel within 1000 us +- 100 us, with no
@@ -115,7 +115,7 @@ const TOTAL_REPORT_EVERY: u32 = 5;
 /// Run the AUTO_STEPS sequence instead of waiting for buttons. Each step lasts
 /// AUTO_STEP_S seconds: one settle window, then totals printed every
 /// TOTAL_REPORT_EVERY seconds. After the last step the motors are turned off.
-const AUTO_SEQUENCE: bool = true;
+const AUTO_SEQUENCE: bool = false;
 // one settle window, three totals periods, then two more windows so the last
 // VTOT and PTOT lines print before the step changes
 const AUTO_STEP_S: u32 = 1 + 3 * TOTAL_REPORT_EVERY + 2;
