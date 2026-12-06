@@ -493,6 +493,12 @@ static uint16_t adc_callback_ctr = 0;
 static volatile bool flag_1ms = false;
 static volatile uint16_t tick_1ms_count = 0;
 
+// TIM3 (encoder counter) and the PWM period count, latched together at each
+// 1 ms tick, so the main loop's speed estimate spans exactly the ticks no matter
+// when in the pass it reads them
+static volatile uint16_t tick_latch_enc_cnt = 0;
+static volatile uint32_t tick_latch_pwm_periods = 0;
+
 // current loop interrupt profiling, SysTick cycles
 static volatile uint16_t prof_irq_max_cyc = 0;
 static volatile uint16_t prof_irq_per_ms_max_cyc = 0;
@@ -794,6 +800,8 @@ void DMA1_Channel1_IRQHandler() {
     pwm_period_count++;
     adc_callback_ctr++;
     if (adc_callback_ctr == PWM_FREQ_HZ / 1000) {
+        tick_latch_enc_cnt = (uint16_t) TIM3->CNT;
+        tick_latch_pwm_periods = pwm_period_count;
         flag_1ms = true;
         tick_1ms_count++;
 
@@ -1189,6 +1197,13 @@ void pwm6step_set_current(int16_t current_ma) {
 
 uint32_t pwm6step_get_pwm_period_count() {
     return pwm_period_count;
+}
+
+void pwm6step_get_tick_latch(uint16_t *enc_cnt, uint32_t *pwm_periods) {
+    __disable_irq();
+    *enc_cnt = tick_latch_enc_cnt;
+    *pwm_periods = tick_latch_pwm_periods;
+    __enable_irq();
 }
 
 uint16_t pwm6step_get_1ms_tick_count() {
