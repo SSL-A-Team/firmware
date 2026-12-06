@@ -17,14 +17,10 @@
 
 #include <stm32f031x6.h>
 
+#include "clock.h"
 #include "setup.h"
 #include "system.h"
 
-// setup_clocks() is built at O0, so each poll is several cycles at 8 MHz HSI:
-// this bounds the wait to tens of ms, far above the few ms HSE needs.
-#define HSE_STARTUP_TIMEOUT_LOOPS 50000U
-
-bool clock_source_is_hse = false;
 
 void NMI_Handler() {
     NVIC_SystemReset();
@@ -57,32 +53,8 @@ inline void setup_clocks() {
         asm volatile("nop");
     }
 
-    // Prefer the 8 MHz crystal (HSE, PF0/PF1): HSI is only trimmed to ~1%, and
-    // measured 0.3-0.5% fast against the control board, which skews the 1 ms
-    // loop, the 40 kHz PWM and the UART baud. If the crystal never starts,
-    // fall back to HSI so a board with a bad crystal still drives.
-    // This runs before main starts the IWDG, so the wait can't trip it.
-    RCC->CR |= RCC_CR_HSEON;
-    for (uint32_t i = 0; i < HSE_STARTUP_TIMEOUT_LOOPS; i++) {
-        if (RCC->CR & RCC_CR_HSERDY) {
-            clock_source_is_hse = true;
-            break;
-        }
-    }
-
-    if (clock_source_is_hse) {
-        // PLL src -> HSE / PREDIV(1) -> 8 MHz
-        RCC->CFGR2 = RCC_CFGR2_PREDIV_DIV1;
-        RCC->CFGR |= RCC_CFGR_PLLSRC_HSE_PREDIV;
-        // PLL mul 6 -> 8 * 6 -> 48 MHz which is the sysclk max
-        RCC->CFGR |= RCC_CFGR_PLLMUL6;
-    } else {
-        RCC->CR &= ~RCC_CR_HSEON;
-        // PLL src -> HSI, follows a hard coded /2 div -> 4MHz
-        RCC->CFGR |= RCC_CFGR_PLLSRC_HSI_DIV2;
-        // PLL mul 12 -> 4 * 12 -> 48 MHz which is the sysclk max
-        RCC->CFGR |= RCC_CFGR_PLLMUL12;
-    }
+    // PLL input: 8 MHz crystal, or HSI if it doesn't start (see clock.h)
+    clock_select_pll_source_48mhz();
     // turn on the PLL
     RCC->CR |= RCC_CR_PLLON;
     // wait for PLL stability (48 MHz)

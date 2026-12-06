@@ -127,6 +127,10 @@ void pwm6step_set_output_current_limit(int16_t output_current_limit_ma);
 bool pwm6step_1ms_flag();
 // count of 1 ms ticks since boot, wrapping; raised together with the 1 ms flag
 uint16_t pwm6step_get_1ms_tick_count();
+// Compute the current sense estimates (pwm6step_get_current_est_*, duty, flags)
+// from the last completed 1 ms frame. Main loop context; call before reading
+// them. Does nothing if no new frame has completed.
+void pwm6step_update_current_estimates();
 // worst single current loop interrupt, SysTick cycles, since the last call
 uint16_t pwm6step_prof_take_irq_max_cyc();
 // most current loop interrupt time within one 1 ms tick, SysTick cycles,

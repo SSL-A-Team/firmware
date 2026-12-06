@@ -562,15 +562,15 @@ static void read_packets() {
     while (uart_can_read()) {
         uint16_t len = uart_read_chunk(chunk);
 
-        // If something goes wrong with the UART, we need to flag it.
-        if (uart_rx_get_logging_status() != UART_LOGGING_OK) {
-            // Capture the status of the UART.
-            uart_logging_status_receive = uart_rx_get_logging_status();
-
-            // If something went wrong, just purge all of the data.
+        // A receive error (parity, a fragment) is recorded and the queue purged.
+        // The driver status is cleared right away: left set, as it used to be, it
+        // made every later frame look bad, so one bad frame stopped the board taking
+        // commands until the COMP_MODE timeout and watchdog reset it.
+        uart_logging_status_rx_t rx_status = uart_rx_get_logging_status();
+        uart_rx_clear_logging_status();
+        if (rx_status != UART_LOGGING_OK) {
+            uart_logging_status_receive = rx_status;
             uart_discard();
-
-            // Go through the loop again to get the next packet.
             continue;
         }
 
@@ -586,7 +586,6 @@ static void read_packets() {
             if (len != 0) {
                 uart_logging_status_receive |= UART_LOGGING_UART_RX_SIZE_MISMATCH;
             }
-            uart_rx_clear_logging_status();
             continue;
         }
 
@@ -595,9 +594,6 @@ static void read_packets() {
 #ifdef COMP_MODE
         uart_logging_status_receive = UART_LOGGING_OK;
 #endif
-
-        // Clear the logging for the next UART receive.
-        uart_rx_clear_logging_status();
 
         for (uint16_t off = 0; off < len; off += sizeof(CcmCommand)) {
             CcmCommand command_packet;
@@ -669,6 +665,8 @@ static void update_wheel_vel_est() {
 }
 
 static void update_current_sense_telemetry() {
+    pwm6step_update_current_estimates();
+
     cs_telemetry.current_filt_ma = pwm6step_get_current_est_filt_ma();
     cs_telemetry.current_unfilt_ma = pwm6step_get_current_est_unfilt_ma();
     cs_telemetry.current_duty_corrected_ma = pwm6step_get_current_est_duty_corrected_ma();
