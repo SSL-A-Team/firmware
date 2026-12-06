@@ -17,6 +17,7 @@
 
 #include <stm32f031x6.h>
 
+#include "clock.h"
 #include "setup.h"
 #include "system.h"
 
@@ -51,10 +52,8 @@ inline void setup_clocks() {
         asm volatile("nop");
     }
 
-    // PLL src -> HSI, follows a hard coded /2 div -> 4MHz
-    RCC->CFGR |= RCC_CFGR_PLLSRC_HSI_DIV2;
-    // PLL mul 12 -> 4 * 12 -> 48 MHz which is the sysclk max
-    RCC->CFGR |= RCC_CFGR_PLLMUL12;
+    // PLL input: 8 MHz crystal, or HSI if it doesn't start (see clock.h)
+    clock_select_pll_source_48mhz();
     // turn on the PLL
     RCC->CR |= RCC_CR_PLLON;
     // wait for PLL stability (48 MHz)

@@ -258,7 +258,6 @@ static void apply_voltage(uint16_t voltage_mv);
 static void set_voltage(uint16_t voltage_mv);
 static void set_current(uint16_t current_ma);
 
-static void cs_update_estimates(uint16_t avg_control_tap_ma);
 
 
 /**
@@ -509,25 +508,69 @@ static uint32_t prof_irq_this_ms_cyc = 0;
  * @param avg_control_tap_ma frame-averaged reading from the tap the control
  *                           loop runs on, in mA
  */
-static void cs_update_estimates(uint16_t avg_control_tap_ma) {
+// One frame's accumulators, handed from the current loop interrupt to the
+// main loop at each 1 ms tick. The interrupt only copies them; the divides
+// happen in pwm6step_update_current_estimates(). Doing them in the interrupt
+// (plus the hall speed divide) stretched the tick's interrupt past a whole
+// 25 us PWM period.
+typedef struct CsFrameSnapshot {
+    uint32_t alt_tap_accu;
+    uint32_t alt_tap_samples;
+    uint32_t duty_arr_accu;
+    uint32_t duty_arr_samples;
+    uint16_t avg_control_tap_ma;
+} CsFrameSnapshot_t;
+
+static volatile CsFrameSnapshot_t cs_frame_snapshot;
+static volatile bool cs_frame_snapshot_ready = false;
+
+// interrupt context, at the 1 ms tick
+static void cs_snapshot_frame(uint16_t avg_control_tap_ma) {
+    cs_frame_snapshot.alt_tap_accu = cs_alt_tap_accu;
+    cs_frame_snapshot.alt_tap_samples = cs_alt_tap_samples;
+    cs_frame_snapshot.duty_arr_accu = cs_duty_arr_accu;
+    cs_frame_snapshot.duty_arr_samples = cs_duty_arr_samples;
+    cs_frame_snapshot.avg_control_tap_ma = avg_control_tap_ma;
+    cs_frame_snapshot_ready = true;
+
+    cs_alt_tap_accu = 0;
+    cs_alt_tap_samples = 0;
+    cs_duty_arr_accu = 0;
+    cs_duty_arr_samples = 0;
+}
+
+void pwm6step_update_current_estimates() {
+    if (!cs_frame_snapshot_ready) {
+        return;
+    }
+
+    // take the snapshot whole: the next tick may replace it
+    __disable_irq();
+    CsFrameSnapshot_t snap = {
+        .alt_tap_accu = cs_frame_snapshot.alt_tap_accu,
+        .alt_tap_samples = cs_frame_snapshot.alt_tap_samples,
+        .duty_arr_accu = cs_frame_snapshot.duty_arr_accu,
+        .duty_arr_samples = cs_frame_snapshot.duty_arr_samples,
+        .avg_control_tap_ma = cs_frame_snapshot.avg_control_tap_ma,
+    };
+    cs_frame_snapshot_ready = false;
+    __enable_irq();
+
+    uint16_t avg_control_tap_ma = snap.avg_control_tap_ma;
     uint8_t flags = 0;
 
     uint16_t avg_alt_tap_ma = 0;
-    if (cs_alt_tap_samples > 0) {
-        avg_alt_tap_ma = (uint16_t) (cs_alt_tap_accu / cs_alt_tap_samples);
+    if (snap.alt_tap_samples > 0) {
+        avg_alt_tap_ma = (uint16_t) (snap.alt_tap_accu / snap.alt_tap_samples);
     }
-    cs_alt_tap_accu = 0;
-    cs_alt_tap_samples = 0;
 
     // Mean effective on-time over the frame. The current estimate is an average
     // over the frame, so the duty it gets divided by has to be an average over
     // the same window, not whatever duty happens to be commanded at frame close.
     uint16_t mean_d_arr = 0;
-    if (cs_duty_arr_samples > 0) {
-        mean_d_arr = (uint16_t) (cs_duty_arr_accu / cs_duty_arr_samples);
+    if (snap.duty_arr_samples > 0) {
+        mean_d_arr = (uint16_t) (snap.duty_arr_accu / snap.duty_arr_samples);
     }
-    cs_duty_arr_accu = 0;
-    cs_duty_arr_samples = 0;
 
 #ifdef CS_SYNC_SAMPLING
     // the control loop runs on the pre-filter tap
@@ -753,7 +796,7 @@ void DMA1_Channel1_IRQHandler() {
         }
         prof_irq_this_ms_cyc = 0;
 
-        cs_update_estimates((uint16_t) avg_current);
+        cs_snapshot_frame((uint16_t) avg_current);
         if (measured_vbus_voltage > 0) {
             duty_per_mv_s0f16 = ((uint32_t) MAX_DUTYCYCLE_COMMAND << 16) / (uint32_t) measured_vbus_voltage;
         }
@@ -1182,13 +1225,22 @@ bool pwm6step_hall_rps_estimate_valid() {
     return TIM2->CNT < (F_SYS_CLK_HZ / 10);
 }
 
+// drad/s = HALL_DRADS_TICKS_NUMERATOR / (TIM2 ticks between hall edges)
+#define HALL_DRADS_TICKS_NUMERATOR ((uint32_t) (((uint64_t) F_SYS_CLK_HZ * 63ULL) / (6ULL * MOTOR_POLE_PAIRS)))
+_Static_assert(((uint64_t) F_SYS_CLK_HZ * 63ULL) / (6ULL * MOTOR_POLE_PAIRS) <= UINT32_MAX,
+        "hall speed numerator must fit 32 bits");
+
 int16_t pwm6step_hall_get_rps_estimate() {
     if (!pwm6step_hall_rps_estimate_valid()) return 0;
     uint32_t ticks = hall_last_transition_ticks;
     if (ticks == 0) return 0;
     // 6 transitions/electrical rev, MOTOR_POLE_PAIRS elec-revs/mech-rev, 10*2pi drad/rev.
-    // 63 = round(10 * 2 * pi); uint64 intermediate prevents overflow.
-    int32_t drads = (int32_t)((uint64_t)F_SYS_CLK_HZ * 63ULL / (6ULL * MOTOR_POLE_PAIRS * (uint64_t)ticks));
+    // 63 = round(10 * 2 * pi). The constant part is folded at compile time so
+    // this is a 32 bit divide: the 64 bit divide it replaced is a ~30 us
+    // software routine on the M0, and this runs inside the current loop
+    // interrupt (cs_update_estimates) whenever the rotor is turning, which
+    // stretched that interrupt past a whole 25 us PWM period.
+    int32_t drads = (int32_t) (HALL_DRADS_TICKS_NUMERATOR / ticks);
     if (hall_detected_direction == COUNTER_CLOCKWISE) drads = -drads;
     if (INVERT_MOTOR_DIRECTION) drads = -drads;
     if (drads >  INT16_MAX) drads = INT16_MAX;
