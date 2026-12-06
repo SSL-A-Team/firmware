@@ -180,6 +180,7 @@ int main() {
     // Initialize UART and logging status.
     #ifdef UART_ENABLED
     uart_initialize();
+    uart_start_receive();
     uart_logging_status_rx_t uart_logging_status_receive;
     uart_logging_status_tx_t uart_logging_status_send;
     #endif
