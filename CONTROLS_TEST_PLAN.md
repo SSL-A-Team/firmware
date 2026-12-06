@@ -223,9 +223,10 @@ on, robot upright and still).
 
 Run once per field setup (any robot), in this order (`calibration/README.md`):
 
-1. `calibration/vision_noise.py` — vision noise at rest (expect ~1 mm, ~0.01 rad).
-2. `calibration/vision_latency.py` — two fast rotations; |shift| ≤ 3 ms means
-   `DEFAULT_VISION_MIN_LATENCY_US` is right.
+1. `calibration/vision_latency.py` — two fast rotations; |shift| ≤ 3 ms means
+   `DEFAULT_VISION_MIN_LATENCY_US` is right. First: the noise step's moving
+   comparison depends on the latency.
+2. `calibration/vision_noise.py` — vision noise at rest (expect ~1 mm, ~0.01 rad).
 3. **Vision age smoke test**: `calibration/vision_age_smoke.py --home=... --heading-ref ...`
    (10 s at rest, then one rotation out and back). `vision_insert_age_us` should be
    the wall time from the camera exposure to the robot receiving the measurement.
@@ -509,6 +510,20 @@ parameters on this set before changing compiled constants.
 - **Wheel-speed spikes while driving.** Single-sample (10 ms) excursions >10 rad/s
   from the kinematic speed on all wheels (~3 % of samples) during 2 m/s² moves;
   none at rest. Check encoder velocity estimate vs real slip (1.3 / 1.5).
+- **Motor board freezes (investigate).** Robot 2's BL motor board stopped
+  responding twice: during 0.4 (2026-12-02; reseating the connector and reflashing
+  recovered it) and at the start of the 2 m/s² sideways move in
+  `move_set_check.py` (2026-12-04, after `fwd` at 2 m/s² ran normally). Its
+  telemetry froze on one packet (current setpoint 0, encoder 0, bus and motor
+  voltage command both 22.82 V) and stayed frozen at idle until power cycle.
+  Suspect the wheel firmware hanging on its 100 ms command timeout (`COMP_MODE` in
+  `system.h`); also check the connector / supply under high current (it froze on
+  the highest-current move). Safety gap: neither the control board nor the test
+  scripts' safety monitor detect a frozen motor board; the controller kept driving
+  the other three wheels, BR ran at the 6.65 A clamp into its I²t limit, and the
+  robot oscillated ±0.05 m / ±0.5 rad around the hold (recording
+  `/tmp/move_set_side_2.npz`). To do: find the cause; add stale-motor-telemetry
+  detection (control board: stop or flag; safety monitor: BCM_OFF).
 
 ## Results
 

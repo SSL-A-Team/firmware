@@ -129,7 +129,22 @@ Robot 2: gyro mean −0.18 mrad/s, std 1.6 mrad/s, gyro-alone drift −0.62°/mi
 All moves are tethered around `--home=X,Y,TH` (the robot returns there; ±0.25 m /
 ±95° box). Pick a home in open field, `TH` the robot's current heading.
 
-### 7.1 Noise and EKF measurement std
+### 7.1 Latency
+
+```
+python3 analysis/calibration/vision_latency.py -r $R --home=X,Y,TH --heading-ref TH --amax 1.5
+```
+
+Two fast rotations; compares vision heading with the gyro. |shift| ≤ 3 ms: leave
+`DEFAULT_VISION_MIN_LATENCY_US` alone. Otherwise set it to the recommendation, reflash,
+and rerun until it is within ±3 ms twice.
+
+Robot 2: shift +4 / +5 ms, then −1 / −2 ms on the repeat (not repeatable at this level): kept 56 ms.
+
+Do this first: the next step's moving comparison depends on it (a latency error of Δt
+shifts every vision frame by speed × Δt, e.g. 5 mm at 1 m/s and 5 ms).
+
+### 7.2 Noise and EKF measurement std
 
 ```
 python3 analysis/calibration/vision_noise.py -r $R --home=X,Y,TH --heading-ref TH --amax 1.5 \
@@ -143,18 +158,6 @@ whose moving error is close to the best; set `DEFAULT_EKF_VISION_VAR_M` /
 is a bias, not noise.
 
 Robot 2: vision noise at rest 0.2-0.3 mm, 0.12°; estimate error at rest 0.6-1.1 mm, moving 1.0-3.2 mm. Kept std 0.01 m / 0.01 rad.
-
-### 7.2 Latency
-
-```
-python3 analysis/calibration/vision_latency.py -r $R --home=X,Y,TH --heading-ref TH --amax 1.5
-```
-
-Two fast rotations; compares vision heading with the gyro. |shift| ≤ 3 ms: leave
-`DEFAULT_VISION_MIN_LATENCY_US` alone. Otherwise set it to the recommendation, reflash,
-and rerun until it is within ±3 ms twice.
-
-Robot 2: shift +4 / +5 ms, then −1 / −2 ms on the repeat (not repeatable at this level): kept 56 ms.
 
 ### 7.3 Vision age smoke test
 
@@ -184,17 +187,35 @@ python3 analysis/calibration/efficiency_friction.py -r $R --home=X,Y,TH --headin
 ```
 
 Fits `m·a = efficiency·F_motor − k(direction)·coulomb` on forward, sideways and
-diagonal moves. The fitted Coulomb force is a starting point: validate it against the
-default with the move set before changing anything:
+diagonal moves. The fitted values are a starting point: validate them against the
+compiled defaults with the move set before changing anything. The fit prints the
+`--validate` arguments to use (defaults, fitted Coulomb, fitted Coulomb + efficiency):
 
 ```
 python3 analysis/calibration/efficiency_friction.py -r $R --home=X,Y,TH --heading-ref TH --amax 1.5 \
-    --skip-fit --validate 3.97,0,0.097,0,0.72,0.72 <coulomb>,0,0.097,0,0.72,0.72
+    --skip-fit --validate 3.97,0,0.097,0,0.72,0.72 <coulomb>,0,0.097,0,0.72,0.72 <coulomb>,0,0.097,0,<eff>,0.72
 ```
 
 `--validate` sets each candidate as parameter 5 (live until reboot) and reports XY
 tracking rms, heading rms and time to 5 mm. Keep the default unless a candidate is
-clearly better (> ~1 mm) on both repeats.
+clearly better (> ~1 mm) on both repeats. Reboot the robot afterwards: it keeps the
+last candidate until then.
+
+To adopt a candidate, set its fields in `controls/ateam-controls/src/defaults.rs`
+(the validate run prints this mapping too):
+
+| Field | Constant |
+|---|---|
+| 1 coulomb_lin | `DEFAULT_PHYS_COULOMB_XY` |
+| 2 viscous_lin | `DEFAULT_PHYS_VISCOUS_XY` |
+| 3 coulomb_ang | `DEFAULT_PHYS_COULOMB_W` |
+| 4 viscous_ang | `DEFAULT_PHYS_VISCOUS_W` |
+| 5 eff_lin | `DEFAULT_PHYS_EFFICIENCY_XY` |
+| 6 eff_ang | `DEFAULT_PHYS_EFFICIENCY_W` |
+
+All robots share these defaults (step 10), and the controls checkers mirror them in
+`controls/analysis/stage_model.py` (`Phys`): update both, then flash every robot
+(step 3).
 
 Robot 2: fit efficiency 0.90, Coulomb 3.97 N (176 moving samples). Validation: 3.97 N / 0.72 tracked 8.8 mm rms, 0.84°, 0.82 s to 5 mm; the previous 2.57 N 13.6-14.2 mm with some moves never within 5 mm; 3.97 N / 0.90 9.8-10.5 mm. Adopted 3.97 N / 0.72.
 
@@ -205,9 +226,11 @@ python3 analysis/calibration/encoder_model_fit.py -r $R --home=X,Y,TH --heading-
 ```
 
 Prints the fitted wheel-response gain K per axis and the rms with the current values.
-Change `ENC_MODEL_K` / `ENC_MODEL_T`
-(`control-board/src/motion/params/controller_params.rs`) only if the fit is clearly
-better and repeats on a second run.
+Change `ENC_MODEL_K` / `ENC_MODEL_T` (`[x, y]`, in
+`control-board/src/motion/params/controller_params.rs`, mirrored in
+`controls/analysis/stage_model.py`) only if the fit is clearly better and repeats on a
+second run, then flash every robot (step 3). A fitted T of 0 is the edge of the fit
+grid (100 Hz telemetry cannot resolve the lag): change K only.
 
 Robot 2: K x 1.03 / 1.02, y 0.92 / 0.87 over two runs (T at the grid edge; 100 Hz cannot resolve it): matches the current values, kept.
 
@@ -254,20 +277,6 @@ The wheels must be still and quiet (no buzzing or twitching).
 
 Robot 2: XY error rms 0.16 mm (max 0.39), heading 1.45 mrad rms (max 3.0); wheel current 0 A, no sign flips.
 
-### 9.3 Thermal
-
-Right after the move set, touch (or IR) each motor and the motor / power connectors:
-motors < 70 °C, connectors < 60 °C.
-
-Robot 2: 20 cycles of 0.2 m at 2 m/s²: motors and connectors fine to the touch.
-
-## 10. Roll out
-
-Values marked per vision setup go into `controls/ateam-controls/src/defaults.rs` for
-every robot. Per-robot values that differ from the defaults: discuss before changing
-the shared defaults (all robots use one set). Then flash every robot (step 3) and spot
-check one with step 9.1.
-
 ## Reference values
 
 Robot 2, A-Team lab field (carpet), measured 2026-12-02 on firmware
@@ -280,10 +289,10 @@ Robot 2, A-Team lab field (carpet), measured 2026-12-02 on firmware
 | 5 | Wheels off after Ctrl-C | ≤ 0.6 s | yes | |
 | 6 | Gyro mean / std | < 10 / < 5 mrad/s | −0.18 / 1.6 mrad/s | |
 | 6 | Gyro-alone drift | < 1°/min | −0.62°/min | |
-| 7.1 | Vision noise at rest | | 0.2-0.3 mm, 0.12° | |
-| 7.1 | EKF vision std | 0.01 m, 0.01 rad | kept | |
-| 7.2 | Latency shift | ±3 ms | +4/+5, then −1/−2 ms | |
-| 7.2 | `DEFAULT_VISION_MIN_LATENCY_US` | 56 ms | kept | |
+| 7.1 | Latency shift | ±3 ms | +4/+5, then −1/−2 ms | |
+| 7.1 | `DEFAULT_VISION_MIN_LATENCY_US` | 56 ms | kept | |
+| 7.2 | Vision noise at rest | | 0.2-0.3 mm, 0.12° | |
+| 7.2 | EKF vision std | 0.01 m, 0.01 rad | kept | |
 | 7.3 | Age p1 / median / p99 | | 56 / 68 / 99 ms | |
 | 7.3 | Gyro alignment (C) | ±5 ms | +1 ms | |
 | 8.1 | Mass | 2.7 kg | not weighed | |
@@ -296,17 +305,3 @@ Robot 2, A-Team lab field (carpet), measured 2026-12-02 on firmware
 | 9.2 | 20 s hold XY / heading rms | | 0.16 mm / 1.45 mrad | |
 | 9.2 | Hold wheel current | ~0 A | 0 A | |
 | 9.3 | Motor / connector temperature | < 70 / < 60 °C | fine to the touch | |
-
-## Troubleshooting
-
-- **No telemetry / scripts record nothing**: extended telemetry DIP switch off, or DDS
-  (step 2 export missing in some shell; restart the bringup with it set).
-- **Robot does not move**: GC not in FORCE START (HALT), or no vision for the robot.
-- **Trip "telemetry stale"**: WiFi stall over 0.8 s; rerun.
-- **Trip on wheel speed / current at 3 m/s²**: wheel slip on carpet; use ≤ 2 m/s².
-- **Flash fails, `Target voltage (VAPP) is 0.00 V`**: robot off or ST-Link not on the
-  control board header.
-- **Motor board frozen** (one wheel's telemetry stops updating): reseat its connector,
-  reflash (step 3).
-- **Foxglove plots empty**: `foxglove_bridge` also needs the UDPv4 export; set the
-  layout's `robot` variable to your robot ID.
