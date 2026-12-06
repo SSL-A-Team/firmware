@@ -319,7 +319,6 @@ int main() {
                 // If previous UART transmit is still occurring,
                 // wait for it to finish.
                 uart_wait_for_transmission();
-                // takes ~270uS, mostly hardware DMA, but should be cleared out by now.
                 uart_transmit((uint8_t *) &response_packet, sizeof(MotorResponse));
                 // Capture the status for the response packet / LED.
                 if (uart_tx_get_logging_status() != UART_LOGGING_OK) {
