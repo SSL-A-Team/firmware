@@ -22,6 +22,31 @@
  */
 void wait_ms(uint32_t time_ms);
 
+/**
+ * @brief SysTick cycle stamp for profiling. SysTick counts down at the 48 MHz
+ * sysclk and reloads every LOAD + 1 cycles (~1 ms), so a stamp is only good
+ * for measuring spans shorter than that.
+ */
+static inline uint32_t time_cyc_now(void) {
+    return SysTick->VAL;
+}
+
+/**
+ * @brief cycles elapsed since a time_cyc_now() stamp, for spans under ~1 ms
+ */
+static inline uint32_t time_cyc_elapsed(uint32_t start, uint32_t end) {
+    // down counter: elapsed is start - end, plus one reload if it wrapped
+    return (start >= end) ? (start - end) : (start + (SysTick->LOAD + 1U) - end);
+}
+
+static inline uint32_t time_cyc_since(uint32_t start) {
+    return time_cyc_elapsed(start, SysTick->VAL);
+}
+
+static inline uint16_t time_cyc_sat_u16(uint32_t cyc) {
+    return (cyc > 0xFFFFU) ? 0xFFFFU : (uint16_t) cyc;
+}
+
 uint32_t time_get_uptime_ms();
 void time_set_epoch_seconds(uint32_t epoch_sec);
 uint32_t time_local_epoch_s();
