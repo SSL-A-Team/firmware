@@ -57,7 +57,8 @@ static CcmCurrentSenseTelemetry cs_telemetry;
 static uint16_t prof_max_cyc[CCM_PROF_NUM_SLOTS];
 static uint16_t prof_overrun_ticks = 0;
 static uint8_t prof_next_slot = 0;
-// telemetry frames dropped because the previous transmit was still running
+// Frames dropped because the previous TX was still in flight. Debugger only;
+// the control board sees each one as a missing response.
 static uint32_t tx_frames_skipped = 0;
 static uart_logging_status_rx_t uart_logging_status_receive;
 static uart_logging_status_tx_t uart_logging_status_send;
@@ -851,7 +852,7 @@ static void send_packets() {
         response_pkt.data.motion.current_sense = cs_telemetry;
     }
 
-    // takes ~270uS, mostly hardware DMA, but should be cleared out by now.
+    // TX DMA is idle (checked above): this starts the transfer and returns.
     uart_transmit((uint8_t *) &response_pkt, sizeof(CcmResponse));
     // Capture the status for the response packet / LED.
     if (uart_tx_get_logging_status() != UART_LOGGING_OK) {

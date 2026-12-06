@@ -877,8 +877,13 @@ static void perform_commutation_cycle() {
  * 
  * @return uint8_t 
  */
+// hall state straight from the pins, no error accounting
+static uint8_t read_hall_raw() {
+    return (uint8_t) (GPIOA->IDR & (GPIO_IDR_2 | GPIO_IDR_1 | GPIO_IDR_0));
+}
+
 static uint8_t read_hall() {
-    uint8_t hall_value = (GPIOA->IDR & (GPIO_IDR_2 | GPIO_IDR_1 | GPIO_IDR_0));
+    uint8_t hall_value = read_hall_raw();
     
     // check if hall sensor is floating/disconnected, all lines will be 1, 3b'111 = 7
     if (hall_value == 0x7) {
@@ -1094,16 +1099,32 @@ static void set_duty_cycle(uint16_t duty_cycle) {
  * The hall ISR also commutes, so do this with interrupts off.
  */
 static void refresh_commutation_if_needed(bool was_enabled, MotorDirection_t prev_direction) {
-    if (!motor_output_enabled) {
+    // Rewrite the phase pattern whenever the output turns on or off, or the
+    // direction changes while on; otherwise it would only change at the next
+    // hall edge:
+    //  - on, or direction change: a stalled rotor gets no hall edge, so it kept
+    //    the old direction's pattern and was driven the wrong way (3ea07ff1).
+    //  - off: the last drive pattern at zero duty has two low sides on, a
+    //    shorted winding, so a stopped wheel braked until pushed one hall step.
+    //    set_commutation_for_hall() picks coast while the output is disabled.
+    bool enable_changed = (was_enabled != motor_output_enabled);
+    bool direction_changed = motor_output_enabled && (commanded_motor_direction != prev_direction);
+    if (!enable_changed && !direction_changed) {
         return;
     }
 
-    if (!was_enabled || commanded_motor_direction != prev_direction) {
-        __disable_irq();
-        perform_commutation_cycle();
-        trigger_commutation();
-        __enable_irq();
+    // Only the pattern: perform_commutation_cycle() also runs the hall error
+    // filters and the transition check, and running those every time the
+    // command chattered around zero bled down the transition error count and
+    // over-sampled the hall fault filters. The hall interrupt keeps owning them.
+    __disable_irq();
+    if (motor_errors.hall_power || motor_errors.hall_disconnected) {
+        set_commutation_estop();
+    } else {
+        set_commutation_for_hall(read_hall_raw(), false);
     }
+    trigger_commutation();
+    __enable_irq();
 }
 
 void pwm6step_set_duty_cycle(int16_t duty_cycle) {
@@ -1126,13 +1147,18 @@ void pwm6step_set_duty_cycle(int16_t duty_cycle) {
 }
 
 void pwm6step_set_duty_cycle_f(float duty_cycle_pct) {
-    if (duty_cycle_pct < 0) {
-        pwm6step_set_direction(COUNTER_CLOCKWISE);
-    } else {
-        pwm6step_set_direction(CLOCKWISE);
+    // Keep the sign: this used to cast to uint16_t, which for a negative value
+    // is undefined (ARM soft-float gives 0), so negative duty did nothing. It
+    // also set the direction itself first, which hid the direction change from
+    // pwm6step_set_duty_cycle()'s commutation refresh.
+    float duty = duty_cycle_pct * (float) MAX_DUTYCYCLE_COMMAND;
+    if (duty > (float) MAX_DUTYCYCLE_COMMAND) {
+        duty = (float) MAX_DUTYCYCLE_COMMAND;
+    } else if (duty < -(float) MAX_DUTYCYCLE_COMMAND) {
+        duty = -(float) MAX_DUTYCYCLE_COMMAND;
     }
 
-    pwm6step_set_duty_cycle((uint16_t) (duty_cycle_pct * (float) MAX_DUTYCYCLE_COMMAND));
+    pwm6step_set_duty_cycle((int16_t) duty);
 }
 
 static void apply_voltage(uint16_t voltage_mv) {
