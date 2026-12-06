@@ -136,6 +136,9 @@ void pwm6step_set_output_current_limit(int16_t output_current_limit_ma);
 bool pwm6step_1ms_flag();
 // count of 1 ms ticks since boot, wrapping; raised together with the 1 ms flag
 uint16_t pwm6step_get_1ms_tick_count();
+// TIM3->CNT (the encoder counter, free running) and the PWM period count, both
+// latched in the current loop interrupt at the most recent 1 ms tick
+void pwm6step_get_tick_latch(uint16_t *enc_cnt, uint32_t *pwm_periods);
 // Compute the current sense estimates (pwm6step_get_current_est_*, duty, flags)
 // from the last completed 1 ms frame. Main loop context; call before reading
 // them. Does nothing if no new frame has completed.
