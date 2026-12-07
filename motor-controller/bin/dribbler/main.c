@@ -138,73 +138,82 @@ int main() {
         ticks_since_last_command_packet++;
 
         while (uart_can_read()) {
-            // Make a new packet and clear out before reading
-            // in the new data.
-            MotorCommandPacket motor_command_packet;
-            memset(&motor_command_packet, 0, sizeof(MotorCommandPacket));
+            uint8_t chunk[IOQ_BUF_LENGTH];
+            uint16_t len = uart_read_chunk(chunk);
 
-            // Read in the new packet data.
-            uart_read(&motor_command_packet, sizeof(MotorCommandPacket));
-            // If something goes wrong with the UART, we need to flag it.
-            if (uart_rx_get_logging_status() != UART_LOGGING_OK) {
-                // Capture the status of the UART.
-                uart_logging_status_receive = uart_rx_get_logging_status();
-
-                // If something went wrong, just purge all of the data.
+            // A receive error (parity, a fragment) is recorded and the queue purged.
+            // The driver status is cleared right away: left set, as it used to be, it
+            // made every later frame look bad, so one bad frame stopped the board taking
+            // commands until the COMP_MODE timeout and watchdog reset it.
+            uart_logging_status_rx_t rx_status = uart_rx_get_logging_status();
+            uart_rx_clear_logging_status();
+            if (rx_status != UART_LOGGING_OK) {
+                uart_logging_status_receive = rx_status;
                 uart_discard();
-
-                // Go through the loop again to get the next packet.
                 continue;
-            } else {
-                // If we are in COMP_MODE, don't latch the status
-                // and clear it out if we get UART working.
-                #ifdef COMP_MODE
-                uart_logging_status_receive = UART_LOGGING_OK;
-                #endif
             }
 
-            // Clear the logging for the next UART receive.
-            uart_rx_clear_logging_status();
+            // Commands the host sends back to back, with no idle gap, arrive as one
+            // chunk: take every whole command in it. A chunk that isn't whole
+            // commands is dropped on its own.
+            if (len == 0) {
+                continue;
+            }
+            if ((len % sizeof(MotorCommandPacket)) != 0) {
+                uart_logging_status_receive = UART_LOGGING_UART_RX_SIZE_MISMATCH;
+                continue;
+            }
 
-            if (motor_command_packet.type == MCP_MOTION) {
-                // we got a motion packet!
-                ticks_since_last_command_packet = 0;
+            // If we are in COMP_MODE, don't latch the status
+            // and clear it out if we get UART working.
+#ifdef COMP_MODE
+            uart_logging_status_receive = UART_LOGGING_OK;
+#endif
 
-                if (motor_command_packet.data.motion.reset) {
-                    // Does a software reset.
-                    NVIC_SystemReset();
-                }
+            for (uint16_t off = 0; off < len; off += sizeof(MotorCommandPacket)) {
+                MotorCommandPacket motor_command_packet;
+                memcpy(&motor_command_packet, &chunk[off], sizeof(MotorCommandPacket));
 
-                telemetry_enabled = motor_command_packet.data.motion.enable_telemetry;
-                r_motor_board = motor_command_packet.data.motion.setpoint;
-                motion_control_type = motor_command_packet.data.motion.motion_control_type;
-            } else if (motor_command_packet.type == MCP_PARAMS) {
-                // Every time a params packet is received, we echo back the current params state
-                params_return_packet_requested = true;
+                if (motor_command_packet.type == MCP_MOTION) {
+                    // we got a motion packet!
+                    ticks_since_last_command_packet = 0;
 
-                if (motor_command_packet.data.params.update_timestamp) {
-                    time_set_epoch_seconds(motor_command_packet.data.params.update_timestamp);
-                }
+                    if (motor_command_packet.data.motion.reset) {
+                        // Does a software reset.
+                        NVIC_SystemReset();
+                    }
 
-                if (motor_command_packet.data.params.update_cur_p) {
-                    torque_pid_constants.kP = motor_command_packet.data.params.cur_p;
-                }
+                    telemetry_enabled = motor_command_packet.data.motion.enable_telemetry;
+                    r_motor_board = motor_command_packet.data.motion.setpoint;
+                    motion_control_type = motor_command_packet.data.motion.motion_control_type;
+                } else if (motor_command_packet.type == MCP_PARAMS) {
+                    // Every time a params packet is received, we echo back the current params state
+                    params_return_packet_requested = true;
 
-                if (motor_command_packet.data.params.update_cur_i) {
-                    torque_pid_constants.kI = motor_command_packet.data.params.cur_i;
-                }
+                    if (motor_command_packet.data.params.update_timestamp) {
+                        time_set_epoch_seconds(motor_command_packet.data.params.update_timestamp);
+                    }
 
-                if (motor_command_packet.data.params.update_cur_d) {
-                    torque_pid_constants.kD = motor_command_packet.data.params.cur_d;
-                }
+                    if (motor_command_packet.data.params.update_cur_p) {
+                        torque_pid_constants.kP = motor_command_packet.data.params.cur_p;
+                    }
 
-                if (motor_command_packet.data.params.update_cur_i_max) {
-                    torque_pid_constants.kI_max = motor_command_packet.data.params.cur_i_max;
-                    torque_pid_constants.kI_min = -motor_command_packet.data.params.cur_i_max;
-                }
+                    if (motor_command_packet.data.params.update_cur_i) {
+                        torque_pid_constants.kI = motor_command_packet.data.params.cur_i;
+                    }
 
-                if (motor_command_packet.data.params.update_cur_clamp) {
-                    cur_limit = motor_command_packet.data.params.cur_clamp;
+                    if (motor_command_packet.data.params.update_cur_d) {
+                        torque_pid_constants.kD = motor_command_packet.data.params.cur_d;
+                    }
+
+                    if (motor_command_packet.data.params.update_cur_i_max) {
+                        torque_pid_constants.kI_max = motor_command_packet.data.params.cur_i_max;
+                        torque_pid_constants.kI_min = -motor_command_packet.data.params.cur_i_max;
+                    }
+
+                    if (motor_command_packet.data.params.update_cur_clamp) {
+                        cur_limit = motor_command_packet.data.params.cur_clamp;
+                    }
                 }
             }
         }
@@ -310,7 +319,6 @@ int main() {
                 // If previous UART transmit is still occurring,
                 // wait for it to finish.
                 uart_wait_for_transmission();
-                // takes ~270uS, mostly hardware DMA, but should be cleared out by now.
                 uart_transmit((uint8_t *) &response_packet, sizeof(MotorResponse));
                 // Capture the status for the response packet / LED.
                 if (uart_tx_get_logging_status() != UART_LOGGING_OK) {

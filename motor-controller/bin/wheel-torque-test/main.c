@@ -127,13 +127,12 @@ int main() {
     setup();
 
     // zero out packet initial states
-    memset(&motor_command_packet, 0, sizeof(CcmCommand));
-    memset(&response_packet, 0, sizeof(CcmResponse));
+    memset(&motor_command_packet, 0, sizeof(motor_command_packet));
+    memset(&response_packet, 0, sizeof(response_packet));
 
 #ifdef UART_ENABLED
     // Initialize UART and logging status.
     uart_initialize();
-    uart_start_receive();
 #endif
     // load reset vector data to response packet
     response_packet.reset_watchdog_independent = (rcc_csr & RCC_CSR_IWDGRSTF) != 0;
@@ -240,6 +239,12 @@ int main() {
     //  Main Loop  //
     /////////////////
 
+#ifdef UART_ENABLED
+    // Start receiving only now, right before the loop that drains the queue.
+    // See uart_start_receive().
+    uart_start_receive();
+#endif
+
     while (true) {
         IWDG->KR = 0x0000AAAA; // feed the watchdog
         
@@ -250,6 +255,12 @@ int main() {
             while (true);
         }
 #endif
+
+        // Send first, at a fixed point right after the loop tick: the frame was
+        // built at the end of the previous pass. Sending at the end of this
+        // pass let the control math's run time move the send time (see
+        // wheel-torque).
+        send_packets();
 
         // process any command or parameter packets
         read_packets();
@@ -302,8 +313,7 @@ int main() {
         // load errors into packets and set LEDs
         update_errors();
 
-        // send response packets
-        send_packets();
+        // response packets go out at the start of the next pass
 
         set_leds();
 
@@ -331,43 +341,55 @@ static void read_packets() {
     // memset(&command_packet, 0, sizeof(CurrentControlledMotor_Command));
 
     while (uart_can_read()) {
-        // Read in the new packet data.
-        uart_read(&command_packet, sizeof(CcmCommand));
+        uint8_t chunk[IOQ_BUF_LENGTH];
+        uint16_t len = uart_read_chunk(chunk);
 
-        // If something goes wrong with the UART, we need to flag it.
-        if (uart_rx_get_logging_status() != UART_LOGGING_OK) {
-            // Capture the status of the UART.
-            uart_logging_status_receive = uart_rx_get_logging_status();
-
-            // If something went wrong, just purge all of the data.
+        // A receive error (parity, a fragment) is recorded and the queue purged.
+        // The driver status is cleared right away: left set, as it used to be, it
+        // made every later frame look bad, so one bad frame stopped the board taking
+        // commands until the COMP_MODE timeout and watchdog reset it.
+        uart_logging_status_rx_t rx_status = uart_rx_get_logging_status();
+        uart_rx_clear_logging_status();
+        if (rx_status != UART_LOGGING_OK) {
+            uart_logging_status_receive = rx_status;
             uart_discard();
-
-            // Go through the loop again to get the next packet.
             continue;
-        } else {
-            // If we are in COMP_MODE, don't latch the status
-            // and clear it out if we get UART working.
-            #ifdef COMP_MODE
-            uart_logging_status_receive = UART_LOGGING_OK;
-            #endif
         }
 
-        // Clear the logging for the next UART receive.
-        uart_rx_clear_logging_status();
+        // Commands the host sends back to back, with no idle gap, arrive as one
+        // chunk: take every whole command in it. A chunk that isn't whole
+        // commands is dropped on its own.
+        if (len == 0) {
+            continue;
+        }
+        if ((len % sizeof(CcmCommand)) != 0) {
+            uart_logging_status_receive |= UART_LOGGING_UART_RX_SIZE_MISMATCH;
+            continue;
+        }
 
-        if (command_packet.type == CCM_CMD_MOTION) {
-            // We got a motion packet!
-            ticks_since_last_command_packet = 0;
+        // If we are in COMP_MODE, don't latch the status
+        // and clear it out if we get UART working.
+#ifdef COMP_MODE
+        uart_logging_status_receive = UART_LOGGING_OK;
+#endif
 
-            if (motor_command_packet.reset) {
-                // Does a software reset.
-                NVIC_SystemReset();
+        for (uint16_t off = 0; off < len; off += sizeof(CcmCommand)) {
+            memcpy(&command_packet, &chunk[off], sizeof(CcmCommand));
+
+            if (command_packet.type == CCM_CMD_MOTION) {
+                // We got a motion packet!
+                ticks_since_last_command_packet = 0;
+
+                if (motor_command_packet.reset) {
+                    // Does a software reset.
+                    NVIC_SystemReset();
+                }
+
+                motor_command_packet = command_packet.data.motion;
+            } else if (command_packet.type == CCM_CMD_PARAMS) {
+                // just sends the firmware hash back by default for now
+                params_return_packet_requested = true;
             }
-
-            motor_command_packet = command_packet.data.motion;
-        } else if (command_packet.type == CCM_CMD_PARAMS) {
-            // just sends the firmware hash back by default for now
-            params_return_packet_requested = true;
         }
     }
 }
@@ -390,6 +412,8 @@ static void update_wheel_vel_est() {
 }
 
 static void update_current_sense_telemetry() {
+    pwm6step_update_current_estimates();
+
     response_packet.current_telemetry.bus_voltage_mv = pwm6step_get_vbus_voltage();
     response_packet.current_telemetry.motor_voltage_cmd_mv = pwm6step_get_voltage_command();
     response_packet.current_telemetry.hall_vel_est_drads = pwm6step_hall_get_rps_estimate();
@@ -496,9 +520,12 @@ static void update_errors() {
 static void send_packets() {
     CcmResponse response_pkt;
 
-    // If previous UART transmit is still occurring,
-    // wait for it to finish.
-    uart_wait_for_transmission();
+    // Never block the loop on the UART. The previous frame went out a full
+    // pass ago and takes ~460 us, so it is normally done; if it is not, drop
+    // this frame (the params reply stays requested) rather than stall.
+    if (uart_is_transmit_dma_pending()) {
+        return;
+    }
 
     // Send only one packet per frame to avoid back-to-back transmissions
     // that merge into a single UART idle-line frame on the receiver.
@@ -506,7 +533,7 @@ static void send_packets() {
         params_return_packet_requested = false;
 
         response_pkt.type = CCM_RESP_PARAMS;
-        response_pkt.timestamp = time_local_epoch_s();
+        response_pkt.timestamp = pwm6step_get_pwm_period_count();
 
         // responding with firmware image hash, read operation, as a reply message
         response_pkt.data.params.parameter = CCM_PARAM_FIRMWARE_IMAGE_HASH;
@@ -517,13 +544,13 @@ static void send_packets() {
         memcpy(response_pkt.data.params.value.val_u8x4, wheel_img_hash_struct.img_hash, sizeof(response_pkt.data.params.value));
     } else {
         response_pkt.type = CCM_RESP_TELEM;
-        response_pkt.timestamp = time_local_epoch_s();
+        response_pkt.timestamp = pwm6step_get_pwm_period_count();
 
         response_pkt.data.motion.telemetry = response_packet;
         response_pkt.data.motion.current_sense = cs_telemetry;
     }
 
-    // takes ~270uS, mostly hardware DMA, but should be cleared out by now.
+    // TX DMA is idle (checked above): this starts the transfer and returns.
     uart_transmit((uint8_t *) &response_pkt, sizeof(CcmResponse));
     // Capture the status for the response packet / LED.
     if (uart_tx_get_logging_status() != UART_LOGGING_OK) {
