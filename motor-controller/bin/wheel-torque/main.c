@@ -161,7 +161,6 @@ static void update_current_sense_telemetry();
 static float do_vel_control();
 static void do_vel_cur_control();
 static int16_t clamp_motion_current(float current_ma);
-static void update_current_i2t();
 
 static void update_errors();
 static void read_packets();
@@ -411,7 +410,6 @@ int main() {
                 break;
         }
 
-        update_current_i2t();
         prof_stage_end(CCM_PROF_STAGE_CONTROL, &prof_t);
 
         response_packet.velocity_telemetry.vel_setpoint_rads = motor_command_packet.setpoint;
@@ -450,37 +448,8 @@ static bool allow_motor_to_run() {
         && uart_logging_status_send == UART_LOGGING_OK;
 }
 
-// I2T accumulator above the continuous current limit (A^2*s), see CURRENT_I2T_BUDGET_A2S.
-static float current_i2t_a2s = 0.0f;
-// Current applied this loop (mA), 0 when not in a current mode.
-static int16_t i2t_applied_current_ma = 0;
-
-static void update_current_i2t() {
-    const float i_a = (float) i2t_applied_current_ma * 1e-3f;
-    const float i_cont_a = (float) MAX_CURR_WHEEL_NOT_TURNING * 1e-3f;
-    // integrate over the real elapsed time, so an overrunning pass can't
-    // under-count heating
-    current_i2t_a2s += (i_a * i_a - i_cont_a * i_cont_a) * loop_dt_s;
-    if (current_i2t_a2s < 0.0f) {
-        current_i2t_a2s = 0.0f;
-    } else if (current_i2t_a2s > CURRENT_I2T_BUDGET_A2S) {
-        current_i2t_a2s = CURRENT_I2T_BUDGET_A2S;
-    }
-    i2t_applied_current_ma = 0;
-}
-
 static int16_t apply_current_limits(int16_t desired_current) {
     int16_t applied_current = desired_current;
-
-    // Thermal budget spent: continuous limit at any speed.
-    if (current_i2t_a2s >= CURRENT_I2T_BUDGET_A2S) {
-        if (applied_current > MAX_CURR_WHEEL_NOT_TURNING) {
-            applied_current = (int16_t) MAX_CURR_WHEEL_NOT_TURNING;
-        } else if (applied_current < -MAX_CURR_WHEEL_NOT_TURNING) {
-            applied_current = (int16_t) -MAX_CURR_WHEEL_NOT_TURNING;
-        }
-    }
-    desired_current = applied_current;
 
     // enforce hard current limits based on wheel velocity (MAX_CURR_WHEEL_BOOST while
     // nearly stalled, MAX_CURR_WHEEL_TURNING otherwise)
@@ -510,7 +479,6 @@ static int16_t apply_current_limits(int16_t desired_current) {
         current_limited = false;
     }
 
-    i2t_applied_current_ma = applied_current;
     return applied_current;
 }
 
@@ -791,8 +759,8 @@ static void update_errors() {
     response_packet.undervoltage_error = false;
     response_packet.overvoltage_error = false;
 
-    // torque limiting: I2T thermal budget spent, current held to the continuous limit
-    response_packet.torque_limited = current_i2t_a2s >= CURRENT_I2T_BUDGET_A2S;
+    // torque limiting
+    response_packet.torque_limited = false;
 
     // loop time
     response_packet.control_loop_time_error = slipped_control_frame_count > 10;
