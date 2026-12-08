@@ -14,6 +14,12 @@ impl PointLineManeuver {
     }
 }
 
+impl Default for PointLineManeuver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MotionManeuver for PointLineManeuver {
     const REQUIRES_VISION: bool = true;
 
@@ -40,7 +46,7 @@ impl MotionManeuver for PointLineManeuver {
         let start_point = Vector2f::new(c.start_x, c.start_y);
         let line_dir = Vector2f::new(c.dir_x, c.dir_y);
 
-        let setpoints = ctx.run_traj_track(cmd, |seed| {
+        let setpoints = ctx.run_traj_track(cmd, params.max_accel_angular, |seed| {
             let traj = LinearTrajectory::from_point(
                 seed,
                 c.target_x,

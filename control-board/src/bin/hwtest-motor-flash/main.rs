@@ -232,7 +232,10 @@ async fn main(_main_spawner: embassy_executor::Spawner) {
 
             // hash check resets the motor itself and switches to 2 Mbaud
             motor.reset().await;
-            let hash_matches = matches!(motor.check_device_has_latest_default_image().await, Ok(true));
+            let hash_matches = matches!(
+                motor.check_device_has_latest_default_image().await,
+                Ok(true)
+            );
 
             if flashed {
                 flash_ok[i] += 1;

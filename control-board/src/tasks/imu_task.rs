@@ -1,3 +1,5 @@
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use embassy_executor::Spawner;
 use embassy_futures::select::{select, Either};
 use embassy_stm32::exti::ExtiInput;
@@ -16,6 +18,7 @@ use ateam_lib_stm32::filter::{Filter, IirFilter};
 
 use crate::create_error_telemetry_from_string;
 use crate::imu_calibration::{erase_calibration, load_calibration_to_chip, run_calibration};
+use crate::motion::params::controller_params::IMU_ACCEL_LPF_CUTOFF_HZ;
 use crate::pins::*;
 use crate::robot_state::SharedRobotState;
 use crate::tasks::dotstar_task::{ControlBoardLedCommand, ImuStatusLedCommand};
@@ -29,10 +32,21 @@ const IMU_ODR: OutputDataRate = OutputDataRate::Odr1600p0;
 
 /// The accelerometer is sampled on the gyro data-ready interrupt, so the effective sample
 /// rate of the firmware accel filter is the shared IMU ODR.
-const ACCEL_FILTER_SAMPLE_RATE_HZ: f32 = IMU_ODR.to_hz();
-/// -3 dB cutoff of the firmware low-pass filter applied to the X and Y accelerations to
-/// reject motor/wheel vibration before the data is consumed by the state estimator.
-const ACCEL_FILTER_CUTOFF_HZ: f32 = 40.0;
+pub const ACCEL_FILTER_SAMPLE_RATE_HZ: f32 = IMU_ODR.to_hz();
+
+/// -3 dB cutoff (Hz, f32 bits) of the firmware low-pass filter applied to the X and Y
+/// accelerations to reject motor/wheel vibration before the data is consumed by the
+/// state estimator. Set at runtime by the IMU_ACCEL radio parameter.
+static ACCEL_FILTER_CUTOFF_HZ: AtomicU32 = AtomicU32::new(IMU_ACCEL_LPF_CUTOFF_HZ.to_bits());
+
+/// Sets the accelerometer low-pass cutoff (Hz); the IMU task picks it up on its next sample.
+pub fn set_accel_filter_cutoff_hz(cutoff_hz: f32) {
+    ACCEL_FILTER_CUTOFF_HZ.store(cutoff_hz.to_bits(), Ordering::Relaxed);
+}
+
+fn accel_filter_cutoff_hz() -> f32 {
+    f32::from_bits(ACCEL_FILTER_CUTOFF_HZ.load(Ordering::Relaxed))
+}
 
 /// Accel Z below this magnitude (m/s^2) is treated as tipped / not upright.
 const ACCEL_TIPPED_Z_MPS2: f32 = 4.0;
@@ -100,7 +114,7 @@ pub fn build_imu(
     rxdma: Peri<'static, ImuSpiRxDma>,
     bmi323_nss: Peri<'static, ImuSpiNss0Pin>,
 ) -> Bmi323<'static, 'static> {
-    let imu_buf: &mut [u8; bmi323::SPI_MIN_BUF_LEN] = unsafe { &mut (*(&raw mut IMU_BUFFER_CELL)) };
+    let imu_buf: &mut [u8; bmi323::SPI_MIN_BUF_LEN] = unsafe { &mut IMU_BUFFER_CELL };
     Bmi323::new_from_pins(
         peri,
         sck,
@@ -161,7 +175,8 @@ pub async fn configure_imu(imu: &mut Bmi323<'static, 'static>) -> Result<(), ()>
         defmt::error!("IMU gyro configuration failed");
         return Err(());
     }
-    imu.set_gyro_interrupt_mode(InterruptMode::MappedToInt2).await;
+    imu.set_gyro_interrupt_mode(InterruptMode::MappedToInt2)
+        .await;
 
     // Configure the accel and map its data-ready interrupt to INT1.
     if imu
@@ -178,7 +193,8 @@ pub async fn configure_imu(imu: &mut Bmi323<'static, 'static>) -> Result<(), ()>
         defmt::error!("IMU accel configuration failed");
         return Err(());
     }
-    imu.set_accel_interrupt_mode(InterruptMode::MappedToInt1).await;
+    imu.set_accel_interrupt_mode(InterruptMode::MappedToInt1)
+        .await;
 
     imu.set_int1_pin_config(IntPinLevel::ActiveLow, IntPinDriveMode::PushPull)
         .await;
@@ -276,10 +292,9 @@ async fn imu_task_entry(
     // can't reach a low enough cutoff without sacrificing sample freshness, so the final
     // vibration rejection is done here. Z is left unfiltered so tipped detection stays
     // responsive.
-    let mut accel_x_filter =
-        IirFilter::from_cutoff(ACCEL_FILTER_CUTOFF_HZ, ACCEL_FILTER_SAMPLE_RATE_HZ);
-    let mut accel_y_filter =
-        IirFilter::from_cutoff(ACCEL_FILTER_CUTOFF_HZ, ACCEL_FILTER_SAMPLE_RATE_HZ);
+    let mut filter_cutoff_hz = accel_filter_cutoff_hz();
+    let mut accel_x_filter = IirFilter::from_cutoff(filter_cutoff_hz, ACCEL_FILTER_SAMPLE_RATE_HZ);
+    let mut accel_y_filter = IirFilter::from_cutoff(filter_cutoff_hz, ACCEL_FILTER_SAMPLE_RATE_HZ);
 
     'imu_configuration_loop: loop {
         led_command_pub
@@ -370,6 +385,14 @@ async fn imu_task_entry(
                     // measuring gravity).
                     let accel_x_unbiased = accel_data[0] as f32;
                     let accel_y_unbiased = accel_data[1] as f32;
+                    let cutoff_hz = accel_filter_cutoff_hz();
+                    if cutoff_hz != filter_cutoff_hz {
+                        filter_cutoff_hz = cutoff_hz;
+                        accel_x_filter =
+                            IirFilter::from_cutoff(cutoff_hz, ACCEL_FILTER_SAMPLE_RATE_HZ);
+                        accel_y_filter =
+                            IirFilter::from_cutoff(cutoff_hz, ACCEL_FILTER_SAMPLE_RATE_HZ);
+                    }
                     accel_x_filter.add_sample(accel_x_unbiased);
                     accel_y_filter.add_sample(accel_y_unbiased);
                     let accel_x_filtered =

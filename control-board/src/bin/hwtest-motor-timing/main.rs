@@ -41,10 +41,9 @@
 use core::cell::RefCell;
 
 use ateam_common_packets::bindings::{
-    CcmCurrentSenseTelemetry, CcmCurrentTelemetry, CcmMotionControlType, CcmProfSlot,
-    CCM_PROF_CYCLES_PER_US, CcmMotionTelemetry, CcmResponse,
-    CcmResponseType::CCM_RESP_TELEM, CcmTelemetry, CcmVelocityTelemetry,
-    CCM_RESP_TIMESTAMP_US_PER_COUNT,
+    CcmCurrentSenseTelemetry, CcmCurrentTelemetry, CcmMotionControlType, CcmMotionTelemetry,
+    CcmProfSlot, CcmResponse, CcmResponseType::CCM_RESP_TELEM, CcmTelemetry, CcmVelocityTelemetry,
+    CCM_PROF_CYCLES_PER_US, CCM_RESP_TIMESTAMP_US_PER_COUNT,
 };
 use ateam_lib_stm32::{
     drivers::boot::stm32_interface, idle_buffered_uart_spawn_tasks, static_idle_buffered_uart,
@@ -540,16 +539,30 @@ const OFFSET_ENC_RADS: usize = OFFSET_TELEM
     + core::mem::offset_of!(CcmTelemetry, velocity_telemetry)
     + core::mem::offset_of!(CcmVelocityTelemetry, wheel_vel_rads);
 
-const OFFSET_CS: usize =
-    core::mem::offset_of!(CcmResponse, data) + core::mem::offset_of!(CcmMotionTelemetry, current_sense);
-const OFFSET_PROF_SLOT: usize = OFFSET_CS + core::mem::offset_of!(CcmCurrentSenseTelemetry, prof_slot);
-const OFFSET_PROF_VALUE: usize = OFFSET_CS + core::mem::offset_of!(CcmCurrentSenseTelemetry, prof_value);
+const OFFSET_CS: usize = core::mem::offset_of!(CcmResponse, data)
+    + core::mem::offset_of!(CcmMotionTelemetry, current_sense);
+const OFFSET_PROF_SLOT: usize =
+    OFFSET_CS + core::mem::offset_of!(CcmCurrentSenseTelemetry, prof_slot);
+const OFFSET_PROF_VALUE: usize =
+    OFFSET_CS + core::mem::offset_of!(CcmCurrentSenseTelemetry, prof_value);
 
 /// Names of the CcmTelemetry bitfield, LSB first.
 const FLAG_NAMES: [&str; 15] = [
-    "master", "hall_power", "hall_disconn", "bldc_transition", "bldc_comm_wdg",
-    "enc_disconn", "overcurrent", "undervolt", "overvolt", "torque_limited",
-    "loop_time", "rst_iwdg", "rst_wwdg", "rst_lowpower", "rst_sw",
+    "master",
+    "hall_power",
+    "hall_disconn",
+    "bldc_transition",
+    "bldc_comm_wdg",
+    "enc_disconn",
+    "overcurrent",
+    "undervolt",
+    "overvolt",
+    "torque_limited",
+    "loop_time",
+    "rst_iwdg",
+    "rst_wwdg",
+    "rst_lowpower",
+    "rst_sw",
 ];
 
 /// Awaits each frame from one motor UART and stamps it on arrival. Runs on the
@@ -569,7 +582,7 @@ async fn rx_stamp_task(wheel: usize, queue: &'static MotorReadQueue) {
                 if buf.len() != MAX_RX_PACKET_SIZE {
                     return Err(true);
                 }
-                if buf[OFFSET_TYPE] != CCM_RESP_TELEM as u8 {
+                if buf[OFFSET_TYPE] != CCM_RESP_TELEM {
                     return Err(false);
                 }
                 let seq = buf[OFFSET_SEQ];
@@ -580,8 +593,17 @@ async fn rx_stamp_task(wheel: usize, queue: &'static MotorReadQueue) {
                     enc: f32::from_le_bytes(rd4(OFFSET_ENC_RADS)),
                     flags: u16::from_le_bytes(rd2(OFFSET_FLAGS)),
                 };
-                let prof = (buf[OFFSET_PROF_SLOT], u16::from_le_bytes(rd2(OFFSET_PROF_VALUE)));
-                Ok((now_us, u32::from_le_bytes(rd4(OFFSET_TIMESTAMP)), seq, vel, prof))
+                let prof = (
+                    buf[OFFSET_PROF_SLOT],
+                    u16::from_le_bytes(rd2(OFFSET_PROF_VALUE)),
+                );
+                Ok((
+                    now_us,
+                    u32::from_le_bytes(rd4(OFFSET_TIMESTAMP)),
+                    seq,
+                    vel,
+                    prof,
+                ))
             })
             .await;
 
@@ -594,7 +616,7 @@ async fn rx_stamp_task(wheel: usize, queue: &'static MotorReadQueue) {
                     s.packets += 1;
                     s.vel.add(&vel);
                     s.prof.frames += 1;
-                    if slot == CcmProfSlot::CCM_PROF_OVERRUN_TICKS as u8 {
+                    if slot == CcmProfSlot::CCM_PROF_OVERRUN_TICKS {
                         // a motor reset restarts the counter at 0
                         if let Some(p) = prev_overrun {
                             if value >= p {
@@ -946,14 +968,20 @@ async fn main(_main_spawner: embassy_executor::Spawner) {
             drained += 1;
         }
         if drained == 0 {
-            defmt::warn!("{}: no frames received during boot wait", WHEEL_NAMES[wheel]);
+            defmt::warn!(
+                "{}: no frames received during boot wait",
+                WHEEL_NAMES[wheel]
+            );
         } else {
-            defmt::info!("{}: {} frames queued during boot wait", WHEEL_NAMES[wheel], drained);
+            defmt::info!(
+                "{}: {} frames queued during boot wait",
+                WHEEL_NAMES[wheel],
+                drained
+            );
         }
     }
     for (wheel, q) in read_queues.iter().enumerate() {
-        uart_queue_spawner
-            .spawn(rx_stamp_task(wheel, q).expect("failed to create rx stamp task"));
+        uart_queue_spawner.spawn(rx_stamp_task(wheel, q).expect("failed to create rx stamp task"));
     }
 
     defmt::warn!("Spin modes drive all four wheels. Robot must be on a stand.");
@@ -974,7 +1002,9 @@ async fn main(_main_spawner: embassy_executor::Spawner) {
 
     // Per-button edge detection and debounce (1 ms ticks)
     const BTN_COOLDOWN: u32 = 150;
-    let buttons = [&btn_back, &btn_enter, &btn_left, &btn_right, &btn_up, &btn_down];
+    let buttons = [
+        &btn_back, &btn_enter, &btn_left, &btn_right, &btn_up, &btn_down,
+    ];
     let mut prev_pressed = [false; 6];
     let mut cooldown = [0u32; 6];
 
@@ -1008,7 +1038,7 @@ async fn main(_main_spawner: embassy_executor::Spawner) {
 
         // automatic sequence: advance at step boundaries (whole report windows)
         if AUTO_SEQUENCE && ms_ctr == 0 && auto_step <= AUTO_STEPS.len() {
-            if auto_s % AUTO_STEP_S == 0 {
+            if auto_s.is_multiple_of(AUTO_STEP_S) {
                 if auto_step < AUTO_STEPS.len() {
                     let (mode, step_burst) = AUTO_STEPS[auto_step];
                     mode_idx = MODES.iter().position(|&m| m == mode).unwrap();
@@ -1036,11 +1066,19 @@ async fn main(_main_spawner: embassy_executor::Spawner) {
         if up || down {
             match MODES[mode_idx] {
                 Mode::CurrentSpin => {
-                    let step = if up { SPIN_CURRENT_STEP_MA } else { -SPIN_CURRENT_STEP_MA };
+                    let step = if up {
+                        SPIN_CURRENT_STEP_MA
+                    } else {
+                        -SPIN_CURRENT_STEP_MA
+                    };
                     spin_ma = (spin_ma + step).clamp(-SPIN_CURRENT_MAX_MA, SPIN_CURRENT_MAX_MA);
                 }
                 Mode::VelCurrentSpin => {
-                    let step = if up { SPIN_VEL_STEP_RADS } else { -SPIN_VEL_STEP_RADS };
+                    let step = if up {
+                        SPIN_VEL_STEP_RADS
+                    } else {
+                        -SPIN_VEL_STEP_RADS
+                    };
                     spin_rads = (spin_rads + step).clamp(-SPIN_VEL_MAX_RADS, SPIN_VEL_MAX_RADS);
                 }
                 _ => {}

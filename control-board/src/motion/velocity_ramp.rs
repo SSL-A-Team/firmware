@@ -1,9 +1,7 @@
 //! First-order velocity trajectory for the velocity maneuvers: the velocity ramps toward the
 //! target at the maximum acceleration (XY as one vector, so direction is preserved,
-//! W separately). The acceleration reported is the average over the next control
-//! step, so it fades to the remaining velocity difference instead of switching
-//! between +/- the maximum when the target is reached (a numeric-difference
-//! orientation acceleration).
+//! W separately). The acceleration reported is the ramp's instantaneous
+//! acceleration: the maximum toward the target while it is not reached, else 0.
 
 use ateam_controls::trajectory::Trajectory;
 use ateam_controls::{wrap_angle, z_rotation_mat, Vector3f, Vector6f};
@@ -19,7 +17,7 @@ pub enum VelocityFrame {
 
 pub struct VelocityRamp {
     frame: VelocityFrame,
-    /// Integrated global position (telemetry only, no feedback is applied on it).
+    /// Integrated global position (no position feedback; used for the XY restart check).
     pos: Vector3f,
     /// Current velocity in `frame`.
     vel: Vector3f,
@@ -70,7 +68,10 @@ impl VelocityRamp {
         let (nx, ny) = if d_xy <= step_xy {
             (self.target.x, self.target.y)
         } else {
-            (self.vel.x + dx * step_xy / d_xy, self.vel.y + dy * step_xy / d_xy)
+            (
+                self.vel.x + dx * step_xy / d_xy,
+                self.vel.y + dy * step_xy / d_xy,
+            )
         };
         let dw = self.target.z - self.vel.z;
         let step_w = self.max_accel_angular * self.dt;
@@ -80,6 +81,27 @@ impl VelocityRamp {
             self.vel.z + step_w * dw.signum()
         };
         Vector3f::new(nx, ny, nw)
+    }
+
+    /// Instantaneous acceleration (in `frame`).
+    fn accel(&self) -> Vector3f {
+        let (dx, dy) = (self.target.x - self.vel.x, self.target.y - self.vel.y);
+        let d_xy = hypotf(dx, dy);
+        let (ax, ay) = if d_xy > 0.0 {
+            (
+                dx * self.max_accel_linear / d_xy,
+                dy * self.max_accel_linear / d_xy,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let dw = self.target.z - self.vel.z;
+        let aw = if dw != 0.0 {
+            self.max_accel_angular * dw.signum()
+        } else {
+            0.0
+        };
+        Vector3f::new(ax, ay, aw)
     }
 
     fn to_global(&self, v: Vector3f) -> Vector3f {
@@ -100,7 +122,7 @@ impl Trajectory for VelocityRamp {
     }
 
     fn sample(&self) -> (Vector6f, Vector3f) {
-        let accel = self.to_global((self.next_vel() - self.vel) / self.dt);
+        let accel = self.to_global(self.accel());
         let vel = self.to_global(self.vel);
         let mut state = Vector6f::zeros();
         state.fixed_rows_mut::<3>(0).copy_from(&self.pos);

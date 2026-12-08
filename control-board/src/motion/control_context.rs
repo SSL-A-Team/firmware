@@ -1,36 +1,30 @@
-use crate::motion::params::controller_params::{
-    ENC_LAG_K, ENC_LAG_MODE, ENC_LAG_T_HORIZON, ENC_LAG_T_SLOPE, FF_ACCEL_LOOKAHEAD_S, TRAJ_RESET_ERROR_XY,
-    TRACKING_DIVERGENCE_RECOVERY_REST_TICKS,
-    TRACKING_DIVERGENCE_RECOVERY_REST_WHEEL_VEL,
-};
 use crate::motion::accel_trajectory::AccelTrajectory;
+use crate::motion::params::controller_params::ControlParams;
 use crate::motion::velocity_ramp::{VelocityFrame, VelocityRamp};
 use ateam_common_packets::bindings::{ParameterCommand, ParameterDataFormat, ParameterName};
 use ateam_common_packets::radio::ManeuverCommand;
-use ateam_controls::defaults::{DEFAULT_EKF_BUFF_LEN, DEFAULT_VISION_BUFF_LEN, EKF_INPUT_LEN, EKF_MEAS_LEN, EKF_STATE_LEN};
-use ateam_controls::state_estimation::{BufferedEKF, Odometer, StateEstimator, VisionFilter, VisionSample};
 use ateam_controls::bangbang_trajectory::BangBangTraj3D;
+use ateam_controls::defaults::{
+    DEFAULT_EKF_BUFF_LEN, DEFAULT_MAX_VEL_LINEAR, DEFAULT_VISION_BUFF_LEN, EKF_MEAS_LEN,
+    EKF_STATE_LEN,
+};
 use ateam_controls::linear_trajectory::LinearTrajectory;
 use ateam_controls::pivot_trajectory::PivotTrajectory;
 use ateam_controls::robot_model::{RobotModel, RobotPhysicalParams};
+use ateam_controls::state_estimation::{
+    BufferedEKF, BufferedEKFParams, Odometer, OdometerParams, StateEstimator, VisionFilter,
+    VisionFilterParams, VisionSample,
+};
 use ateam_controls::trajectory::Trajectory;
 use ateam_controls::{
-    sqrtf, ControlsError, Vector3f, Vector4f, Vector6f, Vector8f,
+    sqrtf, z_rotation_mat, ControlsError, Vector2f, Vector3f, Vector4f, Vector6f,
 };
-use ateam_lib_stm32::model::{FirstOrderLag, FirstOrderLagParams};
 use core::f32::consts::PI;
-use embassy_time::{Duration, Instant};
-use libm::{fabsf, hypotf, remainderf};
+use embassy_time::Instant;
+use libm::{cosf, fabsf, hypotf, remainderf, sinf};
 use nalgebra::{SMatrix, SVector};
 
 pub(crate) const VISION_ACTIVE_TIMEOUT_S: f32 = 0.5;
-
-/// Fraction of the feasible acceleration planners may use (rest is feedback headroom).
-/// 0.9 with the identified efficiency (0.75): same time-to-target as 0.8 with the
-/// optimistic 0.85, with ~25% less tracking error.
-pub const FEASIBLE_ACCEL_MARGIN: f32 = 0.9;
-/// Floor for the planned linear acceleration (m/s^2) so a fully derated robot still moves.
-pub const MIN_PLANNED_ACCEL_LINEAR: f32 = 0.3;
 
 /// All trajectory types the firmware can track.
 ///
@@ -66,15 +60,19 @@ impl Trajectory for TrackedTrajectory {
     }
 }
 
-/// Body-frame setpoints produced by a maneuver each tick.
-/// `body_controller` applies friction compensation and wheel transforms.
+/// Setpoints produced by a maneuver each tick, in the robot (local) frame at the
+/// estimated heading. `body_controller` applies the rotation compensation, friction
+/// compensation, efficiency, encoder model and wheel transforms.
 #[derive(Copy, Clone, Default)]
 pub struct ManeuverSetpoints {
     pub body_vel: Vector3f,
     pub body_accel: Vector3f,
-    /// Part of `body_vel.z` that is yaw-rate (gyro) feedback. Kept out of the
-    /// friction compensation input, where it turned gyro noise into accel jitter.
-    pub rate_fb_w: f32,
+    /// Velocity that sets the friction feed-forward direction: `body_vel` without the
+    /// angular rate feedback (local frame at the estimated heading). The rate feedback
+    /// carries gyro noise well above the friction deadband, which flipped the Coulomb
+    /// term nearly every tick; the position feedback is kept so friction is still
+    /// compensated for the corrections it commands (else holds stick short).
+    pub body_vel_ref: Vector3f,
 }
 
 impl ManeuverSetpoints {
@@ -82,9 +80,50 @@ impl ManeuverSetpoints {
         Self {
             body_vel: Vector3f::zeros(),
             body_accel: Vector3f::zeros(),
-            rate_fb_w: 0.0,
+            body_vel_ref: Vector3f::zeros(),
         }
     }
+}
+
+/// Stage bypass bits for on-robot stage isolation tests. Only settable in
+/// `stage-test` builds (see `ControlContext::stage_bypass`); always clear otherwise.
+pub mod stage_bypass {
+    /// Wheel speed setpoint straight from the commanded velocity (no encoder model).
+    pub const ENC_MODEL: u32 = 1 << 0;
+    /// No acceleration feed-forward current.
+    pub const ACCEL_FF: u32 = 1 << 1;
+    /// No friction feed-forward current.
+    pub const FRICTION_FF: u32 = 1 << 2;
+    /// No half-period rotation compensation of the outputs.
+    pub const ROT_COMP: u32 = 1 << 3;
+    /// No XY position feedback.
+    pub const XY_FB: u32 = 1 << 4;
+    /// No angular position or rate feedback.
+    pub const W_FB: u32 = 1 << 5;
+    /// Anti-jitter scales held at 1.
+    pub const ANTI_JITTER: u32 = 1 << 6;
+    /// No wheel current slope limit.
+    pub const SLOPE_LIMIT: u32 = 1 << 7;
+}
+
+/// Per-tick values of the tracking stages (reference, errors, feedback terms) for
+/// test instrumentation (HF capture, stage tests). Written every tick, never read
+/// by the controller.
+#[derive(Copy, Clone, Default)]
+pub struct TrackingDebug {
+    /// Reference state used this tick (global position and velocity).
+    pub ref_state: Vector6f,
+    /// Reference acceleration used this tick (global; angular: numeric difference).
+    pub ref_accel: Vector3f,
+    /// Anti-jitter scales.
+    pub scale_xy: f32,
+    pub scale_w: f32,
+    /// XY position feedback after the anti-jitter scale, robot frame (m/s).
+    pub p_xy_local: Vector2f,
+    /// Angular position feedback after the anti-jitter scale (rad/s).
+    pub p_w: f32,
+    /// Angular rate feedback after the anti-jitter scale (rad/s).
+    pub rate_fb_w: f32,
 }
 
 /// Trajectory-divergence recovery state. A large unexpected tracking error
@@ -103,7 +142,7 @@ pub enum TrackingDivergenceState {
 
 /// Controller infrastructure passed into each maneuver on every tick.
 ///
-/// Owns the KF/robot-model, trajectory state, PID, and encoder-lag model.
+/// Owns the KF/robot-model and trajectory state.
 /// Maneuvers borrow this via `&mut ControlContext` to call planning and
 /// tracking helpers.
 pub struct ControlContext {
@@ -113,15 +152,6 @@ pub struct ControlContext {
     pub pos_fb_xy: Vector3f,
     /// Angular feedback [POS_K, POS_MAX, ANTI_JITTER, VEL_K] (see controller_params::POS_FB_W)
     pub pos_fb_w: Vector4f,
-    /// Wheel velocity loop [KP, KI, ANTI_JITTER, MAX_CURRENT], forwarded to the motor controllers
-    pub wheel_vel_fb: Vector4f,
-    /// Feed-forward wheel current limit (A)
-    pub wheel_ff_current_limit: f32,
-    /// Wheel slip feed-forward ((rad/s)/A, see controller_params::WHEEL_SLIP_COMP)
-    pub wheel_slip_comp: f32,
-    /// Effective per-wheel feed-forward current limits (A) after thermal derating;
-    /// set by the control task each tick from `WheelThermalBudget`.
-    pub wheel_ff_current_limits: Vector4f,
     /// Divergence thresholds: [ERROR_POS_LINEAR, ERROR_POS_ANGULAR, ERROR_VEL_LINEAR, ERROR_VEL_ANGULAR]
     pub tracking_divergence_thresh: Vector4f,
     /// Active trajectory. t=0 is always "now" (updated via tick each control tick).
@@ -132,7 +162,6 @@ pub struct ControlContext {
     /// state is not corrected toward the estimate, so it is excluded from
     /// divergence detection and not used to seed closed-loop tracking.
     pub trajectory_open_loop: bool,
-    pub enc_lag: FirstOrderLag<2>,
     pub dt: f32,
     /// Cached KF state estimate (global frame) — updated each tick before maneuver dispatch.
     pub state_estimate: Vector6f,
@@ -146,62 +175,50 @@ pub struct ControlContext {
     pub tracking_divergence_state: TrackingDivergenceState,
     /// Consecutive ticks the wheels have been near rest while recovering.
     pub tracking_recovery_at_rest_ticks: u32,
-    /// Vision state on the previous tick, to reset the trajectory when vision
-    /// comes (back) online and the estimate jumps to it.
-    last_vision_active: bool,
-    /// Low-passed yaw rate (rad/s) for the angular rate feedback (YAW_RATE_FB_LPF_HZ).
-    yaw_rate_fb: f32,
-    yaw_rate_fb_alpha: f32,
+    /// Previous tick's reference XY position (global), checked against the estimate
+    /// for the trajectory restart.
+    last_ref_pos_xy: Option<Vector2f>,
+    /// Previous tick's reference angular velocity, for the numeric-difference
+    /// angular acceleration.
+    last_ref_vel_w: Option<f32>,
+    /// XY acceleration of the trajectory at the end of the previous tick (after its
+    /// advance), used as this tick's reference XY acceleration.
+    next_ref_accel_xy: Option<Vector2f>,
+    /// Stage values of the current tick (test instrumentation).
+    pub tracking_debug: TrackingDebug,
+    /// Stage bypass mask (`stage_bypass::*`), settable only in `stage-test` builds.
+    pub stage_bypass: u32,
+    /// Controller parameters settable over the radio.
+    pub params: ControlParams,
 }
 
 impl ControlContext {
     pub fn new(dt: f32) -> Self {
         use crate::motion::params::controller_params;
 
-        let enc_lag = FirstOrderLag::new_from_horizon(
-            FirstOrderLagParams {
-                k: SVector::<f32, 2>::new(ENC_LAG_K[0], ENC_LAG_K[1]),
-                t_slope: SVector::<f32, 2>::new(ENC_LAG_T_SLOPE[0], ENC_LAG_T_SLOPE[1]),
-            },
-            None,
-            Duration::from_micros((dt * 1e6) as u64),
-            ENC_LAG_T_HORIZON,
-        );
-
-        defmt::info!(
-            "enc lag: n_steps={}, cmd amplification @ 1 m/s: {}x, @ 5 m/s: {}x",
-            enc_lag.n_steps(),
-            enc_lag.cmd_amplification(1.0, 0),
-            enc_lag.cmd_amplification(5.0, 0),
-        );
-
         Self {
             robot_model: RobotModel::new(RobotPhysicalParams::default())
                 .expect("Failed to create RobotModel, check that parameters are valid"),
-            state_estimator: StateEstimator::<DEFAULT_EKF_BUFF_LEN, DEFAULT_VISION_BUFF_LEN>::default(),
+            state_estimator:
+                StateEstimator::<DEFAULT_EKF_BUFF_LEN, DEFAULT_VISION_BUFF_LEN>::default(),
             pos_fb_xy: controller_params::POS_FB_XY,
             pos_fb_w: controller_params::POS_FB_W,
-            wheel_vel_fb: controller_params::WHEEL_VEL_FB,
-            wheel_ff_current_limit: controller_params::WHEEL_FF_CURRENT_LIMIT_A,
-            wheel_slip_comp: controller_params::WHEEL_SLIP_COMP,
-            wheel_ff_current_limits: Vector4f::repeat(controller_params::WHEEL_FF_CURRENT_LIMIT_A),
             tracking_divergence_thresh: controller_params::TRACKING_DIVERGENCE_THRESHOLD,
             trajectory: None,
             prev_cmd: None,
             trajectory_open_loop: false,
-            enc_lag,
             dt,
             state_estimate: Vector6f::zeros(),
             state_estimate_vel_local: Vector3f::zeros(),
             imu_input: Vector3f::zeros(),
             tracking_divergence_state: TrackingDivergenceState::Normal,
             tracking_recovery_at_rest_ticks: 0,
-            last_vision_active: false,
-            yaw_rate_fb: 0.0,
-            yaw_rate_fb_alpha: {
-                let tau = 1.0 / (2.0 * PI * controller_params::YAW_RATE_FB_LPF_HZ);
-                dt / (tau + dt)
-            },
+            last_ref_pos_xy: None,
+            last_ref_vel_w: None,
+            next_ref_accel_xy: None,
+            tracking_debug: TrackingDebug::default(),
+            stage_bypass: 0,
+            params: ControlParams::default(),
         }
     }
 
@@ -209,29 +226,38 @@ impl ControlContext {
         self.state_estimator.vision_active()
     }
 
+    /// Whether stage `bit` is bypassed. Always false outside `stage-test` builds.
+    #[inline(always)]
+    pub fn bypassed(&self, bit: u32) -> bool {
+        cfg!(feature = "stage-test") && (self.stage_bypass & bit) != 0
+    }
+
     pub fn applied_vision_measurement(&self) -> Option<(Vector3f, u32, bool)> {
         self.state_estimator.applied_vision()
     }
 
     pub fn reset(&mut self) {
-        self.state_estimator.init(
-            SVector::<f32, 3>::zeros(),
-            SVector::<f32, 3>::zeros(),
-        );
+        self.state_estimator
+            .init(SVector::<f32, 3>::zeros(), SVector::<f32, 3>::zeros());
         self.trajectory = None;
         self.prev_cmd = None;
         self.trajectory_open_loop = false;
-        self.enc_lag.reset();
+        self.last_ref_pos_xy = None;
+        self.last_ref_vel_w = None;
+        self.next_ref_accel_xy = None;
         self.tracking_divergence_state = TrackingDivergenceState::Normal;
         self.tracking_recovery_at_rest_ticks = 0;
     }
 
-    /// Clear trajectory and command history without touching the PID or KF,
-    /// so the next tracking maneuver replans from the current state estimate.
+    /// Clear trajectory, command history and the previous reference without
+    /// touching the KF, so the next maneuver replans from the current state estimate.
     pub fn reset_trajectory(&mut self) {
         self.trajectory = None;
         self.prev_cmd = None;
         self.trajectory_open_loop = false;
+        self.last_ref_pos_xy = None;
+        self.last_ref_vel_w = None;
+        self.next_ref_accel_xy = None;
     }
 
     /// Run KF vision handling, measurement construction, and state update.
@@ -247,12 +273,7 @@ impl ControlContext {
         imu_accel_x_meas: f32,
         imu_accel_y_meas: f32,
     ) -> Result<Vector6f, ControlsError> {
-
-        let imu = SVector::<f32, 3>::new(
-            imu_accel_x_meas,
-            imu_accel_y_meas,
-            imu_gyro_theta_meas,
-        );
+        let imu = SVector::<f32, 3>::new(imu_accel_x_meas, imu_accel_y_meas, imu_gyro_theta_meas);
 
         let sample;
         let vision = if vision_update {
@@ -267,43 +288,30 @@ impl ControlContext {
 
         let encoder_vel = self.robot_model.wheel_to_local_vel(&wheel_vel_meas);
 
-        self.state_estimator.tick(
-            Instant::now().as_micros(),
-            &imu,
-            &encoder_vel,
-            vision,
-        ).map_err(|_| ControlsError::SingularMatrix)?;
+        self.state_estimator
+            .tick(Instant::now().as_micros(), &imu, &encoder_vel, vision)
+            .map_err(|_| ControlsError::SingularMatrix)?;
 
         let mut state_prediction = SVector::<f32, 6>::zeros();
-        state_prediction.fixed_rows_mut::<3>(0).copy_from(&self.state_estimator.get_pos_buff());
-        state_prediction.fixed_rows_mut::<3>(3).copy_from(&self.state_estimator.get_vel_buff_local());
+        state_prediction
+            .fixed_rows_mut::<3>(0)
+            .copy_from(&self.state_estimator.get_pos_buff());
+        state_prediction
+            .fixed_rows_mut::<3>(3)
+            .copy_from(&self.state_estimator.get_vel_buff_local());
 
         let mut state_est = SVector::<f32, 6>::zeros();
-        state_est.fixed_rows_mut::<3>(0).copy_from(&self.state_estimator.get_pos());
-        state_est.fixed_rows_mut::<3>(3).copy_from(&self.state_estimator.get_vel());
+        state_est
+            .fixed_rows_mut::<3>(0)
+            .copy_from(&self.state_estimator.get_pos());
+        state_est
+            .fixed_rows_mut::<3>(3)
+            .copy_from(&self.state_estimator.get_vel());
         self.state_estimate = state_est;
         self.state_estimate_vel_local = self.state_estimator.get_vel_local();
         self.imu_input = self.state_estimator.get_imu_input();
 
-        // When vision comes online the estimate jumps
-        // to it, so restart the trajectory from the new estimate instead of tracking
-        // the jump.
-        self.yaw_rate_fb += (self.state_estimate[5] - self.yaw_rate_fb) * self.yaw_rate_fb_alpha;
-
-        let vision_active = self.state_estimator.vision_active();
-        if vision_active && !self.last_vision_active {
-            self.reset_trajectory();
-        }
-        self.last_vision_active = vision_active;
-
         Ok(state_prediction)
-    }
-
-    /// Heading used to rotate the global commanded velocity/accel into the local
-    /// frame for the wheel outputs: the estimate advanced by half a control
-    /// period, compensating the rotation during the period.
-    pub fn output_heading(&self) -> f32 {
-        self.state_estimate.z + self.state_estimate[5] * self.dt * 0.5
     }
 
     // -----------------------------------------------------------------------
@@ -340,13 +348,13 @@ impl ControlContext {
             TrackingDivergenceState::Recovering => {
                 let at_rest = wheel_vel_meas
                     .iter()
-                    .all(|w| fabsf(*w) < TRACKING_DIVERGENCE_RECOVERY_REST_WHEEL_VEL);
+                    .all(|w| fabsf(*w) < self.params.recovery_rest_wheel_vel_radps);
                 if at_rest {
                     self.tracking_recovery_at_rest_ticks += 1;
                 } else {
                     self.tracking_recovery_at_rest_ticks = 0;
                 }
-                if self.tracking_recovery_at_rest_ticks >= TRACKING_DIVERGENCE_RECOVERY_REST_TICKS {
+                if self.tracking_recovery_at_rest_ticks >= self.params.recovery_rest_ticks {
                     // Only the trajectory: reinitializing the state estimator here
                     // would drop the vision lock, and the position jump when vision
                     // reseeds could trip another divergence.
@@ -373,91 +381,78 @@ impl ControlContext {
         }
     }
 
-    /// Plan or continue a trajectory, run PID+FF tracking, advance the
-    /// trajectory by `dt`, and return body-frame setpoints.
+    /// Plan or continue a trajectory, run feedback + feed-forward tracking, advance
+    /// the trajectory by `dt`, and return local-frame setpoints.
     ///
     /// # Replan decision
     /// A new trajectory is produced by calling `make_traj(seed)` when:
     /// - there is no existing trajectory, OR
-    /// - `cmd` differs from the last stored command.
-    ///
-    /// Tracking error does **not** trigger a replan: a large unexpected error
-    /// (e.g. a collision) is handled by the divergence-recovery state machine,
-    /// which brakes and then resets (clearing the trajectory).
+    /// - `cmd` differs from the last stored command, OR
+    /// - with vision, the previous reference's XY position is further than
+    ///   POS_FB_XY MAX / K from the estimate (the trajectory restarts from the
+    ///   estimate rather than being chased with saturated feedback).
     ///
     /// # Seed selection
     /// - An existing closed-loop trajectory → seed from its current `sample()`
-    ///   state (continuous handoff). Snapping to `state_estimate` would mask
-    ///   divergence from the recovery state machine.
-    /// - No trajectory, or an open-loop one → seed from `state_estimate`
-    ///   (snap to reality; open-loop state was never corrected).
+    ///   state (continuous handoff).
+    /// - No trajectory, or an open-loop one → seed from `state_estimate`.
+    ///
+    /// # Reference
+    /// Position and velocity are the trajectory sample. The XY acceleration is the
+    /// acceleration of the previous tick's trajectory one period after its sample (the
+    /// current instant), so a replan's sub-period first segment (float rounding at a
+    /// segment boundary) does not set the whole tick's feed-forward; it is 0 on the
+    /// first tick of a trajectory started from the estimate. The angular acceleration
+    /// is the difference to the previous tick's reference angular velocity, clamped to
+    /// `max_accel_angular`.
     pub fn run_traj_track<F>(
         &mut self,
         cmd: ManeuverCommand,
+        max_accel_angular: f32,
         make_traj: F,
     ) -> Result<ManeuverSetpoints, ControlsError>
     where
         F: FnOnce(Vector6f) -> Result<TrackedTrajectory, ControlsError>,
     {
-        // Existing closed-loop trajectory → continuous seed from its current state
-        // (before this tick's advance), even if the tracking error is high. Never
-        // snap to the estimate here: doing so would zero the tracking error and
-        // prevent the divergence-recovery state machine from ever detecting a
-        // collision.
-        // Restart the trajectory from the estimate when the XY tracking error gets
-        // large, rather than chasing a trajectory the
-        // robot cannot follow. See TRAJ_RESET_ERROR_XY.
-        if !self.trajectory_open_loop && self.xy_feedback_saturated() {
-            self.trajectory = None;
-        }
+        self.restart_if_xy_error_large();
+        let fresh = self.trajectory.is_none();
         let seed_from_traj = !self.trajectory_open_loop;
         self.plan_if_needed(cmd, seed_from_traj, make_traj)?;
         self.trajectory_open_loop = false;
 
+        let dt = self.dt;
         let traj = self
             .trajectory
-            .as_ref()
+            .as_mut()
             .ok_or(ControlsError::InvalidInput)?;
-        let (traj_state, mut traj_accel) = traj.sample();
-
-        // Advance the trajectory's internal clock by dt.
+        let (traj_state, sample_accel) = traj.sample();
         // After this, traj.sample() returns the state at the start of the next tick.
-        let dt = self.dt;
-        if let Some(traj) = &mut self.trajectory {
-            traj.tick(dt);
-            if let TrackedTrajectory::BangBang(t) = traj {
-                // Feed-forward acceleration as the mean over a short lookahead of the
-                // current trajectory. Replanning every tick toward a slowly moving
-                // target makes a time-optimal profile brake and re-accelerate at full
-                // acceleration on alternate ticks; its instantaneous acceleration then
-                // chatters at +/- the limit while the mean is the small acceleration
-                // actually needed. Generalizes the one-step mean used for orientation.
-                // XY only: averaging the angular profile this long blurred real
-                // rotations (heading tracking 0.8 -> 2.7 deg on 90 deg moves); small
-                // heading-target changes are already low-passed (OrientTargetLag).
-                let mut lookahead = *t;
-                lookahead.tick(FF_ACCEL_LOOKAHEAD_S - dt);
-                let v_end = lookahead.sample().0;
-                traj_accel.x = (v_end[3] - traj_state[3]) / FF_ACCEL_LOOKAHEAD_S;
-                traj_accel.y = (v_end[4] - traj_state[4]) / FF_ACCEL_LOOKAHEAD_S;
-                traj_accel.z = (t.sample().0[5] - traj_state[5]) / dt;
-            } else {
-                // Angular acceleration as the mean over
-                // the step, so segment switches don't produce full-scale spikes.
-                traj_accel.z = (traj.sample().0[5] - traj_state[5]) / dt;
-            }
-        }
+        traj.tick(dt);
+        let end_accel = traj.sample().1;
+        let accel_xy = if fresh {
+            Vector2f::zeros()
+        } else {
+            self.next_ref_accel_xy
+                .unwrap_or(Vector2f::new(sample_accel.x, sample_accel.y))
+        };
+        self.next_ref_accel_xy = Some(Vector2f::new(end_accel.x, end_accel.y));
 
-        self.calc_tracking_setpoints(traj_state, traj_accel)
+        let accel_w = self.reference_accel_w(traj_state[5], max_accel_angular);
+        self.set_reference(&traj_state);
+        let traj_accel = Vector3f::new(accel_xy.x, accel_xy.y, accel_w);
+        self.tracking_debug.ref_state = traj_state;
+        self.tracking_debug.ref_accel = traj_accel;
+        Ok(self.calc_tracking_setpoints(traj_state, traj_accel))
     }
 
     /// Plan or continue a trajectory and drive it open loop: the setpoints are
-    /// the trajectory's own velocity and acceleration, with no position feedback.
+    /// the trajectory's own velocity and acceleration, with no feedback, turned
+    /// into the local frame at the estimated heading.
     ///
-    /// Replans under the same rule as `run_traj_track`, seeded from the current
-    /// trajectory state if one exists (open or closed loop), else the estimate.
-    /// Accel trajectories get the state-estimate heading each tick, so
-    /// `AccelFrame::Body` commands follow the robot's estimated frame.
+    /// Replans under the same rule as `run_traj_track` (without the XY restart),
+    /// seeded from the current trajectory state if one exists (open or closed
+    /// loop), else the estimate. Accel trajectories get the state-estimate heading
+    /// each tick, so `AccelFrame::Body` commands follow the robot's estimated frame.
     pub fn run_traj_open_loop<F>(
         &mut self,
         cmd: ManeuverCommand,
@@ -466,33 +461,27 @@ impl ControlContext {
     where
         F: FnOnce(Vector6f) -> Result<TrackedTrajectory, ControlsError>,
     {
-        self.plan_if_needed(cmd, true, make_traj)?;
-        self.trajectory_open_loop = true;
-
-        let heading = self.state_estimate.z;
-        let traj = self
-            .trajectory
-            .as_mut()
-            .ok_or(ControlsError::InvalidInput)?;
-        match traj {
-            TrackedTrajectory::Accel(t) => t.set_body_heading(heading),
-            TrackedTrajectory::VelocityRamp(t) => t.set_body_heading(heading),
-            _ => {}
-        }
-        let (traj_state, traj_accel) = traj.sample();
-        traj.tick(self.dt);
-
+        let (traj_state, traj_accel) = self.advance_open_loop(cmd, make_traj)?;
+        self.set_reference(&traj_state);
+        self.tracking_debug.ref_state = traj_state;
+        self.tracking_debug.ref_accel = traj_accel;
+        let to_local = z_rotation_mat(-self.state_estimate.z);
+        let traj_vel: Vector3f = traj_state.fixed_rows::<3>(3).into();
         Ok(ManeuverSetpoints {
-            body_vel: traj_state.fixed_rows::<3>(3).into(),
-            body_accel: traj_accel,
-            rate_fb_w: 0.0,
+            body_vel: to_local * traj_vel,
+            body_accel: to_local * traj_accel,
+            body_vel_ref: to_local * traj_vel,
         })
     }
 
     /// Velocity maneuvers: ramp toward `target` (in `frame`) at
-    /// `max_accel_linear` / `max_accel_angular` and
-    /// output the ramp's velocity and acceleration. No position feedback: only P
-    /// on the angular rate error (`POS_FB_W` VEL_K).
+    /// `max_accel_linear` / `max_accel_angular`. XY outputs the ramp's velocity and
+    /// acceleration (local frame) with no feedback. W outputs the ramp's angular
+    /// velocity plus P on the angular rate error (`POS_FB_W` VEL_K); its
+    /// acceleration is the difference to the previous tick's reference angular
+    /// velocity, clamped to `max_accel_angular`. With vision, the ramp restarts
+    /// from the estimate (position and velocity) when its integrated XY position is
+    /// further than POS_FB_XY MAX / K from the estimate.
     pub fn run_vel_track(
         &mut self,
         cmd: ManeuverCommand,
@@ -511,39 +500,112 @@ impl ControlContext {
         }
         target.z = target.z.clamp(-max_vel_angular, max_vel_angular);
 
-        // No capability cap here (unlike position tracking): without position
-        // feedback nothing chases a ramp the robot can't follow, and the output
-        // stage's friction-first saturation keeps the acceleration direction, so the
-        // robot simply accelerates as hard as the wheels allow.
+        self.restart_if_xy_error_large();
         let heading = self.state_estimate.z;
         let dt = self.dt;
-        let accel_linear = max_accel_linear;
         let make = |seed: Vector6f| {
             Ok(TrackedTrajectory::VelocityRamp(VelocityRamp::new(
                 seed,
                 heading,
                 frame,
                 target,
-                accel_linear,
+                max_accel_linear,
                 max_accel_angular,
                 dt,
             )))
         };
-        let mut setpoints = self.run_traj_open_loop(cmd, make)?;
-        let k_vel_w = self.pos_fb_w[3];
-        let rate_fb_w = (setpoints.body_vel.z - self.yaw_rate_fb) * k_vel_w;
-        setpoints.body_vel.z += rate_fb_w;
-        setpoints.rate_fb_w = rate_fb_w;
-        Ok(setpoints)
+        let (traj_state, traj_accel) = self.advance_open_loop(cmd, make)?;
+
+        let accel_w = self.reference_accel_w(traj_state[5], max_accel_angular);
+        self.set_reference(&traj_state);
+
+        let to_local = z_rotation_mat(-heading);
+        let traj_vel: Vector3f = traj_state.fixed_rows::<3>(3).into();
+        let vel_ref = to_local * traj_vel;
+        let mut vel = vel_ref;
+        let mut accel = to_local * traj_accel;
+        let k_vel_w = if self.bypassed(stage_bypass::W_FB) {
+            0.0
+        } else {
+            self.pos_fb_w[3]
+        };
+        let rate_fb_w = (traj_vel.z - self.state_estimate[5]) * k_vel_w;
+        vel.z = traj_vel.z + rate_fb_w;
+        accel.z = accel_w;
+        self.tracking_debug.ref_state = traj_state;
+        self.tracking_debug.ref_accel = Vector3f::new(traj_accel.x, traj_accel.y, accel_w);
+        self.tracking_debug.rate_fb_w = rate_fb_w;
+        Ok(ManeuverSetpoints {
+            body_vel: vel,
+            body_accel: accel,
+            body_vel_ref: vel_ref,
+        })
     }
 
-    fn xy_feedback_saturated(&self) -> bool {
-        let Some(traj) = self.trajectory.as_ref() else {
-            return false;
+    /// Plan if needed (seeded from the current trajectory state when one exists),
+    /// mark the trajectory open loop, sample it and advance it by `dt`. Returns
+    /// the global sample.
+    fn advance_open_loop<F>(
+        &mut self,
+        cmd: ManeuverCommand,
+        make_traj: F,
+    ) -> Result<(Vector6f, Vector3f), ControlsError>
+    where
+        F: FnOnce(Vector6f) -> Result<TrackedTrajectory, ControlsError>,
+    {
+        self.plan_if_needed(cmd, true, make_traj)?;
+        self.trajectory_open_loop = true;
+        self.next_ref_accel_xy = None;
+
+        let heading = self.state_estimate.z;
+        let traj = self
+            .trajectory
+            .as_mut()
+            .ok_or(ControlsError::InvalidInput)?;
+        match traj {
+            TrackedTrajectory::Accel(t) => t.set_body_heading(heading),
+            TrackedTrajectory::VelocityRamp(t) => t.set_body_heading(heading),
+            _ => {}
+        }
+        let sample = traj.sample();
+        traj.tick(self.dt);
+        Ok(sample)
+    }
+
+    /// With vision, drop the trajectory (so it is replanned from the estimate) when
+    /// the previous reference's XY position is further than where the XY position
+    /// feedback saturates (POS_FB_XY MAX / K) from the estimate.
+    fn restart_if_xy_error_large(&mut self) {
+        if !self.state_estimator.vision_active() {
+            return;
+        }
+        let Some(ref_xy) = self.last_ref_pos_xy else {
+            return;
         };
-        let traj_pos = traj.sample().0;
-        hypotf(traj_pos.x - self.state_estimate.x, traj_pos.y - self.state_estimate.y)
-            > TRAJ_RESET_ERROR_XY
+        let err = hypotf(
+            ref_xy.x - self.state_estimate.x,
+            ref_xy.y - self.state_estimate.y,
+        );
+        let [k_xy, max_xy] = [self.pos_fb_xy[0], self.pos_fb_xy[1]];
+        if err > max_xy / k_xy {
+            self.trajectory = None;
+        }
+    }
+
+    /// Reference angular acceleration: difference of the reference angular velocity
+    /// to the previous tick's, clamped to `max_accel_angular` (0 without a previous
+    /// reference).
+    fn reference_accel_w(&self, vel_w: f32, max_accel_angular: f32) -> f32 {
+        let max = fabsf(max_accel_angular);
+        match self.last_ref_vel_w {
+            Some(last) => ((vel_w - last) / self.dt).clamp(-max, max),
+            None => 0.0,
+        }
+    }
+
+    fn set_reference(&mut self, traj_state: &Vector6f) {
+        self.last_ref_pos_xy = Some(Vector2f::new(traj_state[0], traj_state[1]));
+        self.last_ref_vel_w = Some(traj_state[5]);
     }
 
     /// Replan when there is no trajectory or `cmd` changed. The seed is the
@@ -582,117 +644,89 @@ impl ControlContext {
     // Private helpers
     // -----------------------------------------------------------------------
 
-    /// Largest linear acceleration (m/s^2) the output stage can deliver along the
-    /// local direction `dir_local` while already moving that way: the same
-    /// friction-first fit as `BodyController` (full Coulomb compensation, then the
-    /// largest acceleration that keeps every wheel within its thermally derated
-    /// feed-forward current limit). Strongly direction dependent on an omni robot
-    /// (robot 2: ~2.6 m/s^2 forward vs ~1.1 m/s^2 sideways at 3.5 A).
-    pub fn feasible_linear_accel(&self, dir_local: SVector<f32, 2>) -> f32 {
-        let n = dir_local.norm();
-        if n < 1e-6 {
-            return f32::INFINITY;
-        }
-        let u = Vector3f::new(dir_local.x / n, dir_local.y / n, 0.0);
-        let m = &self.robot_model;
-        let to_currents = |a: Vector3f| m.torques_to_currents(m.transform_accel2wheel_local() * a);
-        let i_fric = to_currents(m.feedforward_local_accel(u * 0.5, Vector3f::zeros()));
-        let i_unit = to_currents(m.feedforward_local_accel(Vector3f::zeros(), u));
-        let limits = self.wheel_ff_current_limits;
-        let mut s = f32::INFINITY;
-        for i in 0..4 {
-            if fabsf(i_unit[i]) < 1e-6 {
-                continue;
-            }
-            let headroom = if i_unit[i] > 0.0 {
-                limits[i] - i_fric[i]
-            } else {
-                limits[i] + i_fric[i]
-            };
-            s = s.min(headroom / fabsf(i_unit[i]));
-        }
-        s.max(0.0)
-    }
-
-    /// Feasible linear acceleration for a straight move by `delta_xy` (global) while
-    /// the heading turns from `heading_from` to `heading_to`: the minimum of
-    /// `feasible_linear_accel` over headings sampled along the turn.
-    pub fn feasible_linear_accel_for_move(
-        &self,
-        delta_xy: SVector<f32, 2>,
-        heading_from: f32,
-        heading_to: f32,
-    ) -> f32 {
-        const SAMPLES: usize = 5;
-        let turn = remainderf(heading_to - heading_from, 2.0 * PI);
-        let mut a = f32::INFINITY;
-        for k in 0..SAMPLES {
-            let h = heading_from + turn * (k as f32) / ((SAMPLES - 1) as f32);
-            let (sn, cs) = (libm::sinf(h), libm::cosf(h));
-            let local = SVector::<f32, 2>::new(
-                cs * delta_xy.x + sn * delta_xy.y,
-                -sn * delta_xy.x + cs * delta_xy.y,
-            );
-            a = a.min(self.feasible_linear_accel(local));
-        }
-        a
-    }
-
-    /// PID+FF trajectory tracking: compute body-frame setpoints from the
-    /// trajectory's current position/velocity/acceleration sample.
+    /// Feedback + feed-forward tracking in the local frame from the trajectory
+    /// reference (global position/velocity/acceleration) and the state estimate.
+    ///
+    /// XY: the reference velocity and acceleration are turned into the local frame
+    /// at the reference heading, then rotated by the heading error (reference minus
+    /// estimate). The position error gets P (magnitude-clamped), scaled by the
+    /// anti-jitter ramp, turned into the local frame at the estimated heading and
+    /// added to the velocity; the acceleration is scaled by the same ramp.
+    /// W: P on the orientation error (clamped) plus P on the angular velocity error
+    /// against the estimate, both scaled by the orientation anti-jitter ramp and
+    /// added to the reference angular velocity; the acceleration is scaled by the
+    /// same ramp.
     fn calc_tracking_setpoints(
         &mut self,
         traj_state: Vector6f,
         traj_accel: Vector3f,
-    ) -> Result<ManeuverSetpoints, ControlsError> {
-        // Trajectory tracking in the global frame. Position
-        // error feeds the velocity setpoint; the acceleration output is the
-        // trajectory feed-forward only. Both fade to zero inside the
-        // anti-jitter thresholds so the outputs are exactly zero at rest.
-        let state_estimate = self.state_estimate;
-        let pos_estimate: Vector3f = state_estimate.fixed_rows::<3>(0).into();
-        let traj_pos: Vector3f = traj_state.fixed_rows::<3>(0).into();
-        let traj_vel: Vector3f = traj_state.fixed_rows::<3>(3).into();
+    ) -> ManeuverSetpoints {
+        let est = self.state_estimate;
+        let heading = est.z;
+        let traj_heading = traj_state[2];
 
-        // XY: P on position, clamped in magnitude, then anti-jitter scaled.
-        let [k_xy, max_xy, aj_xy] = [self.pos_fb_xy[0], self.pos_fb_xy[1], self.pos_fb_xy[2]];
-        let err_x = traj_pos.x - pos_estimate.x;
-        let err_y = traj_pos.y - pos_estimate.y;
-        let err_xy = hypotf(err_x, err_y);
-        let mut fb_x = err_x * k_xy;
-        let mut fb_y = err_y * k_xy;
-        let fb_xy = hypotf(fb_x, fb_y);
-        if fb_xy > max_xy && fb_xy > 0.0 {
-            fb_x *= max_xy / fb_xy;
-            fb_y *= max_xy / fb_xy;
+        // XY
+        let to_traj_local = z_rotation_mat(-traj_heading);
+        let traj_vel_local = to_traj_local * Vector3f::new(traj_state[3], traj_state[4], 0.0);
+        let traj_acc_local = to_traj_local * Vector3f::new(traj_accel.x, traj_accel.y, 0.0);
+        let heading_err_rot = rotate2(traj_heading - heading);
+        let mut vel_xy = heading_err_rot * Vector2f::new(traj_vel_local.x, traj_vel_local.y);
+        let mut acc_xy = heading_err_rot * Vector2f::new(traj_acc_local.x, traj_acc_local.y);
+
+        let [mut k_xy, max_xy, mut aj_xy] =
+            [self.pos_fb_xy[0], self.pos_fb_xy[1], self.pos_fb_xy[2]];
+        if self.bypassed(stage_bypass::XY_FB) {
+            k_xy = 0.0;
         }
-        let scale_xy = anti_jitter_scale(err_xy, aj_xy);
+        if self.bypassed(stage_bypass::ANTI_JITTER) {
+            aj_xy = 0.0;
+        }
+        let err_x = traj_state[0] - est.x;
+        let err_y = traj_state[1] - est.y;
+        let mut ctrl = Vector2f::new(err_x * k_xy, err_y * k_xy);
+        let ctrl_norm = ctrl.norm();
+        if ctrl_norm > max_xy {
+            ctrl *= max_xy / ctrl_norm;
+        }
+        let scale_xy = anti_jitter_scale(hypotf(err_x, err_y), aj_xy);
+        ctrl *= scale_xy;
+        let p_xy_local = rotate2(-heading) * ctrl;
+        vel_xy += p_xy_local;
+        acc_xy *= scale_xy;
 
-        // W: P on orientation (clamped) plus P on angular velocity, anti-jitter
-        // scaled by the orientation error.
-        let [k_w, max_w, aj_w, k_vel_w] =
-            [self.pos_fb_w[0], self.pos_fb_w[1], self.pos_fb_w[2], self.pos_fb_w[3]];
-        let err_w = remainderf(traj_pos.z - pos_estimate.z, 2.0 * PI);
-        let pos_fb_w = (err_w * k_w).clamp(-max_w, max_w);
-        let vel_fb_w = (traj_vel.z - self.yaw_rate_fb) * k_vel_w;
-        let scale_w = anti_jitter_scale(fabsf(err_w), aj_w);
+        // W
+        let [mut k_w, max_w, mut aj_w, mut k_vel_w] = [
+            self.pos_fb_w[0],
+            self.pos_fb_w[1],
+            self.pos_fb_w[2],
+            self.pos_fb_w[3],
+        ];
+        if self.bypassed(stage_bypass::W_FB) {
+            k_w = 0.0;
+            k_vel_w = 0.0;
+        }
+        if self.bypassed(stage_bypass::ANTI_JITTER) {
+            aj_w = 0.0;
+        }
+        let orient_err = remainderf(traj_heading - heading, 2.0 * PI);
+        let pos_ctrl_w = (orient_err * k_w).clamp(-max_w, max_w);
+        let scale_w = anti_jitter_scale(fabsf(orient_err), aj_w);
+        let ang_vel_err = traj_state[5] - est[5];
+        let vel_w = traj_state[5] + (pos_ctrl_w + ang_vel_err * k_vel_w) * scale_w;
+        let acc_w = traj_accel.z * scale_w;
 
-        let vel_out = Vector3f::new(
-            traj_vel.x + fb_x * scale_xy,
-            traj_vel.y + fb_y * scale_xy,
-            traj_vel.z + (pos_fb_w + vel_fb_w) * scale_w,
-        );
-        let accel_out = Vector3f::new(
-            traj_accel.x * scale_xy,
-            traj_accel.y * scale_xy,
-            traj_accel.z * scale_w,
-        );
+        let dbg = &mut self.tracking_debug;
+        dbg.scale_xy = scale_xy;
+        dbg.scale_w = scale_w;
+        dbg.p_xy_local = p_xy_local;
+        dbg.p_w = pos_ctrl_w * scale_w;
+        dbg.rate_fb_w = ang_vel_err * k_vel_w * scale_w;
 
-        Ok(ManeuverSetpoints {
-            body_vel: vel_out,
-            body_accel: accel_out,
-            rate_fb_w: vel_fb_w * scale_w,
-        })
+        ManeuverSetpoints {
+            body_vel: Vector3f::new(vel_xy.x, vel_xy.y, vel_w),
+            body_accel: Vector3f::new(acc_xy.x, acc_xy.y, acc_w),
+            body_vel_ref: Vector3f::new(vel_xy.x, vel_xy.y, traj_state[5] + pos_ctrl_w * scale_w),
+        }
     }
 
     fn tracking_error_exceeded(&self) -> bool {
@@ -725,46 +759,47 @@ impl ControlContext {
     // -----------------------------------------------------------------------
 
     pub fn expected_format(name: ParameterName::Type) -> Option<ParameterDataFormat::Type> {
+        use ParameterDataFormat::*;
         match name {
-            ParameterName::EKF_PROCESS_STD => Some(ParameterDataFormat::VEC3_F32),
-            ParameterName::EKF_MEASUREMENT_STD => Some(ParameterDataFormat::VEC2_F32),
-            ParameterName::PHYS_WHEEL => Some(ParameterDataFormat::VEC4_F32),
-            ParameterName::PHYS_INERTIA => Some(ParameterDataFormat::VEC2_F32),
-            ParameterName::PHYS_MOTOR_TORQUE_CONSTANT => Some(ParameterDataFormat::F32),
-            ParameterName::PHYS_FRICTION_MODEL => Some(ParameterDataFormat::VEC6_F32),
-            ParameterName::ERROR_TRACKING_DIVERGENCE_THRESHOLD => Some(ParameterDataFormat::VEC4_F32),
-            ParameterName::FB_POS_LINEAR => Some(ParameterDataFormat::VEC3_F32),
-            ParameterName::FB_POS_ANGULAR => Some(ParameterDataFormat::VEC4_F32),
-            ParameterName::FB_WHEEL_VEL => Some(ParameterDataFormat::VEC4_F32),
-            ParameterName::FF_WHEEL_CURRENT_LIMIT => Some(ParameterDataFormat::F32),
-            ParameterName::FF_WHEEL_SLIP_COMP => Some(ParameterDataFormat::F32),
-            ParameterName::VISION_SEED_SAMPLES => Some(ParameterDataFormat::F32),
+            ParameterName::PHYS_WHEEL => Some(VEC4_F32),
+            ParameterName::PHYS_INERTIA => Some(VEC2_F32),
+            ParameterName::PHYS_MOTOR_TORQUE_CONSTANT => Some(F32),
+            ParameterName::FRICTION_MODEL => Some(VEC4_F32),
+            ParameterName::EFFICIENCY => Some(VEC2_F32),
+            ParameterName::EKF_PROCESS_STD => Some(VEC3_F32),
+            ParameterName::EKF_MEASUREMENT_STD => Some(VEC3_F32),
+            ParameterName::EKF_DELAY => Some(VEC2_F32),
+            ParameterName::IMU_ACCEL => Some(VEC3_F32),
+            ParameterName::VISION_TIMING => Some(VEC2_F32),
+            ParameterName::VISION_GATE => Some(VEC5_F32),
+            ParameterName::ENC_STANDSTILL => Some(VEC2_F32),
+            ParameterName::ENC_MODEL => Some(VEC4_F32),
+            ParameterName::FB_POS => Some(VEC7_F32),
+            ParameterName::FF_WHEEL_CURRENT_SLOPE_LIMIT => Some(F32),
+            ParameterName::MAX_CENTRIPETAL_ACC => Some(F32),
+            ParameterName::TRAJ_XY_SYNC => Some(F32),
+            ParameterName::HEADING_TARGET_FILTER => Some(VEC2_F32),
+            ParameterName::BODY_VEL_LIMIT => Some(VEC3_F32),
+            ParameterName::ACTIVE_BRAKE => Some(VEC3_F32),
+            ParameterName::ERROR_TRACKING_DIVERGENCE_THRESHOLD => Some(VEC4_F32),
+            ParameterName::TRACKING_DIVERGENCE_RECOVERY => Some(VEC2_F32),
+            ParameterName::COMMAND_TIMEOUT => Some(F32),
+            #[cfg(feature = "stage-test")]
+            ParameterName::DEBUG_CONTROL_STAGE_BYPASS_BIT_MASK => Some(F32),
+            // TODO: the motor controller parameters (FB_WHEEL_VEL, ENC_VEL_FILTER,
+            // WHEEL_CURRENT_LIMIT) are not forwarded to the wheels yet, and the IMU
+            // calibration ids (IMU_GYRO_CAL, IMU_ACCEL_CAL) are reserved.
             _ => None,
         }
     }
 
     pub fn read_param(&self, name: ParameterName::Type, reply: &mut ParameterCommand) {
         let phys = self.robot_model.get_params();
+        let ekf = self.state_estimator.ekf.get_params();
+        let vision = self.state_estimator.vision_filter.get_params();
+        let se = self.state_estimator.params;
+        let p = &self.params;
         match name {
-            ParameterName::EKF_PROCESS_STD => {
-                // EKF process covariance Q -> std (sqrt of diagonal variances).
-                // Q diag = [pos_lin, pos_lin, pos_ang, vel_lin, vel_lin].
-                let q = self.state_estimator.ekf.get_params().q;
-                reply.data.vec3_f32 = [
-                    sqrtf(q[(0, 0)]),
-                    sqrtf(q[(2, 2)]),
-                    sqrtf(q[(3, 3)]),
-                ];
-            }
-            ParameterName::EKF_MEASUREMENT_STD => {
-                // EKF measurement covariance R -> std (sqrt of diagonal
-                // variances). R diag = [vision_lin, vision_lin, vision_ang].
-                let r = self.state_estimator.ekf.get_params().r;
-                reply.data.vec2_f32 = [
-                    sqrtf(r[(0, 0)]),
-                    sqrtf(r[(2, 2)]),
-                ];
-            }
             ParameterName::PHYS_WHEEL => {
                 reply.data.vec4_f32 = [phys.alpha_rad, phys.beta_rad, phys.l_m, phys.r_m];
             }
@@ -774,108 +809,141 @@ impl ControlContext {
             ParameterName::PHYS_MOTOR_TORQUE_CONSTANT => {
                 reply.data.f32_ = phys.motor_torque_constant_nmpa;
             }
-            ParameterName::PHYS_FRICTION_MODEL => {
-                reply.data.vec6_f32 = [
+            ParameterName::FRICTION_MODEL => {
+                reply.data.vec4_f32 = [
                     phys.coulomb_xy_n,
-                    phys.viscous_xy_nspm,
                     phys.coulomb_w_nm,
+                    phys.viscous_xy_nspm,
                     phys.viscous_w_nmsprad,
-                    phys.efficiency_xy,
-                    phys.efficiency_w,
                 ];
+            }
+            ParameterName::EFFICIENCY => {
+                reply.data.vec2_f32 = [phys.efficiency_xy, phys.efficiency_w];
+            }
+            ParameterName::EKF_PROCESS_STD => {
+                // Q diag = [pos_lin, pos_lin, pos_ang, vel_lin, vel_lin] (variances)
+                reply.data.vec3_f32 = [
+                    sqrtf(ekf.q[(0, 0)]),
+                    sqrtf(ekf.q[(2, 2)]),
+                    sqrtf(ekf.q[(3, 3)]),
+                ];
+            }
+            ParameterName::EKF_MEASUREMENT_STD => {
+                // R diag = [vision_lin, vision_lin, vision_ang] (variances)
+                reply.data.vec3_f32 = [
+                    sqrtf(ekf.r[(0, 0)]),
+                    sqrtf(ekf.r[(2, 2)]),
+                    sqrtf(ekf.zupt_var),
+                ];
+            }
+            ParameterName::EKF_DELAY => {
+                reply.data.vec2_f32 = [ekf.ekf_delay_us as f32 * 1e-6, ekf.corr_coef];
+            }
+            ParameterName::IMU_ACCEL => {
+                reply.data.vec3_f32 = [
+                    p.imu_accel_lpf_cutoff_hz,
+                    se.accel_bias_max_gyro_radps,
+                    se.accel_bias_tau_s,
+                ];
+            }
+            ParameterName::VISION_TIMING => {
+                reply.data.vec2_f32 = [
+                    vision.min_latency_us as f32 * 1e-6,
+                    vision.max_age_acceptance_us as f32 * 1e-6,
+                ];
+            }
+            ParameterName::VISION_GATE => {
+                reply.data.vec5_f32 = [
+                    vision.seed_samples as f32,
+                    sqrtf(vision.accept_variance_m2),
+                    vision_accept_radius_slack(&vision),
+                    vision.accept_radius_rate_mps,
+                    vision.inactive_threshold_us as f32 * 1e-6,
+                ];
+            }
+            ParameterName::ENC_STANDSTILL => {
+                reply.data.vec2_f32 = [
+                    se.encoder_standstill_mps,
+                    self.state_estimator
+                        .odometer
+                        .get_params()
+                        .encoder_standstill_w_radps,
+                ];
+            }
+            ParameterName::ENC_MODEL => {
+                reply.data.vec4_f32 = [
+                    p.enc_model_k[0],
+                    p.enc_model_k[1],
+                    p.enc_model_t[0],
+                    p.enc_model_t[1],
+                ];
+            }
+            ParameterName::FB_POS => {
+                // pos_fb_xy = [K, MAX, ANTI_JITTER], pos_fb_w = [K, MAX, ANTI_JITTER, VEL_K]
+                reply.data.vec7_f32 = [
+                    self.pos_fb_xy[0],
+                    self.pos_fb_w[0],
+                    self.pos_fb_xy[1],
+                    self.pos_fb_w[1],
+                    self.pos_fb_xy[2],
+                    self.pos_fb_w[2],
+                    self.pos_fb_w[3],
+                ];
+            }
+            ParameterName::FF_WHEEL_CURRENT_SLOPE_LIMIT => {
+                reply.data.f32_ = p.wheel_current_slope_limit_a_per_s;
+            }
+            ParameterName::MAX_CENTRIPETAL_ACC => {
+                reply.data.f32_ = p.max_centripetal_acc;
+            }
+            ParameterName::TRAJ_XY_SYNC => {
+                reply.data.f32_ = p.traj_xy_sync_angle_precision;
+            }
+            ParameterName::HEADING_TARGET_FILTER => {
+                reply.data.vec2_f32 = [p.heading_target_tau_s, p.heading_target_jump_rad];
+            }
+            ParameterName::BODY_VEL_LIMIT => {
+                reply.data.vec3_f32 = [
+                    p.body_vel_clamp_linear,
+                    p.body_vel_clamp_angular,
+                    p.stop_state_linear_speed_limit,
+                ];
+            }
+            ParameterName::ACTIVE_BRAKE => {
+                reply.data.vec3_f32 = [p.brake_kp, p.brake_anti_jitter_rads, p.brake_max_current_a];
             }
             ParameterName::ERROR_TRACKING_DIVERGENCE_THRESHOLD => {
                 reply.data.vec4_f32 = self.tracking_divergence_thresh.into();
             }
-            ParameterName::VISION_SEED_SAMPLES => {
-                reply.data.f32_ = self.state_estimator.vision_filter.get_params().seed_samples as f32;
+            ParameterName::TRACKING_DIVERGENCE_RECOVERY => {
+                reply.data.vec2_f32 = [
+                    p.recovery_rest_wheel_vel_radps,
+                    p.recovery_rest_ticks as f32,
+                ];
             }
-            ParameterName::FB_POS_LINEAR => {
-                reply.data.vec3_f32 = self.pos_fb_xy.into();
+            ParameterName::COMMAND_TIMEOUT => {
+                reply.data.f32_ = p.command_timeout_s;
             }
-            ParameterName::FB_POS_ANGULAR => {
-                reply.data.vec4_f32 = self.pos_fb_w.into();
+            #[cfg(feature = "stage-test")]
+            ParameterName::DEBUG_CONTROL_STAGE_BYPASS_BIT_MASK => {
+                reply.data.f32_ = self.stage_bypass as f32;
             }
-            ParameterName::FB_WHEEL_VEL => {
-                reply.data.vec4_f32 = self.wheel_vel_fb.into();
-            }
-            ParameterName::FF_WHEEL_CURRENT_LIMIT => {
-                reply.data.f32_ = self.wheel_ff_current_limit;
-            }
-            ParameterName::FF_WHEEL_SLIP_COMP => {
-                reply.data.f32_ = self.wheel_slip_comp;
-            }
-            _ => unreachable!(),
+            _ => {}
         }
     }
 
+    /// Applies a parameter write. Invalid values (non-finite, out of range, or an
+    /// inconsistent state estimator configuration) leave the parameter unchanged; the
+    /// caller reads the parameter back into the reply.
     pub fn write_param(&mut self, cmd: &ParameterCommand) {
+        let non_negative = |v: &[f32]| v.iter().all(|x| x.is_finite() && *x >= 0.0);
+        let positive = |v: &[f32]| v.iter().all(|x| x.is_finite() && *x > 0.0);
+        let us = |s: f32| libm::roundf(s * 1e6) as u64;
+
+        let ekf = self.state_estimator.ekf.get_params();
+        let vision = self.state_estimator.vision_filter.get_params();
+        let odometer = self.state_estimator.odometer.get_params();
         match cmd.parameter_name {
-            ParameterName::EKF_PROCESS_STD => {
-                // std -> variance (square); build EKF process covariance Q.
-                // Q diag = [pos_lin, pos_lin, pos_ang, vel_lin, vel_lin].
-                let v = unsafe { cmd.data.vec3_f32 };
-                let pos_lin_var = v[0] * v[0];
-                let pos_ang_var = v[1] * v[1];
-                let vel_lin_var = v[2] * v[2];
-
-                let vision_filter_params = self.state_estimator.vision_filter.get_params();
-                let mut ekf_params = self.state_estimator.ekf.get_params();
-                let odometer_params = self.state_estimator.odometer.get_params();
-                ekf_params.q = SMatrix::<f32, EKF_STATE_LEN, EKF_STATE_LEN>::from_diagonal(
-                    &SVector::<f32, EKF_STATE_LEN>::from([
-                        pos_lin_var,
-                        pos_lin_var,
-                        pos_ang_var,
-                        vel_lin_var,
-                        vel_lin_var,
-                    ])
-                );
-                let ekf = BufferedEKF::new(
-                    ekf_params,
-                    SVector::<f32, 3>::zeros(),
-                    SVector::<f32, 3>::zeros(),
-                );
-                let vision_filter = VisionFilter::new(vision_filter_params);
-                let odometer = Odometer::new(odometer_params);
-                self.state_estimator = StateEstimator::new(
-                    ekf,
-                    vision_filter,
-                    odometer,
-                );
-                self.reset();
-            }
-            ParameterName::EKF_MEASUREMENT_STD => {
-                // std -> variance (square); build EKF measurement covariance R.
-                // R diag = [vision_lin, vision_lin, vision_ang].
-                let v = unsafe { cmd.data.vec2_f32 };
-                let vision_lin_var = v[0] * v[0];
-                let vision_ang_var = v[1] * v[1];
-
-                let vision_filter_params = self.state_estimator.vision_filter.get_params();
-                let mut ekf_params = self.state_estimator.ekf.get_params();
-                let odometer_params = self.state_estimator.odometer.get_params();
-                ekf_params.r = SMatrix::<f32, EKF_MEAS_LEN, EKF_MEAS_LEN>::from_diagonal(
-                    &SVector::<f32, EKF_MEAS_LEN>::from([
-                        vision_lin_var,
-                        vision_lin_var,
-                        vision_ang_var,
-                    ]),
-                );
-                let ekf = BufferedEKF::new(
-                    ekf_params,
-                    SVector::<f32, 3>::zeros(),
-                    SVector::<f32, 3>::zeros(),
-                );
-                let vision_filter = VisionFilter::new(vision_filter_params);
-                let odometer = Odometer::new(odometer_params);
-                self.state_estimator = StateEstimator::new(
-                    ekf,
-                    vision_filter,
-                    odometer,
-                );
-                self.reset();
-            }
             ParameterName::PHYS_WHEEL => {
                 let v = unsafe { cmd.data.vec4_f32 };
                 let mut p = self.robot_model.get_params();
@@ -898,64 +966,233 @@ impl ControlContext {
                 p.motor_torque_constant_nmpa = v;
                 let _ = self.robot_model.update_params(p);
             }
-            ParameterName::PHYS_FRICTION_MODEL => {
-                let v = unsafe { cmd.data.vec6_f32 };
+            ParameterName::FRICTION_MODEL => {
+                let v = unsafe { cmd.data.vec4_f32 };
                 let mut p = self.robot_model.get_params();
                 p.coulomb_xy_n = v[0];
-                p.viscous_xy_nspm = v[1];
-                p.coulomb_w_nm = v[2];
+                p.coulomb_w_nm = v[1];
+                p.viscous_xy_nspm = v[2];
                 p.viscous_w_nmsprad = v[3];
-                p.efficiency_xy = v[4];
-                p.efficiency_w = v[5];
                 let _ = self.robot_model.update_params(p);
+            }
+            ParameterName::EFFICIENCY => {
+                let v = unsafe { cmd.data.vec2_f32 };
+                let mut p = self.robot_model.get_params();
+                p.efficiency_xy = v[0];
+                p.efficiency_w = v[1];
+                let _ = self.robot_model.update_params(p);
+            }
+            ParameterName::EKF_PROCESS_STD => {
+                let v = unsafe { cmd.data.vec3_f32 };
+                if positive(&v) {
+                    // Q diag = [pos_lin, pos_lin, pos_ang, vel_lin, vel_lin] (variances)
+                    let mut ekf = ekf;
+                    ekf.q =
+                        SMatrix::<f32, EKF_STATE_LEN, EKF_STATE_LEN>::from_diagonal(&SVector::<
+                            f32,
+                            EKF_STATE_LEN,
+                        >::from(
+                            [
+                            v[0] * v[0],
+                            v[0] * v[0],
+                            v[1] * v[1],
+                            v[2] * v[2],
+                            v[2] * v[2],
+                        ]
+                        ));
+                    self.rebuild_state_estimator(ekf, vision, odometer);
+                }
+            }
+            ParameterName::EKF_MEASUREMENT_STD => {
+                let v = unsafe { cmd.data.vec3_f32 };
+                if positive(&v) {
+                    // R diag = [vision_lin, vision_lin, vision_ang] (variances)
+                    let mut ekf = ekf;
+                    ekf.r = SMatrix::<f32, EKF_MEAS_LEN, EKF_MEAS_LEN>::from_diagonal(&SVector::<
+                        f32,
+                        EKF_MEAS_LEN,
+                    >::from(
+                        [
+                        v[0] * v[0],
+                        v[0] * v[0],
+                        v[1] * v[1],
+                    ]
+                    ));
+                    ekf.zupt_var = v[2] * v[2];
+                    self.rebuild_state_estimator(ekf, vision, odometer);
+                }
+            }
+            ParameterName::EKF_DELAY => {
+                let v = unsafe { cmd.data.vec2_f32 };
+                if positive(&v) {
+                    // whole control ticks
+                    let mut ekf = ekf;
+                    let ticks = libm::roundf(v[0] * 1e6 / ekf.dt_us as f32) as u32;
+                    ekf.ekf_delay_us = ticks * ekf.dt_us;
+                    ekf.corr_coef = v[1];
+                    self.rebuild_state_estimator(ekf, vision, odometer);
+                }
+            }
+            ParameterName::IMU_ACCEL => {
+                let v = unsafe { cmd.data.vec3_f32 };
+                if positive(&v) && v[0] < 0.5 * crate::tasks::imu_task::ACCEL_FILTER_SAMPLE_RATE_HZ
+                {
+                    self.params.imu_accel_lpf_cutoff_hz = v[0];
+                    self.state_estimator.params.accel_bias_max_gyro_radps = v[1];
+                    self.state_estimator.params.accel_bias_tau_s = v[2];
+                }
+            }
+            ParameterName::VISION_TIMING => {
+                let v = unsafe { cmd.data.vec2_f32 };
+                if non_negative(&v) {
+                    // the gate radius slack is kept, its base follows the max age
+                    let slack = vision_accept_radius_slack(&vision);
+                    let mut vision = vision;
+                    vision.min_latency_us = us(v[0]);
+                    vision.max_age_acceptance_us = us(v[1]);
+                    vision.accept_radius_base_m = DEFAULT_MAX_VEL_LINEAR * v[1] + slack;
+                    self.rebuild_state_estimator(ekf, vision, odometer);
+                }
+            }
+            ParameterName::VISION_GATE => {
+                let v = unsafe { cmd.data.vec5_f32 };
+                if non_negative(&v) && v[0] >= 1.0 {
+                    let mut vision = vision;
+                    vision.seed_samples =
+                        (libm::roundf(v[0]) as usize).min(DEFAULT_VISION_BUFF_LEN);
+                    vision.accept_variance_m2 = v[1] * v[1];
+                    vision.accept_radius_base_m =
+                        DEFAULT_MAX_VEL_LINEAR * vision.max_age_acceptance_us as f32 * 1e-6 + v[2];
+                    vision.accept_radius_rate_mps = v[3];
+                    vision.inactive_threshold_us = us(v[4]);
+                    self.rebuild_state_estimator(ekf, vision, odometer);
+                }
+            }
+            ParameterName::ENC_STANDSTILL => {
+                let v = unsafe { cmd.data.vec2_f32 };
+                if non_negative(&v) {
+                    self.state_estimator.params.encoder_standstill_mps = v[0];
+                    let mut odometer = odometer;
+                    odometer.encoder_standstill_w_radps = v[1];
+                    self.state_estimator.odometer = Odometer::new(odometer);
+                }
+            }
+            ParameterName::ENC_MODEL => {
+                let v = unsafe { cmd.data.vec4_f32 };
+                if positive(&v[0..2]) && non_negative(&v[2..4]) {
+                    self.params.enc_model_k = [v[0], v[1]];
+                    self.params.enc_model_t = [v[2], v[3]];
+                }
+            }
+            ParameterName::FB_POS => {
+                let v = unsafe { cmd.data.vec7_f32 };
+                if non_negative(&v) {
+                    self.pos_fb_xy = Vector3f::new(v[0], v[2], v[4]);
+                    self.pos_fb_w = Vector4f::new(v[1], v[3], v[5], v[6]);
+                }
+            }
+            ParameterName::FF_WHEEL_CURRENT_SLOPE_LIMIT => {
+                let v = unsafe { cmd.data.f32_ };
+                if positive(&[v]) {
+                    self.params.wheel_current_slope_limit_a_per_s = v;
+                }
+            }
+            ParameterName::MAX_CENTRIPETAL_ACC => {
+                let v = unsafe { cmd.data.f32_ };
+                if positive(&[v]) {
+                    self.params.max_centripetal_acc = v;
+                }
+            }
+            ParameterName::TRAJ_XY_SYNC => {
+                let v = unsafe { cmd.data.f32_ };
+                if non_negative(&[v]) {
+                    self.params.traj_xy_sync_angle_precision = v;
+                }
+            }
+            ParameterName::HEADING_TARGET_FILTER => {
+                let v = unsafe { cmd.data.vec2_f32 };
+                if positive(&v[0..1]) && non_negative(&v[1..2]) {
+                    self.params.heading_target_tau_s = v[0];
+                    self.params.heading_target_jump_rad = v[1];
+                }
+            }
+            ParameterName::BODY_VEL_LIMIT => {
+                let v = unsafe { cmd.data.vec3_f32 };
+                if positive(&v) {
+                    self.params.body_vel_clamp_linear = v[0];
+                    self.params.body_vel_clamp_angular = v[1];
+                    self.params.stop_state_linear_speed_limit = v[2];
+                }
+            }
+            ParameterName::ACTIVE_BRAKE => {
+                let v = unsafe { cmd.data.vec3_f32 };
+                if non_negative(&v) {
+                    self.params.brake_kp = v[0];
+                    self.params.brake_anti_jitter_rads = v[1];
+                    self.params.brake_max_current_a = v[2];
+                }
             }
             ParameterName::ERROR_TRACKING_DIVERGENCE_THRESHOLD => {
                 let v = unsafe { cmd.data.vec4_f32 };
-                self.tracking_divergence_thresh = Vector4f::new(v[0], v[1], v[2], v[3]);
+                if positive(&v) {
+                    self.tracking_divergence_thresh = Vector4f::new(v[0], v[1], v[2], v[3]);
+                }
             }
-            ParameterName::VISION_SEED_SAMPLES => {
+            ParameterName::TRACKING_DIVERGENCE_RECOVERY => {
+                let v = unsafe { cmd.data.vec2_f32 };
+                if non_negative(&v) && v[1] >= 1.0 {
+                    self.params.recovery_rest_wheel_vel_radps = v[0];
+                    self.params.recovery_rest_ticks = libm::roundf(v[1]) as u32;
+                }
+            }
+            ParameterName::COMMAND_TIMEOUT => {
                 let v = unsafe { cmd.data.f32_ };
-                let mut params = self.state_estimator.vision_filter.get_params();
-                params.seed_samples = if v.is_finite() {
-                    (libm::roundf(v) as usize).clamp(1, DEFAULT_VISION_BUFF_LEN)
-                } else {
-                    params.seed_samples
-                };
-                // Takes effect on the next vision reseed (apply_command resets afterwards).
-                self.state_estimator.vision_filter = VisionFilter::new(params);
-            }
-            ParameterName::FB_POS_LINEAR => {
-                let v = unsafe { cmd.data.vec3_f32 };
-                if v.iter().all(|x| x.is_finite() && *x >= 0.0) {
-                    self.pos_fb_xy = Vector3f::new(v[0], v[1], v[2]);
+                // bounded: this is the lockout when the radio link is lost
+                if positive(&[v]) && v <= MAX_COMMAND_TIMEOUT_S {
+                    self.params.command_timeout_s = v;
                 }
             }
-            ParameterName::FB_POS_ANGULAR => {
-                let v = unsafe { cmd.data.vec4_f32 };
-                if v.iter().all(|x| x.is_finite() && *x >= 0.0) {
-                    self.pos_fb_w = Vector4f::new(v[0], v[1], v[2], v[3]);
-                }
-            }
-            ParameterName::FB_WHEEL_VEL => {
-                let v = unsafe { cmd.data.vec4_f32 };
-                if v.iter().all(|x| x.is_finite() && *x >= 0.0) {
-                    self.wheel_vel_fb = Vector4f::new(v[0], v[1], v[2], v[3].min(6.3));
-                }
-            }
-            ParameterName::FF_WHEEL_CURRENT_LIMIT => {
+            #[cfg(feature = "stage-test")]
+            ParameterName::DEBUG_CONTROL_STAGE_BYPASS_BIT_MASK => {
                 let v = unsafe { cmd.data.f32_ };
-                if v.is_finite() && v >= 0.0 {
-                    self.wheel_ff_current_limit = v;
+                if (0.0..=255.0).contains(&v) {
+                    self.stage_bypass = v as u32;
+                    defmt::warn!("STAGE TEST: bypass mask {=u32:#x}", self.stage_bypass);
                 }
             }
-            ParameterName::FF_WHEEL_SLIP_COMP => {
-                let v = unsafe { cmd.data.f32_ };
-                if v.is_finite() && (0.0..=3.0).contains(&v) {
-                    self.wheel_slip_comp = v;
-                }
-            }
-            _ => unreachable!(),
+            _ => {}
         }
+    }
+
+    /// Replaces the state estimator with one built from these parameters if they are
+    /// consistent (the EKF delay is a whole number of ticks, fits the buffer and covers
+    /// the vision max age), then resets it. Otherwise the estimator is left unchanged.
+    fn rebuild_state_estimator(
+        &mut self,
+        ekf: BufferedEKFParams,
+        vision: VisionFilterParams,
+        odometer: OdometerParams,
+    ) {
+        let delay_ticks = ekf.ekf_delay_us.checked_div(ekf.dt_us).unwrap_or(0);
+        let valid = ekf.dt_us > 0
+            && ekf.ekf_delay_us.is_multiple_of(ekf.dt_us)
+            && delay_ticks >= 1
+            && (delay_ticks as usize) < DEFAULT_EKF_BUFF_LEN - 1
+            && ekf.corr_coef > 0.0
+            && ekf.ekf_delay_us as u64 >= vision.max_age_acceptance_us;
+        if !valid {
+            defmt::warn!("rejected an inconsistent state estimator configuration");
+            return;
+        }
+        let estimator_params = self.state_estimator.params;
+        let mut state_estimator = StateEstimator::new(
+            BufferedEKF::new(ekf, SVector::<f32, 3>::zeros(), SVector::<f32, 3>::zeros()),
+            VisionFilter::new(vision),
+            Odometer::new(odometer),
+        );
+        state_estimator.params = estimator_params;
+        self.state_estimator = state_estimator;
+        self.reset();
     }
 }
 
@@ -967,4 +1204,20 @@ fn anti_jitter_scale(err_abs: f32, thresh: f32) -> f32 {
     } else {
         (err_abs / thresh).clamp(0.0, 1.0)
     }
+}
+
+/// 2D rotation by `angle` (counter-clockwise).
+fn rotate2(angle: f32) -> SMatrix<f32, 2, 2> {
+    let (s, c) = (sinf(angle), cosf(angle));
+    SMatrix::<f32, 2, 2>::new(c, -s, s, c)
+}
+
+/// Longest command timeout settable over the radio (s).
+const MAX_COMMAND_TIMEOUT_S: f32 = 5.0;
+
+/// Vision gate radius slack: the part of the base radius above max linear velocity
+/// times the max vision age.
+fn vision_accept_radius_slack(vision: &VisionFilterParams) -> f32 {
+    vision.accept_radius_base_m
+        - DEFAULT_MAX_VEL_LINEAR * vision.max_age_acceptance_us as f32 * 1e-6
 }

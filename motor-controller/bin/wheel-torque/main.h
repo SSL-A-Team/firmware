@@ -68,8 +68,7 @@
 // design (1.100 A/(rad/s); 2.78 kg robot, 32 mm wheels, 0.0369 N*m/A motors) by our
 // hardware (2.7 kg, 30 mm wheels, 0.0335 N*m/A), 1.034 A/(rad/s), limit-cycled at the
 // current clamp on robot 2 (on the stand and holding still on the floor), so the loop
-// runs at a lower hand-set gain and a wider anti-jitter band until it is tuned (test
-// plan 1.5).
+// runs at a lower hand-set gain and a wider anti-jitter band until it is tuned.
 #define WHEEL_VEL_KP_MA_PER_RADS 300.0f
 #define WHEEL_VEL_ANTI_JITTER_RADS 1.57f
 // Allowable control autority by the wheel vel PID as a percentage of the commanded feedforward current

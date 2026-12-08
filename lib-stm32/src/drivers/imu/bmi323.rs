@@ -627,7 +627,8 @@ impl<'a, 'buf> Bmi323<'a, 'buf> {
     /// accel in high-performance mode at 100 Hz, trigger, poll for completion, then
     /// restore the accel config. Requires the feature engine to be enabled.
     async fn builtin_self_test(&mut self) -> Result<(), ()> {
-        self.write_ext_register(EXT_ADDR_ST_SELECT, ST_SELECT_ACC_GYR).await?;
+        self.write_ext_register(EXT_ADDR_ST_SELECT, ST_SELECT_ACC_GYR)
+            .await?;
 
         let (saved_mode, saved_odr) = (self.accel_mode, self.accel_odr);
         self.accel_mode = AccelMode::ContinuousHighPerformance;
@@ -653,7 +654,10 @@ impl<'a, 'buf> Bmi323<'a, 'buf> {
             }
         }
         if (io1 & SC_ST_COMPLETE_MASK) == 0 {
-            defmt::error!("BMI323 self test did not complete (error status 0x{:x})", io1 & 0x000F);
+            defmt::error!(
+                "BMI323 self test did not complete (error status 0x{:x})",
+                io1 & 0x000F
+            );
             return Err(());
         }
 
@@ -982,22 +986,31 @@ impl<'a, 'buf> Bmi323<'a, 'buf> {
     /// Writes the on-chip gyro data-path offset/gain registers. Used to restore a
     /// previously stored self-calibration result after a power-cycle/soft reset.
     pub async fn write_gyro_dp_offset_gain(&mut self, v: &GyroDpOffsetGain) {
-        self.write(ImuRegisters::GYR_DP_OFF_X, (v.off_x as u16) & GYR_DP_OFF_MASK)
-            .await;
+        self.write(
+            ImuRegisters::GYR_DP_OFF_X,
+            (v.off_x as u16) & GYR_DP_OFF_MASK,
+        )
+        .await;
         self.write(
             ImuRegisters::GYR_DP_DGAIN_X,
             (v.dgain_x as u16) & GYR_DP_DGAIN_MASK,
         )
         .await;
-        self.write(ImuRegisters::GYR_DP_OFF_Y, (v.off_y as u16) & GYR_DP_OFF_MASK)
-            .await;
+        self.write(
+            ImuRegisters::GYR_DP_OFF_Y,
+            (v.off_y as u16) & GYR_DP_OFF_MASK,
+        )
+        .await;
         self.write(
             ImuRegisters::GYR_DP_DGAIN_Y,
             (v.dgain_y as u16) & GYR_DP_DGAIN_MASK,
         )
         .await;
-        self.write(ImuRegisters::GYR_DP_OFF_Z, (v.off_z as u16) & GYR_DP_OFF_MASK)
-            .await;
+        self.write(
+            ImuRegisters::GYR_DP_OFF_Z,
+            (v.off_z as u16) & GYR_DP_OFF_MASK,
+        )
+        .await;
         self.write(
             ImuRegisters::GYR_DP_DGAIN_Z,
             (v.dgain_z as u16) & GYR_DP_DGAIN_MASK,
@@ -1021,12 +1034,21 @@ impl<'a, 'buf> Bmi323<'a, 'buf> {
     /// Writes the on-chip accelerometer data-path offset registers (X/Y/Z). The
     /// sensor subtracts these from the data path.
     pub async fn write_accel_dp_offset(&mut self, off: &AccelDpOffset) {
-        self.write(ImuRegisters::ACC_DP_OFF_X, (off.off_x as u16) & ACC_DP_OFF_MASK)
-            .await;
-        self.write(ImuRegisters::ACC_DP_OFF_Y, (off.off_y as u16) & ACC_DP_OFF_MASK)
-            .await;
-        self.write(ImuRegisters::ACC_DP_OFF_Z, (off.off_z as u16) & ACC_DP_OFF_MASK)
-            .await;
+        self.write(
+            ImuRegisters::ACC_DP_OFF_X,
+            (off.off_x as u16) & ACC_DP_OFF_MASK,
+        )
+        .await;
+        self.write(
+            ImuRegisters::ACC_DP_OFF_Y,
+            (off.off_y as u16) & ACC_DP_OFF_MASK,
+        )
+        .await;
+        self.write(
+            ImuRegisters::ACC_DP_OFF_Z,
+            (off.off_z as u16) & ACC_DP_OFF_MASK,
+        )
+        .await;
     }
 
     /// The accel DP offset register resolution (in bits of left-shift relative to a
@@ -1157,10 +1179,7 @@ impl<'a, 'buf> Bmi323<'a, 'buf> {
     /// Inner helper for [`Self::perform_gyro_self_calibration`]: programs the SC select
     /// word, triggers the routine, polls for completion, and returns the applied
     /// data-path values. Assumes the SC precondition configuration is already applied.
-    async fn run_gyro_self_calibration(
-        &mut self,
-        selection: u16,
-    ) -> Result<GyroDpOffsetGain, ()> {
+    async fn run_gyro_self_calibration(&mut self, selection: u16) -> Result<GyroDpOffsetGain, ()> {
         self.write_ext_register(EXT_ADDR_GYRO_SC_SELECT, selection & 0x00FF)
             .await?;
 

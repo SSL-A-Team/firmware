@@ -14,6 +14,12 @@ impl HeadingPivotManeuver {
     }
 }
 
+impl Default for HeadingPivotManeuver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MotionManeuver for HeadingPivotManeuver {
     fn entry(&mut self, _cmd: ManeuverCommand, _ctx: &mut ControlContext) {}
 
@@ -32,9 +38,8 @@ impl MotionManeuver for HeadingPivotManeuver {
             c.orbit_radius,
             c.inset_angle,
             c.direction,
-            c.compute_inset_angle,
         );
-        let setpoints = ctx.run_traj_track(cmd, |seed| {
+        let setpoints = ctx.run_traj_track(cmd, traj_params.max_accel_angular, |seed| {
             let traj = PivotTrajectory::from_target_heading(seed, c.global_theta, traj_params)?;
             Ok(TrackedTrajectory::Pivot(traj))
         })?;

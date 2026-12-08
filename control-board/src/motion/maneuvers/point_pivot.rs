@@ -14,6 +14,12 @@ impl PointPivotManeuver {
     }
 }
 
+impl Default for PointPivotManeuver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MotionManeuver for PointPivotManeuver {
     fn entry(&mut self, _cmd: ManeuverCommand, _ctx: &mut ControlContext) {}
 
@@ -32,9 +38,8 @@ impl MotionManeuver for PointPivotManeuver {
             c.orbit_radius,
             c.inset_angle,
             c.direction,
-            c.compute_inset_angle,
         );
-        let setpoints = ctx.run_traj_track(cmd, |seed| {
+        let setpoints = ctx.run_traj_track(cmd, traj_params.max_accel_angular, |seed| {
             let traj =
                 PivotTrajectory::from_target_point(seed, c.target_x, c.target_y, traj_params)?;
             Ok(TrackedTrajectory::Pivot(traj))

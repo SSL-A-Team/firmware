@@ -31,14 +31,14 @@ use crate::motion::maneuvers::point_line::PointLineManeuver;
 use crate::motion::maneuvers::point_pivot::PointPivotManeuver;
 
 /// Build [`PivotParams`] from the fields common to both pivot commands, falling
-/// back to the per-field defaults when a limit is left at zero.
+/// back to the per-field defaults when a limit is left at zero. The inset angle is used
+/// as given (0 points the robot along the orbit tangent).
 pub(crate) fn build_pivot_params(
     max_angular_vel: f32,
     max_angular_acc: f32,
     orbit_radius: f32,
     inset_angle: f32,
     direction: PivotDirection::Type,
-    compute_inset_angle: u8,
 ) -> PivotParams {
     let default_params = PivotParams::default();
     let direction = if direction == PivotDirection::PIVOT_DIRECTION_BACKWARD {
@@ -63,7 +63,6 @@ pub(crate) fn build_pivot_params(
             default_params.orbit_radius
         },
         inset_angle,
-        compute_inset_angle: compute_inset_angle != 0,
         direction,
     }
 }

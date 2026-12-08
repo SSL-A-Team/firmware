@@ -402,7 +402,7 @@ async fn main(main_spawner: embassy_executor::Spawner) {
     let mut usb_hw_config = embassy_stm32::usb::Config::default();
     usb_hw_config.vbus_detection = false;
 
-    let ep_out_buffer: &'static mut [u8; 4096] = unsafe { &mut (*(&raw mut EP_OUT_BUFFER_CELL)) };
+    let ep_out_buffer: &'static mut [u8; 4096] = unsafe { &mut EP_OUT_BUFFER_CELL };
     let usb_driver = embassy_stm32::usb::Driver::new_fs(
         p.USB_OTG_HS,
         Irqs,
@@ -417,11 +417,10 @@ async fn main(main_spawner: embassy_executor::Spawner) {
     usb_config.product = Some("Control Board");
     usb_config.serial_number = Some("12345678");
 
-    let usb_state: &'static mut State = unsafe { &mut (*(&raw mut USB_STATE_CELL)) };
-    let config_descriptor: &'static mut [u8; 256] =
-        unsafe { &mut (*(&raw mut CONFIG_DESCRIPTOR_CELL)) };
-    let bos_descriptor: &'static mut [u8; 256] = unsafe { &mut (*(&raw mut BOS_DESCRIPTOR_CELL)) };
-    let control_buf: &'static mut [u8; 4096] = unsafe { &mut (*(&raw mut CONTROL_BUF_CELL)) };
+    let usb_state: &'static mut State = unsafe { &mut USB_STATE_CELL };
+    let config_descriptor: &'static mut [u8; 256] = unsafe { &mut CONFIG_DESCRIPTOR_CELL };
+    let bos_descriptor: &'static mut [u8; 256] = unsafe { &mut BOS_DESCRIPTOR_CELL };
+    let control_buf: &'static mut [u8; 4096] = unsafe { &mut CONTROL_BUF_CELL };
 
     let mut usb_builder = embassy_usb::Builder::new(
         usb_driver,
@@ -538,12 +537,8 @@ async fn main(main_spawner: embassy_executor::Spawner) {
         //  inputs  //
         //////////////
 
-        if cd_left > 0 {
-            cd_left -= 1;
-        }
-        if cd_right > 0 {
-            cd_right -= 1;
-        }
+        cd_left = cd_left.saturating_sub(1);
+        cd_right = cd_right.saturating_sub(1);
 
         let now_enter = btn_enter.is_low();
         let now_left = btn_left.is_low();
@@ -731,7 +726,7 @@ async fn main(main_spawner: embassy_executor::Spawner) {
             }
         }
 
-        if ctr % 2 == 0 {
+        if ctr.is_multiple_of(2) {
             for motor in motors.iter_mut() {
                 motor.send_motion_command();
             }
@@ -760,7 +755,7 @@ fn button_step(pressed: bool, held_ticks: &mut u32) -> bool {
     if prev < BTN_REPEAT_DELAY {
         return false;
     }
-    (prev - BTN_REPEAT_DELAY) % BTN_REPEAT_PERIOD == 0
+    (prev - BTN_REPEAT_DELAY).is_multiple_of(BTN_REPEAT_PERIOD)
 }
 
 /// Bus power, duty-corrected, and sync-sampled current side by side, each

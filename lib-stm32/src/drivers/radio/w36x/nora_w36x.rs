@@ -138,7 +138,10 @@ fn rx_accum_consume(accum: &mut Vec<u8, RX_ACCUM_LEN>, n: usize) {
 /// bytes are needed. A trailing partial event is kept for the next call.
 fn rx_accum_next_event(accum: &mut Vec<u8, RX_ACCUM_LEN>) -> Option<(usize, usize)> {
     loop {
-        let Some(start) = accum.windows(UESODB_PREFIX.len()).position(|w| w == UESODB_PREFIX) else {
+        let Some(start) = accum
+            .windows(UESODB_PREFIX.len())
+            .position(|w| w == UESODB_PREFIX)
+        else {
             // Keep a tail that could be the start of a prefix split across buffers.
             let keep = accum.len().min(UESODB_PREFIX.len() - 1);
             let drop = accum.len() - keep;
@@ -164,7 +167,11 @@ fn rx_accum_next_event(accum: &mut Vec<u8, RX_ACCUM_LEN>) -> Option<(usize, usiz
 
         let mut marker = None;
         let mut corrupt = false;
-        for (i, &b) in accum[header_start..].iter().enumerate().take(UESODB_MAX_HEADER_LEN) {
+        for (i, &b) in accum[header_start..]
+            .iter()
+            .enumerate()
+            .take(UESODB_MAX_HEADER_LEN)
+        {
             if b == 0x01 {
                 marker = Some(header_start + i);
                 break;
@@ -321,7 +328,8 @@ impl<
     pub async fn set_socket_receive_mode(&self, mode: DataMode) -> Result<(), NoraRadioError> {
         let mode_num = mode as u8;
         let mut str: String<12> = String::new();
-        write!(&mut str, "AT+USORM={mode_num}").or(Err(NoraRadioError::CommandConstructionFailed))?;
+        write!(&mut str, "AT+USORM={mode_num}")
+            .or(Err(NoraRadioError::CommandConstructionFailed))?;
         self.send_command(str.as_str()).await?;
         self.read_ok().await?;
         self.data_mode.set(mode);
@@ -444,9 +452,8 @@ impl<
                                     run = false;
                                 } else if let NoraPacket::Response(ATResponse::Ok(_)) = packet {
                                     run = false;
-                                } else if let NoraPacket::Event(
-                                    ATEvent::Empty | ATEvent::Startup,
-                                ) = packet
+                                } else if let NoraPacket::Event(ATEvent::Empty | ATEvent::Startup) =
+                                    packet
                                 {
                                     // framing artifact, skip
                                 } else {
@@ -650,12 +657,20 @@ impl<
     /// Bind a socket to a specific local port.
     /// AT+USOB=<socket_handle>,<local_port>
     /// Must be called after create_socket and before connect_socket or send.
-    pub async fn bind_socket(&self, socket_handle: u8, local_port: u16) -> Result<(), NoraRadioError> {
+    pub async fn bind_socket(
+        &self,
+        socket_handle: u8,
+        local_port: u16,
+    ) -> Result<(), NoraRadioError> {
         let mut str: String<24> = String::new();
         write!(str, "AT+USOB={socket_handle},{local_port}")
             .or(Err(NoraRadioError::CommandConstructionFailed))?;
         self.send_command(str.as_str()).await?;
-        defmt::debug!("bind_socket: socket {} bound to port {}", socket_handle, local_port);
+        defmt::debug!(
+            "bind_socket: socket {} bound to port {}",
+            socket_handle,
+            local_port
+        );
         self.read_ok().await
     }
 
@@ -723,7 +738,10 @@ impl<
 
         let ack_t0 = Instant::now();
         let r = self.wait_send_ack(data.len()).await;
-        defmt::trace!("NoraW36x - wait_send_ack took {}us", (Instant::now() - ack_t0).as_micros());
+        defmt::trace!(
+            "NoraW36x - wait_send_ack took {}us",
+            (Instant::now() - ack_t0).as_micros()
+        );
         r
     }
 
@@ -731,14 +749,22 @@ impl<
     /// The ack arrives later and will be silently consumed by try_read_data_binary.
     /// Only safe to use when no other AT command response is expected before the ack drains
     /// (i.e. the connected data-phase loop, not during handshake or socket setup).
-    pub async fn send_data_no_ack(&self, socket_handle: u8, data: &[u8]) -> Result<(), NoraRadioError> {
+    pub async fn send_data_no_ack(
+        &self,
+        socket_handle: u8,
+        data: &[u8],
+    ) -> Result<(), NoraRadioError> {
         let data_len = data.len() as u16;
         if data_len == 0 || data_len > 1460 {
-            defmt::error!("data length out of range: {}, must be between 1 and 1460", data_len);
+            defmt::error!(
+                "data length out of range: {}, must be between 1 and 1460",
+                data_len
+            );
             return Err(NoraRadioError::CommandConstructionFailed);
         }
         let mut cmd: String<24> = String::new();
-        write!(cmd, "AT+USOWB={socket_handle}").or(Err(NoraRadioError::CommandConstructionFailed))?;
+        write!(cmd, "AT+USOWB={socket_handle}")
+            .or(Err(NoraRadioError::CommandConstructionFailed))?;
         let res = self.writer.enqueue(|buf| {
             let cmd_bytes = cmd.as_bytes();
             let cmd_len = cmd_bytes.len();
@@ -801,7 +827,6 @@ impl<
         }
         Ok(())
     }
-
 
     /// Read binary data from a socket.
     /// Uses AT+USORB=<socket_handle>,<length>
@@ -915,10 +940,7 @@ impl<
     /// Queued UART buffers are reassembled into a byte stream (see `rx_accum`) so events
     /// split across buffers or packed behind other output are not lost. Returns the data
     /// of the next complete event via the provided callback, or None if none is complete.
-    pub fn try_read_data_binary<RET, FN>(
-        &self,
-        fn_read: FN,
-    ) -> Result<Option<RET>, NoraRadioError>
+    pub fn try_read_data_binary<RET, FN>(&self, fn_read: FN) -> Result<Option<RET>, NoraRadioError>
     where
         FN: FnOnce(&[u8]) -> RET,
     {
@@ -1082,7 +1104,11 @@ impl<
                     return Some(Err(NoraRadioError::ReadDataInvalid));
                 }
             };
-            let val_str = s.trim().trim_start_matches("+UWRD:").trim().trim_matches('"');
+            let val_str = s
+                .trim()
+                .trim_start_matches("+UWRD:")
+                .trim()
+                .trim_matches('"');
             match val_str.parse::<u8>() {
                 Ok(v) => Some(Ok(v)),
                 Err(_) => {
@@ -1098,8 +1124,7 @@ impl<
     /// Call store_config() to persist. Must be set before starting AP or Station.
     pub async fn set_regulatory_domain(&self, domain: u8) -> Result<(), NoraRadioError> {
         let mut cmd: String<16> = String::new();
-        write!(&mut cmd, "AT+UWRD={domain}")
-            .or(Err(NoraRadioError::CommandConstructionFailed))?;
+        write!(&mut cmd, "AT+UWRD={domain}").or(Err(NoraRadioError::CommandConstructionFailed))?;
         self.send_command(cmd.as_str()).await?;
         self.read_ok().await
     }
@@ -1116,10 +1141,7 @@ impl<
     /// provided predicate signals completion. The predicate receives the full accumulated
     /// buffer on every new chunk and returns `Some(result)` when done, `None` to keep going.
     /// N is the accumulation buffer capacity in bytes; excess bytes are silently dropped.
-    async fn read_response_raw<const N: usize, T, F>(
-        &self,
-        mut f: F,
-    ) -> Result<T, NoraRadioError>
+    async fn read_response_raw<const N: usize, T, F>(&self, mut f: F) -> Result<T, NoraRadioError>
     where
         F: FnMut(&[u8]) -> Option<Result<T, NoraRadioError>>,
     {

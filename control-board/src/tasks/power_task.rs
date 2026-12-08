@@ -190,7 +190,7 @@ impl<
                 // copy receieved uart bytes into status_packet
                 let state = &mut status_packet as *mut _ as *mut u8;
                 for i in 0..core::mem::size_of::<PowerTelemetry>() {
-                    *state.offset(i as isize) = buf[i];
+                    *state.add(i) = buf[i];
                 }
             }
 

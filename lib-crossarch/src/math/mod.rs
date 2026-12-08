@@ -23,7 +23,4 @@ impl<T> Number for T where
 }
 
 #[cfg(not(feature = "defmt"))]
-impl<T> Number for T where
-    T: Copy + Num + PartialOrd + PartialEq + FromPrimitive + ToPrimitive
-{
-}
+impl<T> Number for T where T: Copy + Num + PartialOrd + PartialEq + FromPrimitive + ToPrimitive {}

@@ -155,14 +155,12 @@ impl<const LENGTH: usize, const DEPTH: usize> Queue<LENGTH, DEPTH> {
 
     pub async fn dequeue(&'_ self) -> Result<DequeueRef<'_, LENGTH, DEPTH>, Error> {
         poll_fn(|cx| {
-            critical_section::with(|_| {
-                match self.try_dequeue() {
-                    Err(Error::QueueEmpty) => {
-                        unsafe { *self.dequeue_waker.get() = Some(cx.waker().clone()) };
-                        Poll::Pending
-                    }
-                    r => Poll::Ready(r),
+            critical_section::with(|_| match self.try_dequeue() {
+                Err(Error::QueueEmpty) => {
+                    unsafe { *self.dequeue_waker.get() = Some(cx.waker().clone()) };
+                    Poll::Pending
                 }
+                r => Poll::Ready(r),
             })
         })
         .await
@@ -258,14 +256,12 @@ impl<const LENGTH: usize, const DEPTH: usize> Queue<LENGTH, DEPTH> {
         }
 
         poll_fn(|cx| {
-            critical_section::with(|_| {
-                match self.try_enqueue() {
-                    Err(Error::QueueFull) => {
-                        unsafe { *self.enqueue_waker.get() = Some(cx.waker().clone()) };
-                        Poll::Pending
-                    }
-                    r => Poll::Ready(r),
+            critical_section::with(|_| match self.try_enqueue() {
+                Err(Error::QueueFull) => {
+                    unsafe { *self.enqueue_waker.get() = Some(cx.waker().clone()) };
+                    Poll::Pending
                 }
+                r => Poll::Ready(r),
             })
         })
         .await

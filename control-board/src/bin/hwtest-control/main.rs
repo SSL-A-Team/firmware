@@ -4,8 +4,8 @@
 
 use ateam_common_packets::{
     bindings::{
-        BasicControl, BodyControlCommand, BodyControlMode, DribblerCommand, GlobalVelocityCommand,
-        KickRequest, LocalVelocityCommand,
+        BasicControl, BodyControlCommand, BodyControlMode, DribblerCommand, KickRequest,
+        LocalVelocityCommand,
     },
     radio::DataPacket,
 };

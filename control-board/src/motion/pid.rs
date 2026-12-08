@@ -14,7 +14,7 @@ pub struct PidController<const NUM_STATES: usize> {
 impl<'a, const NUM_STATES: usize> PidController<NUM_STATES> {
     pub fn from_gains_matrix(gain: &'a SMatrix<f32, NUM_STATES, 5>) -> PidController<NUM_STATES> {
         PidController {
-            gain: gain.clone(),
+            gain: *gain,
             anti_jitter_thresh: None,
             output_limits: None,
             prev_error: SVector::<f32, NUM_STATES>::zeros(),
@@ -27,7 +27,7 @@ impl<'a, const NUM_STATES: usize> PidController<NUM_STATES> {
         anti_jitter_thresh: Option<SVector<f32, NUM_STATES>>,
     ) -> PidController<NUM_STATES> {
         PidController {
-            gain: gain.clone(),
+            gain: *gain,
             anti_jitter_thresh,
             output_limits: None,
             prev_error: SVector::<f32, NUM_STATES>::zeros(),
@@ -58,11 +58,8 @@ impl<'a, const NUM_STATES: usize> PidController<NUM_STATES> {
         let cur_integrated_error = self.integrated_error + (error * dt_s);
         // clamp error
         // is there a better way to do this?
-        self.integrated_error = cur_integrated_error.zip_zip_map(
-            &self.gain.column(3),
-            &self.gain.column(4),
-            |err, min_err, max_err| clamp(err, min_err, max_err),
-        );
+        self.integrated_error =
+            cur_integrated_error.zip_zip_map(&self.gain.column(3), &self.gain.column(4), clamp);
 
         // calculate derivative error
         let de_dt = (error - self.prev_error) / dt_s;
@@ -87,11 +84,8 @@ impl<'a, const NUM_STATES: usize> PidController<NUM_STATES> {
         let error = setpoint - process_variable;
 
         let cur_integrated_error = self.integrated_error + (error * dt_s);
-        self.integrated_error = cur_integrated_error.zip_zip_map(
-            &self.gain.column(3),
-            &self.gain.column(4),
-            |err, min_err, max_err| clamp(err, min_err, max_err),
-        );
+        self.integrated_error =
+            cur_integrated_error.zip_zip_map(&self.gain.column(3), &self.gain.column(4), clamp);
 
         self.prev_error = error;
 
@@ -124,14 +118,14 @@ impl<'a, const NUM_STATES: usize> PidController<NUM_STATES> {
 
     fn apply_output_limits(&self, output: SVector<f32, NUM_STATES>) -> SVector<f32, NUM_STATES> {
         if let Some((min, max)) = &self.output_limits {
-            output.zip_zip_map(min, max, |out, lo, hi| clamp(out, lo, hi))
+            output.zip_zip_map(min, max, clamp)
         } else {
             output
         }
     }
 
     pub fn get_gain(&self) -> SMatrix<f32, NUM_STATES, 5> {
-        return self.gain;
+        self.gain
     }
 
     pub fn set_gain(&mut self, new_gain: SMatrix<f32, NUM_STATES, 5>) {

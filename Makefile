@@ -143,7 +143,7 @@ $1--all:: $1--$2
 
 $1--$2--run: $1--$2
 	cd $1/ && \
-	cargo run --release --bin $2
+	probe-rs run --preverify --chip STM32G474VETx --connect-under-reset target/thumbv7em-none-eabihf/release/$2
 
 $1--$2--debug: $1--$2
 	cd $1/ && \
@@ -195,7 +195,7 @@ $1--all:: $1--$2
 
 $1--$2--run: $1--$2
 	cd $1/ && \
-	cargo run $(additional_control_cargo_flags) --release --bin $2
+	probe-rs run --preverify --chip STM32H723ZGTx target/thumbv7em-none-eabihf/release/$2
 
 $1--$2--debug: $1--$2
 	cd $1/ && \

@@ -20,13 +20,25 @@
 //!
 //! Controls:
 //!   LEFT / RIGHT  select active wheel (counter-clockwise / clockwise order)
-//!   UP / DOWN     current setpoint +/- CURRENT_STEP_MA, auto-repeats when held.
-//!                 The setpoint is signed, so holding DOWN through zero reverses
-//!                 torque direction.
-//!   CENTER        arm / disarm the output
+//!   UP / DOWN     manual mode: current setpoint +/- CURRENT_STEP_MA, auto-repeats
+//!                 when held. The setpoint is signed, so holding DOWN through zero
+//!                 reverses torque direction.
+//!                 preset mode: select the next / previous entry of PRESETS.
+//!   CENTER        manual mode: arm / disarm the output.
+//!                 preset mode: fire the selected timed pulse (press again to
+//!                 abort). The output returns to zero when the pulse ends and
+//!                 CENTER is locked out for PRESET_REST_MS.
+//!
+//! PRESET_MODE selects the mode. Preset mode is the motor protection check
+//! (current clamp, I2T fallback): it commands timed current steps,
+//! some above the wheel firmware's limits, and logs a PULSE_ROW for every motor
+//! telemetry frame while the pulse runs (applied setpoint, current estimates,
+//! wheel speed, motor voltage command, torque_limited), then a
+//! PULSE_SUMMARY. Preset 0 (full current for 300 ms) is meant for a free wheel
+//! on the stand; the others for a stalled wheel.
 //!
 //! Nothing is driven until the output is armed. While armed a full data row is
-//! logged at ROW_LOG_HZ and streamed over USB CDC as a TorqueSample.
+//! logged at ROW_LOG_HZ (manual mode) and streamed over USB CDC as a TorqueSample.
 //!
 //! Stall is a no-cooling condition, so the output auto-disarms after
 //! ARMED_TIMEOUT_S, on any motor error, and if the wheel is found to be turning
@@ -122,11 +134,25 @@ const MOTOR_KT_NM_PER_A: f32 = 0.0335;
 
 const GRAVITY_M_PER_S2: f32 = 9.80665;
 
-/// Setpoint granularity, and the ceiling. The motor firmware independently
-/// clamps stall current to MAX_CURR_WHEEL_NOT_TURNING (2160 mA), so this stays
-/// below that to keep the commanded value and the applied value identical.
+/// Manual-mode setpoint granularity, and the ceiling. The ceiling stays below
+/// the motor firmware's continuous limit (MAX_CURR_WHEEL_NOT_TURNING, 2160 mA)
+/// so the I2T budget never engages and the commanded and applied values match.
 const CURRENT_STEP_MA: i16 = 50;
 const MAX_SETPOINT_MA: i16 = 2000;
+
+/// Timed preset pulses instead of the manual sweep.
+const PRESET_MODE: bool = true;
+/// (setpoint mA, duration ms). 8 A is deliberately above the wheel firmware's
+/// 6650 mA clamp.
+const PRESETS: [(i16, u64); 5] = [
+    (6650, 300),
+    (3000, 1000),
+    (6000, 1000),
+    (8000, 1000),
+    (6600, 3000),
+];
+/// Minimum zero-current pause after a pulse before the next one can fire.
+const PRESET_REST_MS: u64 = 3000;
 
 /// Stall means no rotor cooling, so armed time is bounded.
 const ARMED_TIMEOUT_S: u64 = 2000;
@@ -334,7 +360,7 @@ async fn main(main_spawner: embassy_executor::Spawner) {
     let mut usb_hw_config = embassy_stm32::usb::Config::default();
     usb_hw_config.vbus_detection = false;
 
-    let ep_out_buffer: &'static mut [u8; 4096] = unsafe { &mut (*(&raw mut EP_OUT_BUFFER_CELL)) };
+    let ep_out_buffer: &'static mut [u8; 4096] = unsafe { &mut EP_OUT_BUFFER_CELL };
     let usb_driver = embassy_stm32::usb::Driver::new_fs(
         p.USB_OTG_HS,
         Irqs,
@@ -349,11 +375,10 @@ async fn main(main_spawner: embassy_executor::Spawner) {
     usb_config.product = Some("Control Board");
     usb_config.serial_number = Some("12345678");
 
-    let usb_state: &'static mut State = unsafe { &mut (*(&raw mut USB_STATE_CELL)) };
-    let config_descriptor: &'static mut [u8; 256] =
-        unsafe { &mut (*(&raw mut CONFIG_DESCRIPTOR_CELL)) };
-    let bos_descriptor: &'static mut [u8; 256] = unsafe { &mut (*(&raw mut BOS_DESCRIPTOR_CELL)) };
-    let control_buf: &'static mut [u8; 4096] = unsafe { &mut (*(&raw mut CONTROL_BUF_CELL)) };
+    let usb_state: &'static mut State = unsafe { &mut USB_STATE_CELL };
+    let config_descriptor: &'static mut [u8; 256] = unsafe { &mut CONFIG_DESCRIPTOR_CELL };
+    let bos_descriptor: &'static mut [u8; 256] = unsafe { &mut BOS_DESCRIPTOR_CELL };
+    let control_buf: &'static mut [u8; 4096] = unsafe { &mut CONTROL_BUF_CELL };
 
     let mut usb_builder = embassy_usb::Builder::new(
         usb_driver,
@@ -416,16 +441,35 @@ async fn main(main_spawner: embassy_executor::Spawner) {
     let mut held_up: u32 = 0;
     let mut held_down: u32 = 0;
 
+    // Preset pulse state
+    let mut preset_idx: usize = 0;
+    let mut pulse_end = Instant::now();
+    let mut rest_until = Instant::now();
+    let mut was_armed = false;
+    let mut pulse_frames: u32 = 0;
+    let mut pulse_max_rads: f32 = 0.0;
+    let mut pulse_max_applied_ma: i16 = 0;
+    let mut pulse_max_vmot_mv: u16 = 0;
+
     defmt::info!(
         "Torque bench ready. Wheel {}, lever arm {}mm, Kt {}Nm/A.",
         WHEEL_NAMES[active_wheel],
         LEVER_ARM_MM,
         MOTOR_KT_NM_PER_A
     );
-    defmt::info!(
-        "LEFT/RIGHT select wheel, UP/DOWN adjust current by {}mA (hold to repeat), CENTER arms output.",
-        CURRENT_STEP_MA
-    );
+    if PRESET_MODE {
+        defmt::info!(
+            "PRESET mode. LEFT/RIGHT select wheel, UP/DOWN select preset, CENTER fires (again aborts). Preset {}: {}mA for {}ms.",
+            preset_idx,
+            PRESETS[preset_idx].0,
+            PRESETS[preset_idx].1
+        );
+    } else {
+        defmt::info!(
+            "LEFT/RIGHT select wheel, UP/DOWN adjust current by {}mA (hold to repeat), CENTER arms output.",
+            CURRENT_STEP_MA
+        );
+    }
 
     let mut ticker = Ticker::every(Duration::from_micros(TICK_US));
     loop {
@@ -452,7 +496,17 @@ async fn main(main_spawner: embassy_executor::Spawner) {
                     "Armed for {}s with a stalled rotor. Output disarmed, let the motor cool.",
                     ARMED_TIMEOUT_S
                 );
-            } else if libm::fabsf(motors[active_wheel].read_rads()) > STALL_VIOLATION_RADS {
+            } else if PRESET_MODE && Instant::now() >= pulse_end {
+                armed = false;
+                defmt::info!(
+                    "Pulse done ({}mA, {}ms). Output zero; next pulse allowed in {}ms.",
+                    setpoint_ma,
+                    PRESETS[preset_idx].1,
+                    PRESET_REST_MS
+                );
+            } else if !PRESET_MODE
+                && libm::fabsf(motors[active_wheel].read_rads()) > STALL_VIOLATION_RADS
+            {
                 // armed = false;
                 // setpoint_ma = 0;
                 defmt::error!(
@@ -467,15 +521,9 @@ async fn main(main_spawner: embassy_executor::Spawner) {
         //  inputs  //
         //////////////
 
-        if cd_enter > 0 {
-            cd_enter -= 1;
-        }
-        if cd_left > 0 {
-            cd_left -= 1;
-        }
-        if cd_right > 0 {
-            cd_right -= 1;
-        }
+        cd_enter = cd_enter.saturating_sub(1);
+        cd_left = cd_left.saturating_sub(1);
+        cd_right = cd_right.saturating_sub(1);
 
         let now_enter = btn_enter.is_low();
         let now_left = btn_left.is_low();
@@ -483,20 +531,49 @@ async fn main(main_spawner: embassy_executor::Spawner) {
         let now_up = btn_up.is_low();
         let now_down = btn_down.is_low();
 
-        // CENTER: arm / disarm
+        // CENTER: arm / disarm (manual), fire / abort a timed pulse (preset)
         if now_enter && !prev_enter && cd_enter == 0 {
             cd_enter = BTN_COOLDOWN;
-            armed = !armed;
-            if armed {
-                armed_at = Instant::now();
-                defmt::info!(
-                    "ARMED. {} at {}mA. Expected scale reading {}g.",
-                    WHEEL_NAMES[active_wheel],
-                    setpoint_ma,
-                    current_ma_to_scale_grams(setpoint_ma as f32)
-                );
+            if PRESET_MODE {
+                let now = Instant::now();
+                if armed {
+                    armed = false;
+                    defmt::warn!("Pulse aborted.");
+                } else if now < rest_until {
+                    defmt::warn!(
+                        "Resting, next pulse allowed in {}ms.",
+                        (rest_until - now).as_millis()
+                    );
+                } else {
+                    setpoint_ma = PRESETS[preset_idx].0;
+                    armed = true;
+                    armed_at = now;
+                    pulse_end = now + Duration::from_millis(PRESETS[preset_idx].1);
+                    defmt::info!(
+                        "PULSE {} at {}mA for {}ms.",
+                        WHEEL_NAMES[active_wheel],
+                        setpoint_ma,
+                        PRESETS[preset_idx].1
+                    );
+                    pulse_frames = 0;
+                    pulse_max_rads = 0.0;
+                    pulse_max_applied_ma = 0;
+                    pulse_max_vmot_mv = 0;
+                    defmt::info!("PULSE_ROW t_us sp_applied_ma est_ma model_ma vel_rads vmot_mv vbus_v torque_limited");
+                }
             } else {
-                defmt::info!("DISARMED.");
+                armed = !armed;
+                if armed {
+                    armed_at = Instant::now();
+                    defmt::info!(
+                        "ARMED. {} at {}mA. Expected scale reading {}g.",
+                        WHEEL_NAMES[active_wheel],
+                        setpoint_ma,
+                        current_ma_to_scale_grams(setpoint_ma as f32)
+                    );
+                } else {
+                    defmt::info!("DISARMED.");
+                }
             }
         }
 
@@ -531,7 +608,25 @@ async fn main(main_spawner: embassy_executor::Spawner) {
         let step_up = button_step(now_up, &mut held_up);
         let step_down = button_step(now_down, &mut held_down);
 
-        if step_up || step_down {
+        if PRESET_MODE {
+            if step_up || step_down {
+                if armed {
+                    armed = false;
+                    defmt::warn!("Pulse aborted.");
+                }
+                preset_idx = if step_up {
+                    (preset_idx + 1) % PRESETS.len()
+                } else {
+                    (preset_idx + PRESETS.len() - 1) % PRESETS.len()
+                };
+                defmt::info!(
+                    "Preset {}: {}mA for {}ms.",
+                    preset_idx,
+                    PRESETS[preset_idx].0,
+                    PRESETS[preset_idx].1
+                );
+            }
+        } else if step_up || step_down {
             let prev = setpoint_ma;
             if step_up {
                 setpoint_ma = setpoint_ma.saturating_add(CURRENT_STEP_MA);
@@ -583,12 +678,47 @@ async fn main(main_spawner: embassy_executor::Spawner) {
             };
             sample_pub.publish_immediate(sample);
 
+            if PRESET_MODE && armed {
+                let rads = m.read_rads();
+                pulse_frames += 1;
+                pulse_max_rads = pulse_max_rads.max(libm::fabsf(rads));
+                pulse_max_applied_ma = pulse_max_applied_ma.max(m.read_current_setpoint_ma().abs());
+                pulse_max_vmot_mv = pulse_max_vmot_mv.max(m.read_vmotor_voltage_mv());
+                defmt::info!(
+                    "PULSE_ROW {} {} {} {} {} {} {} {}",
+                    (Instant::now() - armed_at).as_micros(),
+                    m.read_current_setpoint_ma(),
+                    m.read_current_estimate_ma(),
+                    m.read_current_model_ma(),
+                    rads,
+                    m.read_vmotor_voltage_mv(),
+                    m.read_vbus_voltage(),
+                    m.read_torque_limited() as u8
+                );
+            }
+
             row_log_ctr += 1;
             if row_log_ctr >= row_log_divisor {
                 row_log_ctr = 0;
-                log_row(&motors[active_wheel], active_wheel, setpoint_ma, armed);
+                if !(PRESET_MODE && armed) {
+                    log_row(&motors[active_wheel], active_wheel, setpoint_ma, armed);
+                }
             }
         }
+
+        // Every disarm (pulse end, abort, error, wheel change) starts the rest.
+        if PRESET_MODE && was_armed && !armed {
+            rest_until = Instant::now() + Duration::from_millis(PRESET_REST_MS);
+            defmt::info!(
+                "PULSE_SUMMARY {} frames {} max_speed {}rad/s max_applied {}mA max_vmot {}mV",
+                WHEEL_NAMES[active_wheel],
+                pulse_frames,
+                pulse_max_rads,
+                pulse_max_applied_ma,
+                pulse_max_vmot_mv
+            );
+        }
+        was_armed = armed;
 
         // Apply setpoints: the active motor gets the setpoint only while armed,
         // everything else is held at zero.
@@ -601,7 +731,7 @@ async fn main(main_spawner: embassy_executor::Spawner) {
             motor.set_current_setpoint(sp);
         }
 
-        if ctr % 2 == 0 {
+        if ctr.is_multiple_of(2) {
             for motor in motors.iter_mut() {
                 motor.send_motion_command();
             }
@@ -630,7 +760,7 @@ fn button_step(pressed: bool, held_ticks: &mut u32) -> bool {
     if prev < BTN_REPEAT_DELAY {
         return false;
     }
-    (prev - BTN_REPEAT_DELAY) % BTN_REPEAT_PERIOD == 0
+    (prev - BTN_REPEAT_DELAY).is_multiple_of(BTN_REPEAT_PERIOD)
 }
 
 /// Full comparison row: every current estimate, what torque and scale reading it

@@ -91,9 +91,9 @@ impl<
         kicker_telemetry_publisher: KickerTelemetryPublisher,
     ) -> Self {
         KickerTask {
-            kicker_driver: kicker_driver,
+            kicker_driver,
             kicker_task_state: KickerTaskState::PoweredOff,
-            robot_state: robot_state,
+            robot_state,
             commands_subscriber: command_subscriber,
             last_command_received_time: None,
             kicker_telemetry_publisher,

@@ -15,6 +15,12 @@ impl GlobalAccelerationManeuver {
     }
 }
 
+impl Default for GlobalAccelerationManeuver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MotionManeuver for GlobalAccelerationManeuver {
     fn entry(&mut self, _cmd: ManeuverCommand, _ctx: &mut ControlContext) {}
 
@@ -28,7 +34,7 @@ impl MotionManeuver for GlobalAccelerationManeuver {
         };
 
         let accel = c.as_vec3f();
-        let setpoints = ctx.run_traj_track(cmd, |seed| {
+        let setpoints = ctx.run_traj_track(cmd, libm::fabsf(accel.z), |seed| {
             Ok(TrackedTrajectory::Accel(AccelTrajectory::new(
                 seed,
                 accel,
@@ -36,7 +42,10 @@ impl MotionManeuver for GlobalAccelerationManeuver {
             )))
         })?;
 
-        let telem = ManeuverExtendedTelemetry::GlobalAcceleration(ExtendedGlobalAccelerationTelemetry { cmd_echo: c });
+        let telem =
+            ManeuverExtendedTelemetry::GlobalAcceleration(ExtendedGlobalAccelerationTelemetry {
+                cmd_echo: c,
+            });
         Ok((setpoints, telem))
     }
 

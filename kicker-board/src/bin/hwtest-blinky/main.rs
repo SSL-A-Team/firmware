@@ -52,10 +52,10 @@ async fn blink(
 
     let usr_btn = Input::new(usr_btn_pin, Pull::None);
 
-    'outer: while usr_btn.is_low() {
-        while usr_btn.is_high() {
+    while usr_btn.is_low() {
+        if usr_btn.is_high() {
             defmt::info!("btn pressed! - cycle");
-            break 'outer;
+            break;
         }
     }
 
@@ -126,8 +126,8 @@ async fn dotstar_lerp_task(
         // let _ = dotstar.write([RGB8 { r: val, g: val, b: val }, RGB8 { r: val / 2, g: val / 2, b: val / 2 }].iter().cloned());
         let _ = dotstar_spi
             .write(&[
-                0x00 as u8, 0x00, 0x00, 0x00, 0xE7, val, 0x00, val, 0xE7, val, 0x00, val, 0xFF,
-                0xFF, 0xFF, 0xFF,
+                0x00_u8, 0x00, 0x00, 0x00, 0xE7, val, 0x00, val, 0xE7, val, 0x00, val, 0xFF, 0xFF,
+                0xFF, 0xFF,
             ])
             .await;
 
