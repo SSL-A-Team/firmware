@@ -20,14 +20,10 @@ static mut KICKER_IMG_HASH: ImgHash = ImgHash {
 
 pub fn get_wheel_img_hash() -> [u8; 16] {
     // Enforce a read from memory because the hash is injected after compilation
-    unsafe {
-        return read_volatile(&raw const WHEEL_IMG_HASH.img_hash as *const [u8; 16]);
-    }
+    unsafe { read_volatile(&raw const WHEEL_IMG_HASH.img_hash as *const [u8; 16]) }
 }
 
 pub fn get_kicker_img_hash() -> [u8; 16] {
     // Enforce a read from memory because the hash is injected after compilation
-    unsafe {
-        return read_volatile(&raw const KICKER_IMG_HASH.img_hash as *const [u8; 16]);
-    }
+    unsafe { read_volatile(&raw const KICKER_IMG_HASH.img_hash as *const [u8; 16]) }
 }

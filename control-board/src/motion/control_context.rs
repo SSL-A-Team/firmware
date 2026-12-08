@@ -1,19 +1,23 @@
+use crate::motion::accel_trajectory::AccelTrajectory;
 use crate::motion::params::controller_params::{
     TRACKING_DIVERGENCE_RECOVERY_REST_TICKS, TRACKING_DIVERGENCE_RECOVERY_REST_WHEEL_VEL,
 };
-use crate::motion::accel_trajectory::AccelTrajectory;
 use crate::motion::velocity_ramp::{VelocityFrame, VelocityRamp};
 use ateam_common_packets::bindings::{ParameterCommand, ParameterDataFormat, ParameterName};
 use ateam_common_packets::radio::ManeuverCommand;
-use ateam_controls::defaults::{DEFAULT_EKF_BUFF_LEN, DEFAULT_VISION_BUFF_LEN, EKF_INPUT_LEN, EKF_MEAS_LEN, EKF_STATE_LEN};
-use ateam_controls::state_estimation::{BufferedEKF, Odometer, StateEstimator, VisionFilter, VisionSample};
 use ateam_controls::bangbang_trajectory::BangBangTraj3D;
+use ateam_controls::defaults::{
+    DEFAULT_EKF_BUFF_LEN, DEFAULT_VISION_BUFF_LEN, EKF_MEAS_LEN, EKF_STATE_LEN,
+};
 use ateam_controls::linear_trajectory::LinearTrajectory;
 use ateam_controls::pivot_trajectory::PivotTrajectory;
 use ateam_controls::robot_model::{RobotModel, RobotPhysicalParams};
+use ateam_controls::state_estimation::{
+    BufferedEKF, Odometer, StateEstimator, VisionFilter, VisionSample,
+};
 use ateam_controls::trajectory::Trajectory;
 use ateam_controls::{
-    sqrtf, z_rotation_mat, ControlsError, Vector2f, Vector3f, Vector4f, Vector6f, Vector8f,
+    sqrtf, z_rotation_mat, ControlsError, Vector2f, Vector3f, Vector4f, Vector6f,
 };
 use core::f32::consts::PI;
 use embassy_time::Instant;
@@ -193,7 +197,8 @@ impl ControlContext {
         Self {
             robot_model: RobotModel::new(RobotPhysicalParams::default())
                 .expect("Failed to create RobotModel, check that parameters are valid"),
-            state_estimator: StateEstimator::<DEFAULT_EKF_BUFF_LEN, DEFAULT_VISION_BUFF_LEN>::default(),
+            state_estimator:
+                StateEstimator::<DEFAULT_EKF_BUFF_LEN, DEFAULT_VISION_BUFF_LEN>::default(),
             pos_fb_xy: controller_params::POS_FB_XY,
             pos_fb_w: controller_params::POS_FB_W,
             tracking_divergence_thresh: controller_params::TRACKING_DIVERGENCE_THRESHOLD,
@@ -229,10 +234,8 @@ impl ControlContext {
     }
 
     pub fn reset(&mut self) {
-        self.state_estimator.init(
-            SVector::<f32, 3>::zeros(),
-            SVector::<f32, 3>::zeros(),
-        );
+        self.state_estimator
+            .init(SVector::<f32, 3>::zeros(), SVector::<f32, 3>::zeros());
         self.trajectory = None;
         self.prev_cmd = None;
         self.trajectory_open_loop = false;
@@ -267,12 +270,7 @@ impl ControlContext {
         imu_accel_x_meas: f32,
         imu_accel_y_meas: f32,
     ) -> Result<Vector6f, ControlsError> {
-
-        let imu = SVector::<f32, 3>::new(
-            imu_accel_x_meas,
-            imu_accel_y_meas,
-            imu_gyro_theta_meas,
-        );
+        let imu = SVector::<f32, 3>::new(imu_accel_x_meas, imu_accel_y_meas, imu_gyro_theta_meas);
 
         let sample;
         let vision = if vision_update {
@@ -287,20 +285,25 @@ impl ControlContext {
 
         let encoder_vel = self.robot_model.wheel_to_local_vel(&wheel_vel_meas);
 
-        self.state_estimator.tick(
-            Instant::now().as_micros(),
-            &imu,
-            &encoder_vel,
-            vision,
-        ).map_err(|_| ControlsError::SingularMatrix)?;
+        self.state_estimator
+            .tick(Instant::now().as_micros(), &imu, &encoder_vel, vision)
+            .map_err(|_| ControlsError::SingularMatrix)?;
 
         let mut state_prediction = SVector::<f32, 6>::zeros();
-        state_prediction.fixed_rows_mut::<3>(0).copy_from(&self.state_estimator.get_pos_buff());
-        state_prediction.fixed_rows_mut::<3>(3).copy_from(&self.state_estimator.get_vel_buff_local());
+        state_prediction
+            .fixed_rows_mut::<3>(0)
+            .copy_from(&self.state_estimator.get_pos_buff());
+        state_prediction
+            .fixed_rows_mut::<3>(3)
+            .copy_from(&self.state_estimator.get_vel_buff_local());
 
         let mut state_est = SVector::<f32, 6>::zeros();
-        state_est.fixed_rows_mut::<3>(0).copy_from(&self.state_estimator.get_pos());
-        state_est.fixed_rows_mut::<3>(3).copy_from(&self.state_estimator.get_vel());
+        state_est
+            .fixed_rows_mut::<3>(0)
+            .copy_from(&self.state_estimator.get_pos());
+        state_est
+            .fixed_rows_mut::<3>(3)
+            .copy_from(&self.state_estimator.get_vel());
         self.state_estimate = state_est;
         self.state_estimate_vel_local = self.state_estimator.get_vel_local();
         self.imu_input = self.state_estimator.get_imu_input();
@@ -518,14 +521,22 @@ impl ControlContext {
         let vel_ref = to_local * traj_vel;
         let mut vel = vel_ref;
         let mut accel = to_local * traj_accel;
-        let k_vel_w = if self.bypassed(stage_bypass::W_FB) { 0.0 } else { self.pos_fb_w[3] };
+        let k_vel_w = if self.bypassed(stage_bypass::W_FB) {
+            0.0
+        } else {
+            self.pos_fb_w[3]
+        };
         let rate_fb_w = (traj_vel.z - self.state_estimate[5]) * k_vel_w;
         vel.z = traj_vel.z + rate_fb_w;
         accel.z = accel_w;
         self.tracking_debug.ref_state = traj_state;
         self.tracking_debug.ref_accel = Vector3f::new(traj_accel.x, traj_accel.y, accel_w);
         self.tracking_debug.rate_fb_w = rate_fb_w;
-        Ok(ManeuverSetpoints { body_vel: vel, body_accel: accel, body_vel_ref: vel_ref })
+        Ok(ManeuverSetpoints {
+            body_vel: vel,
+            body_accel: accel,
+            body_vel_ref: vel_ref,
+        })
     }
 
     /// Plan if needed (seeded from the current trajectory state when one exists),
@@ -568,7 +579,10 @@ impl ControlContext {
         let Some(ref_xy) = self.last_ref_pos_xy else {
             return;
         };
-        let err = hypotf(ref_xy.x - self.state_estimate.x, ref_xy.y - self.state_estimate.y);
+        let err = hypotf(
+            ref_xy.x - self.state_estimate.x,
+            ref_xy.y - self.state_estimate.y,
+        );
         let [k_xy, max_xy] = [self.pos_fb_xy[0], self.pos_fb_xy[1]];
         if err > max_xy / k_xy {
             self.trajectory = None;
@@ -639,7 +653,11 @@ impl ControlContext {
     /// against the estimate, both scaled by the orientation anti-jitter ramp and
     /// added to the reference angular velocity; the acceleration is scaled by the
     /// same ramp.
-    fn calc_tracking_setpoints(&mut self, traj_state: Vector6f, traj_accel: Vector3f) -> ManeuverSetpoints {
+    fn calc_tracking_setpoints(
+        &mut self,
+        traj_state: Vector6f,
+        traj_accel: Vector3f,
+    ) -> ManeuverSetpoints {
         let est = self.state_estimate;
         let heading = est.z;
         let traj_heading = traj_state[2];
@@ -652,7 +670,8 @@ impl ControlContext {
         let mut vel_xy = heading_err_rot * Vector2f::new(traj_vel_local.x, traj_vel_local.y);
         let mut acc_xy = heading_err_rot * Vector2f::new(traj_acc_local.x, traj_acc_local.y);
 
-        let [mut k_xy, max_xy, mut aj_xy] = [self.pos_fb_xy[0], self.pos_fb_xy[1], self.pos_fb_xy[2]];
+        let [mut k_xy, max_xy, mut aj_xy] =
+            [self.pos_fb_xy[0], self.pos_fb_xy[1], self.pos_fb_xy[2]];
         if self.bypassed(stage_bypass::XY_FB) {
             k_xy = 0.0;
         }
@@ -673,8 +692,12 @@ impl ControlContext {
         acc_xy *= scale_xy;
 
         // W
-        let [mut k_w, max_w, mut aj_w, mut k_vel_w] =
-            [self.pos_fb_w[0], self.pos_fb_w[1], self.pos_fb_w[2], self.pos_fb_w[3]];
+        let [mut k_w, max_w, mut aj_w, mut k_vel_w] = [
+            self.pos_fb_w[0],
+            self.pos_fb_w[1],
+            self.pos_fb_w[2],
+            self.pos_fb_w[3],
+        ];
         if self.bypassed(stage_bypass::W_FB) {
             k_w = 0.0;
             k_vel_w = 0.0;
@@ -740,7 +763,9 @@ impl ControlContext {
             ParameterName::PHYS_INERTIA => Some(ParameterDataFormat::VEC2_F32),
             ParameterName::PHYS_MOTOR_TORQUE_CONSTANT => Some(ParameterDataFormat::F32),
             ParameterName::PHYS_FRICTION_MODEL => Some(ParameterDataFormat::VEC6_F32),
-            ParameterName::ERROR_TRACKING_DIVERGENCE_THRESHOLD => Some(ParameterDataFormat::VEC4_F32),
+            ParameterName::ERROR_TRACKING_DIVERGENCE_THRESHOLD => {
+                Some(ParameterDataFormat::VEC4_F32)
+            }
             ParameterName::FB_POS_LINEAR => Some(ParameterDataFormat::VEC3_F32),
             ParameterName::FB_POS_ANGULAR => Some(ParameterDataFormat::VEC4_F32),
             ParameterName::VISION_SEED_SAMPLES => Some(ParameterDataFormat::F32),
@@ -760,20 +785,13 @@ impl ControlContext {
                 // EKF process covariance Q -> std (sqrt of diagonal variances).
                 // Q diag = [pos_lin, pos_lin, pos_ang, vel_lin, vel_lin].
                 let q = self.state_estimator.ekf.get_params().q;
-                reply.data.vec3_f32 = [
-                    sqrtf(q[(0, 0)]),
-                    sqrtf(q[(2, 2)]),
-                    sqrtf(q[(3, 3)]),
-                ];
+                reply.data.vec3_f32 = [sqrtf(q[(0, 0)]), sqrtf(q[(2, 2)]), sqrtf(q[(3, 3)])];
             }
             ParameterName::EKF_MEASUREMENT_STD => {
                 // EKF measurement covariance R -> std (sqrt of diagonal
                 // variances). R diag = [vision_lin, vision_lin, vision_ang].
                 let r = self.state_estimator.ekf.get_params().r;
-                reply.data.vec2_f32 = [
-                    sqrtf(r[(0, 0)]),
-                    sqrtf(r[(2, 2)]),
-                ];
+                reply.data.vec2_f32 = [sqrtf(r[(0, 0)]), sqrtf(r[(2, 2)])];
             }
             ParameterName::PHYS_WHEEL => {
                 reply.data.vec4_f32 = [phys.alpha_rad, phys.beta_rad, phys.l_m, phys.r_m];
@@ -798,7 +816,8 @@ impl ControlContext {
                 reply.data.vec4_f32 = self.tracking_divergence_thresh.into();
             }
             ParameterName::VISION_SEED_SAMPLES => {
-                reply.data.f32_ = self.state_estimator.vision_filter.get_params().seed_samples as f32;
+                reply.data.f32_ =
+                    self.state_estimator.vision_filter.get_params().seed_samples as f32;
             }
             #[cfg(feature = "stage-test")]
             ParameterName::FF_WHEEL_SLIP_COMP => {
@@ -827,15 +846,19 @@ impl ControlContext {
                 let vision_filter_params = self.state_estimator.vision_filter.get_params();
                 let mut ekf_params = self.state_estimator.ekf.get_params();
                 let odometer_params = self.state_estimator.odometer.get_params();
-                ekf_params.q = SMatrix::<f32, EKF_STATE_LEN, EKF_STATE_LEN>::from_diagonal(
-                    &SVector::<f32, EKF_STATE_LEN>::from([
+                ekf_params.q =
+                    SMatrix::<f32, EKF_STATE_LEN, EKF_STATE_LEN>::from_diagonal(&SVector::<
+                        f32,
+                        EKF_STATE_LEN,
+                    >::from(
+                        [
                         pos_lin_var,
                         pos_lin_var,
                         pos_ang_var,
                         vel_lin_var,
                         vel_lin_var,
-                    ])
-                );
+                    ]
+                    ));
                 let ekf = BufferedEKF::new(
                     ekf_params,
                     SVector::<f32, 3>::zeros(),
@@ -843,11 +866,7 @@ impl ControlContext {
                 );
                 let vision_filter = VisionFilter::new(vision_filter_params);
                 let odometer = Odometer::new(odometer_params);
-                self.state_estimator = StateEstimator::new(
-                    ekf,
-                    vision_filter,
-                    odometer,
-                );
+                self.state_estimator = StateEstimator::new(ekf, vision_filter, odometer);
                 self.reset();
             }
             ParameterName::EKF_MEASUREMENT_STD => {
@@ -860,13 +879,17 @@ impl ControlContext {
                 let vision_filter_params = self.state_estimator.vision_filter.get_params();
                 let mut ekf_params = self.state_estimator.ekf.get_params();
                 let odometer_params = self.state_estimator.odometer.get_params();
-                ekf_params.r = SMatrix::<f32, EKF_MEAS_LEN, EKF_MEAS_LEN>::from_diagonal(
-                    &SVector::<f32, EKF_MEAS_LEN>::from([
+                ekf_params.r =
+                    SMatrix::<f32, EKF_MEAS_LEN, EKF_MEAS_LEN>::from_diagonal(&SVector::<
+                        f32,
+                        EKF_MEAS_LEN,
+                    >::from(
+                        [
                         vision_lin_var,
                         vision_lin_var,
                         vision_ang_var,
-                    ]),
-                );
+                    ]
+                    ));
                 let ekf = BufferedEKF::new(
                     ekf_params,
                     SVector::<f32, 3>::zeros(),
@@ -874,11 +897,7 @@ impl ControlContext {
                 );
                 let vision_filter = VisionFilter::new(vision_filter_params);
                 let odometer = Odometer::new(odometer_params);
-                self.state_estimator = StateEstimator::new(
-                    ekf,
-                    vision_filter,
-                    odometer,
-                );
+                self.state_estimator = StateEstimator::new(ekf, vision_filter, odometer);
                 self.reset();
             }
             ParameterName::PHYS_WHEEL => {

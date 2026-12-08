@@ -233,7 +233,7 @@ async fn high_pri_kick_task(
                 // copy receieved uart bytes into packet
                 let state = &mut kicker_control_packet as *mut _ as *mut u8;
                 for i in 0..core::mem::size_of::<KickerControl>() {
-                    *state.offset(i as isize) = buf[i];
+                    *state.add(i) = buf[i];
                 }
             }
 
@@ -480,7 +480,7 @@ async fn high_pri_kick_task(
         if Instant::duration_since(&cur_time, last_packet_sent_time).as_millis() > 20 {
             kicker_telemetry_packet._bitfield_1 = KickerTelemetry::new_bitfield_1(
                 res.is_err() as u16,
-                dribbler_motor_telemetry.master_error() as u16,
+                dribbler_motor_telemetry.master_error(),
                 shutdown_requested as u16,
                 shutdown_completed as u16,
                 ball_detected as u16,

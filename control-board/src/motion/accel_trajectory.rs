@@ -54,7 +54,9 @@ impl Trajectory for AccelTrajectory {
         let mut next_pos = pos + vel * dt + accel * (0.5 * dt * dt);
         next_pos.z = wrap_angle(next_pos.z);
         self.state.fixed_rows_mut::<3>(0).copy_from(&next_pos);
-        self.state.fixed_rows_mut::<3>(3).copy_from(&(vel + accel * dt));
+        self.state
+            .fixed_rows_mut::<3>(3)
+            .copy_from(&(vel + accel * dt));
     }
 
     fn sample(&self) -> (Vector6f, Vector3f) {

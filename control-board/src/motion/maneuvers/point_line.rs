@@ -14,6 +14,12 @@ impl PointLineManeuver {
     }
 }
 
+impl Default for PointLineManeuver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MotionManeuver for PointLineManeuver {
     const REQUIRES_VISION: bool = true;
 

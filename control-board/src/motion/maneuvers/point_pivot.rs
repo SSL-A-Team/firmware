@@ -14,6 +14,12 @@ impl PointPivotManeuver {
     }
 }
 
+impl Default for PointPivotManeuver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MotionManeuver for PointPivotManeuver {
     fn entry(&mut self, _cmd: ManeuverCommand, _ctx: &mut ControlContext) {}
 

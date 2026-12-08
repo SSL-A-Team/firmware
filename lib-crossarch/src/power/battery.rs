@@ -71,11 +71,7 @@ impl<'a, const NUM_CELLS: usize, F: Filter<f32>> LipoModel<'a, NUM_CELLS, F> {
             }
         }
 
-        for (cp, cv) in self
-            .cell_percentages
-            .iter_mut()
-            .zip(self.cell_voltages.into_iter())
-        {
+        for (cp, cv) in self.cell_percentages.iter_mut().zip(self.cell_voltages) {
             *cp = lipo_pct_interp(cv, &LIPO_1S_VOLTAGE_PERCENT) as u8
         }
     }

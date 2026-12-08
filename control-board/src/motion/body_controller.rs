@@ -1,8 +1,8 @@
 use crate::motion::control_context::{
     stage_bypass, ControlContext, ManeuverSetpoints, TrackingDebug, TrackingDivergenceState,
 };
-use crate::motion::maneuvers::{requires_vision, ManeuverManager};
 use crate::motion::encoder_model::EncoderModel;
+use crate::motion::maneuvers::{requires_vision, ManeuverManager};
 use crate::motion::params::controller_params::{
     BODY_VEL_CLAMP_ANGULAR, BODY_VEL_CLAMP_LINEAR, STOP_STATE_LINEAR_SPEED_LIMIT,
     WHEEL_CURRENT_SLOPE_LIMIT_A_PER_S,
@@ -230,9 +230,15 @@ impl BodyController {
         // feedback (see ManeuverSetpoints::body_vel_ref), stop-limited, rotation-
         // compensated and clamped like vel_u.
         let vel_ref = Vector3f::new(
-            vel_ref.x.clamp(-BODY_VEL_CLAMP_LINEAR, BODY_VEL_CLAMP_LINEAR),
-            vel_ref.y.clamp(-BODY_VEL_CLAMP_LINEAR, BODY_VEL_CLAMP_LINEAR),
-            vel_ref.z.clamp(-BODY_VEL_CLAMP_ANGULAR, BODY_VEL_CLAMP_ANGULAR),
+            vel_ref
+                .x
+                .clamp(-BODY_VEL_CLAMP_LINEAR, BODY_VEL_CLAMP_LINEAR),
+            vel_ref
+                .y
+                .clamp(-BODY_VEL_CLAMP_LINEAR, BODY_VEL_CLAMP_LINEAR),
+            vel_ref
+                .z
+                .clamp(-BODY_VEL_CLAMP_ANGULAR, BODY_VEL_CLAMP_ANGULAR),
         );
         let ff_friction_part = if ctx.bypassed(stage_bypass::FRICTION_FF) {
             Vector3f::zeros()
@@ -302,7 +308,10 @@ impl BodyController {
             vision_insert_age_us,
             // Corrected IMU measurements as used by the state estimator.
             imu_gyro_w: self.control_context.imu_input.z,
-            imu_accel_xy: [self.control_context.imu_input.x, self.control_context.imu_input.y],
+            imu_accel_xy: [
+                self.control_context.imu_input.x,
+                self.control_context.imu_input.y,
+            ],
             vision_pos: vision_pos.into(),
             pos_ekf: state_prediction.fixed_rows::<3>(0).into(),
             vel_ekf: state_prediction.fixed_rows::<3>(3).into(),
@@ -326,7 +335,8 @@ impl BodyController {
                 .unwrap_or_default(),
             traj_accel: self.body_accel_out.into(),
             // Global frame (the local output turned at the estimated heading).
-            vel_u: (z_rotation_mat(self.control_context.state_estimate.z) * self.body_vel_out).into(),
+            vel_u: (z_rotation_mat(self.control_context.state_estimate.z) * self.body_vel_out)
+                .into(),
             accel_u: accel_u_local.into(),
             ..self.debug_telemetry
         };

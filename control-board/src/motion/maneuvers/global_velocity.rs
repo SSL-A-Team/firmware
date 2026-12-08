@@ -1,6 +1,6 @@
 use crate::motion::control_context::{ControlContext, ManeuverSetpoints};
-use crate::motion::velocity_ramp::VelocityFrame;
 use crate::motion::maneuvers::MotionManeuver;
+use crate::motion::velocity_ramp::VelocityFrame;
 use ateam_common_packets::bindings::ExtendedGlobalVelocityTelemetry;
 use ateam_common_packets::radio::{ManeuverCommand, ManeuverExtendedTelemetry};
 use ateam_controls::bangbang_trajectory::TrajectoryParams;
@@ -11,6 +11,12 @@ pub struct GlobalVelocityManeuver;
 impl GlobalVelocityManeuver {
     pub fn new() -> Self {
         Self
+    }
+}
+
+impl Default for GlobalVelocityManeuver {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

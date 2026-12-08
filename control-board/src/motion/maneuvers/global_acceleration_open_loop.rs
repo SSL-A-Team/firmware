@@ -15,6 +15,12 @@ impl GlobalAccelerationOpenLoopManeuver {
     }
 }
 
+impl Default for GlobalAccelerationOpenLoopManeuver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MotionManeuver for GlobalAccelerationOpenLoopManeuver {
     fn entry(&mut self, _cmd: ManeuverCommand, _ctx: &mut ControlContext) {}
 
@@ -36,7 +42,9 @@ impl MotionManeuver for GlobalAccelerationOpenLoopManeuver {
             )))
         })?;
 
-        let telem = ManeuverExtendedTelemetry::GlobalAccelerationOpenLoop(ExtendedGlobalAccelerationTelemetry { cmd_echo: c });
+        let telem = ManeuverExtendedTelemetry::GlobalAccelerationOpenLoop(
+            ExtendedGlobalAccelerationTelemetry { cmd_echo: c },
+        );
         Ok((setpoints, telem))
     }
 

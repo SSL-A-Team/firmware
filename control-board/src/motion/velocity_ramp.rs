@@ -68,7 +68,10 @@ impl VelocityRamp {
         let (nx, ny) = if d_xy <= step_xy {
             (self.target.x, self.target.y)
         } else {
-            (self.vel.x + dx * step_xy / d_xy, self.vel.y + dy * step_xy / d_xy)
+            (
+                self.vel.x + dx * step_xy / d_xy,
+                self.vel.y + dy * step_xy / d_xy,
+            )
         };
         let dw = self.target.z - self.vel.z;
         let step_w = self.max_accel_angular * self.dt;
@@ -85,12 +88,19 @@ impl VelocityRamp {
         let (dx, dy) = (self.target.x - self.vel.x, self.target.y - self.vel.y);
         let d_xy = hypotf(dx, dy);
         let (ax, ay) = if d_xy > 0.0 {
-            (dx * self.max_accel_linear / d_xy, dy * self.max_accel_linear / d_xy)
+            (
+                dx * self.max_accel_linear / d_xy,
+                dy * self.max_accel_linear / d_xy,
+            )
         } else {
             (0.0, 0.0)
         };
         let dw = self.target.z - self.vel.z;
-        let aw = if dw != 0.0 { self.max_accel_angular * dw.signum() } else { 0.0 };
+        let aw = if dw != 0.0 {
+            self.max_accel_angular * dw.signum()
+        } else {
+            0.0
+        };
         Vector3f::new(ax, ay, aw)
     }
 

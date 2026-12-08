@@ -209,7 +209,7 @@ async fn main(main_spawner: embassy_executor::Spawner) {
     let mut usb_hw_config = embassy_stm32::usb::Config::default();
     usb_hw_config.vbus_detection = false;
 
-    let ep_out_buffer: &'static mut [u8; 4096] = unsafe { &mut (*(&raw mut EP_OUT_BUFFER_CELL)) };
+    let ep_out_buffer: &'static mut [u8; 4096] = unsafe { &mut EP_OUT_BUFFER_CELL };
     let usb_driver = embassy_stm32::usb::Driver::new_fs(
         p.USB_OTG_HS,
         Irqs,
@@ -224,11 +224,10 @@ async fn main(main_spawner: embassy_executor::Spawner) {
     usb_config.product = Some("Control Board");
     usb_config.serial_number = Some("12345678");
 
-    let usb_state: &'static mut State = unsafe { &mut (*(&raw mut USB_STATE_CELL)) };
-    let config_descriptor: &'static mut [u8; 256] =
-        unsafe { &mut (*(&raw mut CONFIG_DESCRIPTOR_CELL)) };
-    let bos_descriptor: &'static mut [u8; 256] = unsafe { &mut (*(&raw mut BOS_DESCRIPTOR_CELL)) };
-    let control_buf: &'static mut [u8; 4096] = unsafe { &mut (*(&raw mut CONTROL_BUF_CELL)) };
+    let usb_state: &'static mut State = unsafe { &mut USB_STATE_CELL };
+    let config_descriptor: &'static mut [u8; 256] = unsafe { &mut CONFIG_DESCRIPTOR_CELL };
+    let bos_descriptor: &'static mut [u8; 256] = unsafe { &mut BOS_DESCRIPTOR_CELL };
+    let control_buf: &'static mut [u8; 4096] = unsafe { &mut CONTROL_BUF_CELL };
 
     let mut usb_builder = embassy_usb::Builder::new(
         usb_driver,
@@ -313,24 +312,12 @@ async fn main(main_spawner: embassy_executor::Spawner) {
             last_seq_num = cur_seq;
         }
 
-        if cd_back > 0 {
-            cd_back -= 1;
-        }
-        if cd_enter > 0 {
-            cd_enter -= 1;
-        }
-        if cd_left > 0 {
-            cd_left -= 1;
-        }
-        if cd_right > 0 {
-            cd_right -= 1;
-        }
-        if cd_up > 0 {
-            cd_up -= 1;
-        }
-        if cd_down > 0 {
-            cd_down -= 1;
-        }
+        cd_back = cd_back.saturating_sub(1);
+        cd_enter = cd_enter.saturating_sub(1);
+        cd_left = cd_left.saturating_sub(1);
+        cd_right = cd_right.saturating_sub(1);
+        cd_up = cd_up.saturating_sub(1);
+        cd_down = cd_down.saturating_sub(1);
 
         let now_back = btn_back.is_low();
         let now_enter = btn_enter.is_low();
@@ -395,7 +382,7 @@ async fn main(main_spawner: embassy_executor::Spawner) {
         prev_up = now_up;
         prev_down = now_down;
 
-        if telemetry_enabled && ctr % 20 == 0 {
+        if telemetry_enabled && ctr.is_multiple_of(20) {
             let w = motors[active_wheel].read_rads();
             let w_hall = motors[active_wheel].read_hall_rads();
             defmt::info!(
@@ -411,7 +398,7 @@ async fn main(main_spawner: embassy_executor::Spawner) {
             motor.set_current_setpoint(if i == active_wheel { active_sp } else { 0 });
         }
 
-        if ctr % 2 == 0 {
+        if ctr.is_multiple_of(2) {
             for motor in motors.iter_mut() {
                 motor.send_motion_command();
             }

@@ -85,7 +85,7 @@ impl<
             stm32_uart_interface: stm32_interface,
             firmware_image,
 
-            command_state: command_state,
+            command_state,
             telemetry_state: Default::default(),
 
             telemetry_enabled: false,

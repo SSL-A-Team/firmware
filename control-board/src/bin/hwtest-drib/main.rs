@@ -137,7 +137,7 @@ async fn main(_spawner: embassy_executor::Spawner) {
             break;
         }
         wait_ticks += 1;
-        if wait_ticks % 20 == 0 {
+        if wait_ticks.is_multiple_of(20) {
             defmt::info!("  still waiting for dribbler fw ({} s)...", wait_ticks / 20);
         }
         Timer::after(Duration::from_millis(50)).await;
@@ -181,24 +181,12 @@ async fn main(_spawner: embassy_executor::Spawner) {
         kicker.process_telemetry();
 
         // Debounce cooldown
-        if cd_back > 0 {
-            cd_back -= 1;
-        }
-        if cd_center > 0 {
-            cd_center -= 1;
-        }
-        if cd_left > 0 {
-            cd_left -= 1;
-        }
-        if cd_right > 0 {
-            cd_right -= 1;
-        }
-        if cd_up > 0 {
-            cd_up -= 1;
-        }
-        if cd_down > 0 {
-            cd_down -= 1;
-        }
+        cd_back = cd_back.saturating_sub(1);
+        cd_center = cd_center.saturating_sub(1);
+        cd_left = cd_left.saturating_sub(1);
+        cd_right = cd_right.saturating_sub(1);
+        cd_up = cd_up.saturating_sub(1);
+        cd_down = cd_down.saturating_sub(1);
 
         let now_back = btn_back.is_low();
         let now_center = btn_center.is_low();

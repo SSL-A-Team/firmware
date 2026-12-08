@@ -280,6 +280,12 @@ impl SharedRobotState {
     }
 }
 
+impl Default for SharedRobotState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct RobotState {
     pub hw_init_state_valid: bool,

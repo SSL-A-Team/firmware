@@ -55,7 +55,6 @@ use ateam_control_board::{
     },
     robot_state::SharedRobotState,
 };
-use ateam_controls::bangbang_trajectory::TrajectoryParams;
 
 use embassy_time::Timer;
 use panic_probe as _;

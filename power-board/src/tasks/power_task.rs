@@ -275,8 +275,8 @@ async fn power_task_entry(
 
             if lipo6s_battery_model
                 .get_cell_percentages()
-                .into_iter()
-                .all(|v| *v <= 0)
+                .iter()
+                .all(|v| *v == 0)
             {
                 if cur_power_state.balance_connected {
                     // the balance connection is lost
