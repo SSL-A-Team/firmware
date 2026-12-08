@@ -6,8 +6,7 @@ ROS-sourced shell unless noted.
 
 > **Port in progress (2026-12-06).** This branch, `dev/will/tdp_2027_simplify` (same name in
 > firmware, controls and software), runs the experiments on Nick's `dev/nick/controls-simplify`
-> controller. The stage-by-stage controller description and Nick's robot 2 results are in
-> [CONTROLS_TEST_PLAN.md](CONTROLS_TEST_PLAN.md); bring-up is in [ROBOT_BRINGUP.md](ROBOT_BRINGUP.md).
+> controller (now on the firmware integration branches, `dev/nick/tdp_2027`).
 > Simplify removes wheel slip compensation, the direction-preserving FF current budget, the
 > control-board thermal mirror and capability-aware planning, so E1, E2 and the E6 images only
 > exist on the model-search stack (`dev/will/tdp_2027_prep`, where the robot 3 data of
@@ -61,7 +60,7 @@ controls/analysis/
     telem_record.py       extended telemetry -> .npz (incl. trajectory, vel_u, accel_u)
   calibration/            fit scripts (common.py: move set, recorder, param get/set, move_tracking);
                           efficiency_friction.py, encoder_model_fit.py, vision_*.py, imu_rest_check.py
-  telem_stage_check.py, hf_stage_check.py, stage_model.py   per-stage checks (CONTROLS_TEST_PLAN.md)
+  telem_stage_check.py, hf_stage_check.py, stage_model.py   per-stage controller checks
   tdp/                    TDP scripts and figures (figures/model-search/: made on the old stack)
 ```
 
@@ -75,16 +74,15 @@ stale > 0.8 s.
 
 | ID | Name | Values (compiled) |
 |---|---|---|
-| 5 | `PHYS_FRICTION_MODEL` | coulomb_xy, viscous_xy, coulomb_w, viscous_w, eff_xy, eff_w (3.97, 0, 0.097, 0, 0.72, 0.72) |
-| 6 | `FB_POS_LINEAR` | K, MAX, anti-jitter (8, 2, 0.01) |
-| 7 | `FB_POS_ANGULAR` | K, MAX, anti-jitter, rate K (8, 8, 0.01, 2) |
-| 10 | `STAGE_BYPASS` | **stage-test builds only** (rejected otherwise): bypass mask, ENC_MODEL 1, ACCEL_FF 2, FRICTION_FF 4, ROT_COMP 8, XY_FB 16, W_FB 32, ANTI_JITTER 64, SLOPE_LIMIT 128 (0) |
+| 3 | `FRICTION_MODEL` | coulomb_lin, coulomb_ang, viscous_lin, viscous_ang (3.97, 0.097, 0, 0) |
+| 4 | `EFFICIENCY` | lin, ang (0.72, 0.72) |
+| 14 | `FB_POS` | K lin, K ang, MAX lin, MAX ang, anti-jitter lin, anti-jitter ang, rate K ang (8, 8, 2, 8, 0.01, 0.01, 2) |
+| 28 | `DEBUG_CONTROL_STAGE_BYPASS_BIT_MASK` (`STAGE_BYPASS` in `config.py`) | **stage-test builds only** (rejected otherwise): bypass mask, ENC_MODEL 1, ACCEL_FF 2, FRICTION_FF 4, ROT_COMP 8, XY_FB 16, W_FB 32, ANTI_JITTER 64, SLOPE_LIMIT 128 (0) |
 
-Compiled in now (no radio parameter): wheel speed loop (P 0.3 A/(rad/s), anti-jitter 1.57 rad/s),
-per-wheel FF clamp 6.63 A, FF slope limit 0.37 A per 1 ms, wheel current clamp 6.65 A with I²t
-(11.3 A²s above 2.124 A, then the continuous limit), encoder model K/T. Ids 8 and 9 are still in
-the header but ignored. The header's comment on id 5 lists the values in the wrong order; the
-firmware uses the order above.
+The full list (EKF, vision, encoder model, limits, active brake, ...) is in
+`software-communication/ateam-common-packets/include/robot_parameters.h`. Compiled in (no radio
+parameter yet): wheel speed loop (P 0.3 A/(rad/s), anti-jitter 1.57 rad/s) and the wheel current
+clamp 6.65 A, with no thermal (I²t) limit. The per-wheel FF clamp is 6.63 A.
 
 Model-search ids (for its recordings' `params_*.json`): friction 6, pose feedback 15/16, wheel
 loop 17, FF cap 18, slip 19.
@@ -224,8 +222,8 @@ Model predictions until F2/E6 back them up.
 feasible forward 4.57 m/s², sideways 3.30, diagonal 2.63; with the motor I²t spent (2.124 A)
 0.70 / 0.06 / 0.14. At 3 m/s² clipping costs only 5° of direction because the clamp is far
 away. Traction is the real limit now: Nick saw the wheels slip at 3 m/s² on carpet (~3–4 N per
-wheel, CONTROLS_TEST_PLAN.md phase 4), so a simplify item B would be about traction and the
-motor-board I²t, not the budget.
+wheel), so a simplify item B would be about traction, not the budget. The motor-board I²t limit
+has since been removed.
 
 ### E1. Wheel slip, item A (~25 min) → `fit_slip`, `sweep_slip` — **model-search only**
 
@@ -294,9 +292,10 @@ python3 analysis/calibration/efficiency_friction.py --home="$TDP_HOME" --heading
   otherwise every later test runs feed-forward only.
 - The claim is that force / k(dir) is flat (Nick: ~5.3 N; robot 3 on model-search: 6.1 N, spread
   0.28 raw → 0.26 normalized). The script prints raw vs normalized spread.
-- Simplify compiles in Nick's robot 2 fit, 3.97 N / η 0.72 (A/B'd in CONTROLS_TEST_PLAN.md 1.7).
+- Simplify compiles in Nick's robot 2 fit, 3.97 N / η 0.72 (A/B'd on the move set).
   Robot 3 on model-search fit 4.40 N / 0.722. To A/B on simplify:
-  `sweep.py ... --candidate "3.97:PHYS_FRICTION_MODEL=3.97,0,0.097,0,0.72,0.72" --candidate "4.4:PHYS_FRICTION_MODEL=4.4,0,0.097,0,0.72,0.72"`.
+  `sweep.py ... --candidate "3.97:FRICTION_MODEL=3.97,0.097,0,0" --candidate "4.4:FRICTION_MODEL=4.4,0.097,0,0"`
+  (efficiency is the separate `EFFICIENCY` parameter).
 - The friction model itself (k(dir), Coulomb, efficiency) is the same on both stacks; only the
   low-speed shape changed (step above 0.01 m/s instead of a ramp), so E3 data from either stack
   supports item A.
@@ -315,7 +314,7 @@ python3 analysis/tdp/fig_sweep.py analysis/data/tdp/slip_sweep_r{2,3,5}.json --l
 ### E6s. Stage bypass ablation (simplify, ~1 h) → `ablation_tracking`, `ablation_paths`
 
 Replaces the image ablation below on simplify: a `stage-test` build switches individual
-controller stages off over the radio (`STAGE_BYPASS`, id 10), so one image and one battery cover
+controller stages off over the radio (`STAGE_BYPASS`, id 28), so one image and one battery cover
 every configuration, interleaved and shuffled by `sweep.py`.
 
 ```bash
@@ -332,7 +331,7 @@ python3 analysis/tdp/fig_sweep.py analysis/data/tdp/bypass_r2.json \
 util/tdp-images.sh flash shipped                                  # always finish with this
 ```
 
-- Nick's results (robot 2, CONTROLS_TEST_PLAN.md 3.6/3.7): FF alone 31.9 mm vs 13.9 mm with
+- Nick's results (robot 2): FF alone 31.9 mm vs 13.9 mm with
   feedback; rotation compensation below noise at ω ≤ 2 rad/s. Expect the FF stages to dominate.
 - `--amax 2.0`: 3 m/s² slips on carpet with this controller.
 - `sweep.py` restores the mask to its starting value; `config.py defaults` clears it too.
@@ -421,10 +420,9 @@ python3 analysis/tdp/bag2npz.py analysis/data/tdp/bags/f1_star_shipped_<date>_<t
   by divergence recovery.
 - **F3** (`shipped`, ~3 min): `pattern=sprint_x cycles=15 dwell_s=0 accel=3.0 vel=2.0`. Model-search:
   the replayed I²t should climb and the FF limit derate toward 1.9 A, with `torque_limited` staying
-  off. Simplify: the thermal limit is only on the motor board (11.3 A²s above 2.124 A, then hard
-  to 2.124 A), and `torque_limited` *is* that limit being hit; the replay (`TDP_STACK` default)
-  mirrors it. Expect `torque_limited` to come on in a soak, with the robot falling behind its
-  trajectory rather than curving. Stop if
+  off. Simplify: there is no thermal (I²t) limit anymore and `torque_limited` is never set, so
+  the soak runs at the 6.65 A clamp; watch motor temperature. The replay (`TDP_STACK` default)
+  may still mirror the old motor-board I²t. Stop if
   a motor is too hot to touch.
 
 ```bash
@@ -475,8 +473,8 @@ All write `.pdf` and `.png` at LNCS width and print their numbers; quote the pri
 - **Parameter ids differ between stacks** (friction 6 → 5, etc.). Old JSON/snapshots record ids;
   `sweep.py` now records names and the stack too. Don't run a model-search `config.py` against
   simplify firmware or the other way round: it writes the wrong parameters.
-- **Stage-test builds** accept id 10 as the bypass mask; never drive a match on one. `config.py
-  show` says which build is flashed (id 10 readable or not).
+- **Stage-test builds** accept id 28 as the bypass mask; never drive a match on one. `config.py
+  show` says which build is flashed (id 28 readable or not).
 - **Bench smoke** is ported but not yet run on simplify.
 - Telemetry `i_meas` is unsigned (|i_sp|, r = 0.95). Fit against `i_sp`.
 - For a reviewer-proof hold number, also give the vision-measured error (vision noise at rest:
