@@ -106,32 +106,16 @@ pub mod colors {
 #[macro_export]
 macro_rules! include_external_cpp_bin {
     ($var_name:ident, $bin_file:literal) => {
-        pub static $var_name: &[u8; include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../motor-controller/build/bin/",
-            $bin_file
-        ))
-         .len()] = include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../motor-controller/build/bin/",
-            $bin_file
-        ));
+        pub static $var_name: &[u8; include_bytes!(concat!(env!("OUT_DIR"), "/", $bin_file))
+             .len()] = include_bytes!(concat!(env!("OUT_DIR"), "/", $bin_file));
     };
 }
 
 #[macro_export]
 macro_rules! include_kicker_bin {
     ($var_name:ident, $bin_file:literal) => {
-        pub static $var_name: &[u8; include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../kicker-board/target/thumbv7em-none-eabihf/release/",
-            $bin_file
-        ))
-         .len()] = include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../kicker-board/target/thumbv7em-none-eabihf/release/",
-            $bin_file
-        ));
+        pub static $var_name: &[u8; include_bytes!(concat!(env!("OUT_DIR"), "/", $bin_file))
+             .len()] = include_bytes!(concat!(env!("OUT_DIR"), "/", $bin_file));
     };
 }
 
