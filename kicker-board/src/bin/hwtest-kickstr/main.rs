@@ -94,10 +94,10 @@ async fn run_kick(
 
     // For each duration, wait for button, charge, then kick
     for d in durations {
-        'outer: while usr_btn.is_low() {
-            while usr_btn.is_high() {
+        while usr_btn.is_low() {
+            if usr_btn.is_high() {
                 defmt::info!("btn pressed! - initiating kick for {} us", d);
-                break 'outer;
+                break;
             }
         }
 

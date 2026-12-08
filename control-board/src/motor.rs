@@ -16,13 +16,12 @@ use crate::image_hash;
 use ateam_common_packets::bindings::{
     CcmCommand,
     CcmCommandType::{CCM_CMD_MOTION, CCM_CMD_PARAMS},
-    CcmMotionControlType,
+    CcmCurrentSenseTelemetry, CcmMotionControlType,
     CcmMotionControlType::CCM_MCT_MOTOR_OFF,
     CcmParameter, CcmParameterDirection, CcmParameterOperation, CcmParameterPacket, CcmResponse,
     CcmResponseType::{CCM_RESP_PARAMS, CCM_RESP_TELEM},
-    CcmCurrentSenseTelemetry, CcmTelemetry, CCM_CS_DUTY_ARR_FULL_SCALE, CCM_CS_FLAG_DUTY_CORR_VALID,
-    CCM_CS_FLAG_MODEL_VALID, CCM_CS_FLAG_SYNC_SAMPLING, CCM_CS_FLAG_VEL_EST_VALID,
-    CCM_CS_FLAG_VEL_SRC_EXT,
+    CcmTelemetry, CCM_CS_DUTY_ARR_FULL_SCALE, CCM_CS_FLAG_DUTY_CORR_VALID, CCM_CS_FLAG_MODEL_VALID,
+    CCM_CS_FLAG_SYNC_SAMPLING, CCM_CS_FLAG_VEL_EST_VALID, CCM_CS_FLAG_VEL_SRC_EXT,
 };
 
 pub struct CurrentControlledMotor<
@@ -227,7 +226,7 @@ impl<
         // response packets, which may cause side effects for the flashing
         // process
         self.process_packets();
-        return res;
+        res
     }
 
     pub async fn init_firmware_image(
@@ -267,7 +266,7 @@ impl<
             self.stm32_uart_interface.leave_reset().await;
         }
 
-        return Ok(());
+        Ok(())
     }
 
     pub async fn init_default_firmware_image(&mut self, force_flash: bool) -> Result<(), ()> {
@@ -281,11 +280,7 @@ impl<
             let res = self.check_device_has_latest_default_image().await;
             match res {
                 Ok(has_latest) => {
-                    if has_latest {
-                        flash = false;
-                    } else {
-                        flash = true;
-                    }
+                    flash = !has_latest;
                 }
                 Err(_) => {
                     flash = true;
@@ -327,7 +322,7 @@ impl<
                 // copy receieved uart bytes into packet
                 let state = &mut mrp as *mut _ as *mut u8;
                 for i in 0..core::mem::size_of::<CcmResponse>() {
-                    *state.offset(i as isize) = buf[i];
+                    *state.add(i) = buf[i];
                 }
 
                 // TODO probably do some checksum stuff eventually
@@ -513,32 +508,32 @@ impl<
     }
 
     pub fn read_current_timestamp_ms(&self) -> u32 {
-        return self.current_timestamp_ms;
+        self.current_timestamp_ms
     }
 
     pub fn read_is_error(&self) -> bool {
-        return self.current_state.master_error() != 0;
+        self.current_state.master_error() != 0
     }
 
     pub fn check_hall_error(&self) -> bool {
-        return self.current_state.hall_power_error() != 0
-            || self.current_state.hall_disconnected_error() != 0;
+        self.current_state.hall_power_error() != 0
+            || self.current_state.hall_disconnected_error() != 0
     }
 
     pub fn read_torque_limited(&self) -> bool {
-        return self.current_state.torque_limited() != 0;
+        self.current_state.torque_limited() != 0
     }
 
     pub fn read_rads(&self) -> f32 {
-        return self.current_state.velocity_telemetry.wheel_vel_rads;
+        self.current_state.velocity_telemetry.wheel_vel_rads
     }
 
     pub fn read_rpm(&self) -> f32 {
-        return self.current_state.velocity_telemetry.wheel_vel_rads * 60.0 / (2.0 * PI);
+        self.current_state.velocity_telemetry.wheel_vel_rads * 60.0 / (2.0 * PI)
     }
 
     pub fn read_vel_setpoint(&self) -> f32 {
-        return self.current_state.velocity_telemetry.vel_setpoint_rads;
+        self.current_state.velocity_telemetry.vel_setpoint_rads
     }
 
     pub fn read_current_estimate_ma(&self) -> u16 {
@@ -547,32 +542,31 @@ impl<
             acc += sample as u32;
         }
 
-        return (acc
-            / self
-                .current_state
-                .current_telemetry
-                .current_samples_ma
-                .len() as u32) as u16;
+        (acc / self
+            .current_state
+            .current_telemetry
+            .current_samples_ma
+            .len() as u32) as u16
     }
 
     pub fn read_current_setpoint_ma(&self) -> i16 {
-        return self.current_state.current_telemetry.current_setpoint_ma;
+        self.current_state.current_telemetry.current_setpoint_ma
     }
 
     pub fn read_vbus_voltage(&self) -> f32 {
-        return self.current_state.current_telemetry.bus_voltage_mv as f32 / 1000.0;
+        self.current_state.current_telemetry.bus_voltage_mv as f32 / 1000.0
     }
 
     pub fn read_vmotor_voltage_mv(&self) -> u16 {
-        return self.current_state.current_telemetry.motor_voltage_cmd_mv;
+        self.current_state.current_telemetry.motor_voltage_cmd_mv
     }
 
     pub fn read_hall_vel_est_drads(&self) -> i16 {
-        return self.current_state.current_telemetry.hall_vel_est_drads;
+        self.current_state.current_telemetry.hall_vel_est_drads
     }
 
     pub fn read_hall_rads(&self) -> f32 {
-        return self.current_state.current_telemetry.hall_vel_est_drads as f32 / 10.0;
+        self.current_state.current_telemetry.hall_vel_est_drads as f32 / 10.0
     }
 
     ////////////////////////////////////
@@ -586,7 +580,7 @@ impl<
     /// RC low pass. Its time average is bus current, `D * I_phase`, not phase
     /// current, because the shunt only conducts during the active vector.
     pub fn read_current_filt_ma(&self) -> u16 {
-        return self.current_sense_state.current_filt_ma;
+        self.current_sense_state.current_filt_ma
     }
 
     /// ADC CH3 / PA3: the same amplifier with no external filter, sampled at
@@ -594,7 +588,7 @@ impl<
     /// `read_cs_sync_sampling_enabled` is true; otherwise the trigger fires in
     /// freewheel and this reads noise around zero.
     pub fn read_current_unfilt_ma(&self) -> u16 {
-        return self.current_sense_state.current_unfilt_ma;
+        self.current_sense_state.current_unfilt_ma
     }
 
     /// Phase 0 estimate: the filtered (bus current) reading with the duty
@@ -602,56 +596,55 @@ impl<
     /// at very low duty the reciprocal carries no information and the filtered
     /// value is passed through unchanged.
     pub fn read_current_duty_corrected_ma(&self) -> u16 {
-        return self.current_sense_state.current_duty_corrected_ma;
+        self.current_sense_state.current_duty_corrected_ma
     }
 
     /// Phase 3 estimate: `(D * V_bus - Ke * w) / R_loop`. Signed, because
     /// plugging the motor yields a negative value.
     pub fn read_current_model_ma(&self) -> i16 {
-        return self.current_sense_state.current_model_ma;
+        self.current_sense_state.current_model_ma
     }
 
     /// Velocity the model observer actually used, deci-rad/s at the motor shaft.
     pub fn read_cs_vel_est_used_drads(&self) -> i16 {
-        return self.current_sense_state.vel_est_used_drads;
+        self.current_sense_state.vel_est_used_drads
     }
 
     /// Mean effective PWM on-time over the telemetry frame, in ARR counts.
     pub fn read_cs_duty_arr(&self) -> u16 {
-        return self.current_sense_state.duty_arr;
+        self.current_sense_state.duty_arr
     }
 
     /// Mean applied duty cycle over the telemetry frame, 0.0 to 1.0.
     pub fn read_cs_duty(&self) -> f32 {
-        return self.current_sense_state.duty_arr as f32
-            / CCM_CS_DUTY_ARR_FULL_SCALE as f32;
+        self.current_sense_state.duty_arr as f32 / CCM_CS_DUTY_ARR_FULL_SCALE as f32
     }
 
     pub fn read_cs_flags(&self) -> u8 {
-        return self.current_sense_state.cs_flags;
+        self.current_sense_state.cs_flags
     }
 
     /// True if the firmware was built with synchronous shunt sampling, in which
     /// case the pre-filter tap is sampled inside the PWM on-window and the
     /// control loop runs on it.
     pub fn read_cs_sync_sampling_enabled(&self) -> bool {
-        return self.read_cs_flags() & CCM_CS_FLAG_SYNC_SAMPLING as u8 != 0;
+        self.read_cs_flags() & CCM_CS_FLAG_SYNC_SAMPLING as u8 != 0
     }
 
     pub fn read_cs_duty_correction_valid(&self) -> bool {
-        return self.read_cs_flags() & CCM_CS_FLAG_DUTY_CORR_VALID as u8 != 0;
+        self.read_cs_flags() & CCM_CS_FLAG_DUTY_CORR_VALID as u8 != 0
     }
 
     /// True if the model observer used the encoder rather than the halls.
     pub fn read_cs_vel_source_is_encoder(&self) -> bool {
-        return self.read_cs_flags() & CCM_CS_FLAG_VEL_SRC_EXT as u8 != 0;
+        self.read_cs_flags() & CCM_CS_FLAG_VEL_SRC_EXT as u8 != 0
     }
 
     pub fn read_cs_vel_est_valid(&self) -> bool {
-        return self.read_cs_flags() & CCM_CS_FLAG_VEL_EST_VALID as u8 != 0;
+        self.read_cs_flags() & CCM_CS_FLAG_VEL_EST_VALID as u8 != 0
     }
 
     pub fn read_cs_model_valid(&self) -> bool {
-        return self.read_cs_flags() & CCM_CS_FLAG_MODEL_VALID as u8 != 0;
+        self.read_cs_flags() & CCM_CS_FLAG_MODEL_VALID as u8 != 0
     }
 }

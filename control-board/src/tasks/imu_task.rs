@@ -100,7 +100,7 @@ pub fn build_imu(
     rxdma: Peri<'static, ImuSpiRxDma>,
     bmi323_nss: Peri<'static, ImuSpiNss0Pin>,
 ) -> Bmi323<'static, 'static> {
-    let imu_buf: &mut [u8; bmi323::SPI_MIN_BUF_LEN] = unsafe { &mut (*(&raw mut IMU_BUFFER_CELL)) };
+    let imu_buf: &mut [u8; bmi323::SPI_MIN_BUF_LEN] = unsafe { &mut IMU_BUFFER_CELL };
     Bmi323::new_from_pins(
         peri,
         sck,
@@ -161,7 +161,8 @@ pub async fn configure_imu(imu: &mut Bmi323<'static, 'static>) -> Result<(), ()>
         defmt::error!("IMU gyro configuration failed");
         return Err(());
     }
-    imu.set_gyro_interrupt_mode(InterruptMode::MappedToInt2).await;
+    imu.set_gyro_interrupt_mode(InterruptMode::MappedToInt2)
+        .await;
 
     // Configure the accel and map its data-ready interrupt to INT1.
     if imu
@@ -178,7 +179,8 @@ pub async fn configure_imu(imu: &mut Bmi323<'static, 'static>) -> Result<(), ()>
         defmt::error!("IMU accel configuration failed");
         return Err(());
     }
-    imu.set_accel_interrupt_mode(InterruptMode::MappedToInt1).await;
+    imu.set_accel_interrupt_mode(InterruptMode::MappedToInt1)
+        .await;
 
     imu.set_int1_pin_config(IntPinLevel::ActiveLow, IntPinDriveMode::PushPull)
         .await;

@@ -48,3 +48,9 @@ impl ActiveBrakeController {
         self.pid.reset();
     }
 }
+
+impl Default for ActiveBrakeController {
+    fn default() -> Self {
+        Self::new()
+    }
+}

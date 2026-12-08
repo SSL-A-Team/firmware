@@ -79,10 +79,10 @@ async fn run_kick(
     //     }
     // }
 
-    'outer: while usr_btn.is_low() {
-        while usr_btn.is_high() {
+    while usr_btn.is_low() {
+        if usr_btn.is_high() {
             defmt::info!("btn pressed! - initiating kick cycle");
-            break 'outer;
+            break;
         }
     }
 

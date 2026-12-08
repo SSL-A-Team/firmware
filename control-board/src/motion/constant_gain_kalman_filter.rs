@@ -34,11 +34,11 @@ impl<
         estimate_cov: &'a SMatrix<f32, NUM_STATES, NUM_STATES>,
     ) -> CgKalmanFilter<'a, NUM_STATES, NUM_CONTROL_INPUTS, NUM_OBSERVATIONS> {
         let mut filter = CgKalmanFilter {
-            state_transition: state_transition,
-            control_input: control_input,
-            observation_model: observation_model,
-            process_cov: process_cov,
-            kalman_gain: kalman_gain,
+            state_transition,
+            control_input,
+            observation_model,
+            process_cov,
+            kalman_gain,
             estimate_cov: SMatrix::<f32, NUM_STATES, NUM_STATES>::zeros(),
             state_estimate: SMatrix::<f32, NUM_STATES, 1>::zeros(),
             pred_state_estimate: SMatrix::<f32, NUM_STATES, 1>::zeros(),

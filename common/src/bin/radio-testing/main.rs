@@ -1,5 +1,8 @@
 use std::{
-    mem::size_of, net::{IpAddr, Ipv4Addr, UdpSocket}, str::FromStr, time::Duration,
+    mem::size_of,
+    net::{IpAddr, Ipv4Addr, UdpSocket},
+    str::FromStr,
+    time::Duration,
 };
 
 use ateam_common_packets::bindings::{

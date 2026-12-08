@@ -116,7 +116,7 @@ async fn high_pri_kick_task(
                 // copy receieved uart bytes into packet
                 let state = &mut kicker_control_packet as *mut _ as *mut u8;
                 for i in 0..core::mem::size_of::<KickerControl>() {
-                    *state.offset(i as isize) = buf[i];
+                    *state.add(i) = buf[i];
                 }
             }
         }

@@ -101,7 +101,7 @@ async fn coms_task_entry(
                 // copy receieved uart bytes into packet
                 let state = &mut command_packet as *mut _ as *mut u8;
                 for i in 0..core::mem::size_of::<PowerCommand>() {
-                    *state.offset(i as isize) = buf[i];
+                    *state.add(i) = buf[i];
                 }
             }
 
@@ -212,8 +212,8 @@ pub async fn start_coms_task(
     spawner.spawn(
         coms_task_entry(
             &COMS_IDLE_BUFFERED_UART,
-            &COMS_IDLE_BUFFERED_UART.get_uart_read_queue(),
-            &COMS_IDLE_BUFFERED_UART.get_uart_write_queue(),
+            COMS_IDLE_BUFFERED_UART.get_uart_read_queue(),
+            COMS_IDLE_BUFFERED_UART.get_uart_write_queue(),
             shared_power_state,
             telemetry_subscriber,
             _audio_publisher,

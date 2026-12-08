@@ -14,6 +14,12 @@ impl HeadingLineManeuver {
     }
 }
 
+impl Default for HeadingLineManeuver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MotionManeuver for HeadingLineManeuver {
     const REQUIRES_VISION: bool = true;
 

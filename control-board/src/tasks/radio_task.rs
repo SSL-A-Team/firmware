@@ -145,13 +145,13 @@ impl<
     ) -> Self {
         RadioTask {
             shared_robot_state: robot_state,
-            command_publisher: command_publisher,
-            telemetry_subscriber: telemetry_subscriber,
+            command_publisher,
+            telemetry_subscriber,
             led_command_pub,
-            radio: radio,
-            radio_ndet_input: radio_ndet_input,
+            radio,
+            radio_ndet_input,
             connection_state: RadioConnectionState::Unconnected,
-            wifi_credentials: wifi_credentials,
+            wifi_credentials,
             last_software_packet: Instant::now(),
             last_basic_telem_tx: Instant::now(),
             last_basic_telemetry: Default::default(),
@@ -314,7 +314,7 @@ impl<
                     }
                 }
                 RadioConnectionState::ConnectedUart => {
-                    let wifi_network_ind = cur_robot_state.hw_wifi_network_index as usize;
+                    let wifi_network_ind = cur_robot_state.hw_wifi_network_index;
                     let wifi_credential = if wifi_network_ind >= self.wifi_credentials.len() {
                         self.wifi_credentials[self.wifi_credentials.len() - 1]
                     } else {
@@ -448,16 +448,16 @@ impl<
             Either::First(res) => match res {
                 Err(e) => {
                     defmt::error!("failed to establish radio UART connection: {}", e);
-                    return Err(());
+                    Err(())
                 }
                 Ok(_) => {
                     defmt::debug!("established radio uart coms");
-                    return Ok(());
+                    Ok(())
                 }
             },
             Either::Second(_) => {
                 defmt::error!("initial radio uart connection timed out");
-                return Err(());
+                Err(())
             }
         }
     }
@@ -485,7 +485,7 @@ impl<
         }
         defmt::info!("Radio Task - multicast discovery open");
 
-        return Ok(());
+        Ok(())
     }
 
     async fn connect_software(&mut self, robot_id: u8, is_blue: bool) -> Result<bool, ()> {
@@ -532,13 +532,13 @@ impl<
                     (end_time - start_time).as_millis()
                 );
 
-                return Ok(true);
+                Ok(true)
             }
             Err(e) => {
                 if e != RobotRadioError::SoftwareHelloResponseTimeout {
                     defmt::warn!("invalid hello response received: {}", e);
                 }
-                return Ok(false);
+                Ok(false)
             }
         }
     }
@@ -644,7 +644,7 @@ impl<
             }
         }
 
-        return Ok(());
+        Ok(())
     }
 }
 

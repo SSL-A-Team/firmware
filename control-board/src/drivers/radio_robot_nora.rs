@@ -1,11 +1,11 @@
+use crate::crc::crc32;
 use ateam_common_packets::bindings::{
     self, BasicControl, BasicTelemetry, CommandCode, ErrorTelemetry, ExtendedTelemetry,
     HelloRequest, HelloResponse, ParameterCommand, RadioData, RadioHeader, RadioPacket,
 };
-use crate::crc::crc32;
 use ateam_common_packets::radio::DataPacket;
 use ateam_lib_stm32::drivers::radio::nora_w36x::{
-    NoraRadioError, NoraW36x, SocketConnection, WifiAuth, DataMode,
+    DataMode, NoraRadioError, NoraW36x, SocketConnection, WifiAuth,
 };
 use ateam_lib_stm32::drivers::radio::w36x::at_protocol::SocketProtocol;
 use ateam_lib_stm32::uart::queue::{IdleBufferedUart, UartReadQueue, UartWriteQueue};
@@ -219,7 +219,12 @@ impl<
         // NORA-W36x does not use EDM mode - it stays in AT command mode.
         // Enable direct binary mode for inline data delivery in +UESODB/+UESODBF events
         // (replaces the 2-step buffered approach of +UESODA then AT+USORB).
-        if self.nora_driver.set_socket_receive_mode(DataMode::DirectBinaryMode).await.is_err() {
+        if self
+            .nora_driver
+            .set_socket_receive_mode(DataMode::DirectBinaryMode)
+            .await
+            .is_err()
+        {
             defmt::debug!("error setting direct binary receive mode");
             return Err(RobotRadioNoraError::ConnectUartBadRadioConfigUpdate);
         }
@@ -381,7 +386,9 @@ impl<
     pub async fn send_data(&self, data: &[u8]) -> Result<(), RobotRadioNoraError> {
         if let Some(socket) = &self.socket {
             if self.fire_and_forget_sends {
-                self.nora_driver.send_data_no_ack(socket.socket_id, data).await?;
+                self.nora_driver
+                    .send_data_no_ack(socket.socket_id, data)
+                    .await?;
             } else {
                 self.nora_driver.send_data(socket.socket_id, data).await?;
             }
@@ -554,9 +561,7 @@ impl<
                 command_code: CommandCode::CC_TELEMETRY,
                 data_length: size_of::<BasicTelemetry>() as u16,
             },
-            data: RadioData {
-                telemetry: telemetry,
-            },
+            data: RadioData { telemetry },
         };
         let packet_bytes = unsafe {
             core::slice::from_raw_parts(
@@ -676,8 +681,7 @@ impl<
                         defmt::warn!("wait_hello: unexpected packet size {}, skipping", data_len);
                         continue;
                     }
-                    let packet =
-                        unsafe { &*(&data_copy as *const _ as *const RadioPacket) };
+                    let packet = unsafe { &*(&data_copy as *const _ as *const RadioPacket) };
                     if packet.header.command_code != CommandCode::CC_HELLO_RESP {
                         defmt::warn!("wait_hello: unexpected command code, skipping");
                         continue;
@@ -737,7 +741,7 @@ impl<
 
             Ok(unsafe { DataPacket::ParameterCommand(packet.data.robot_parameter_command) })
         } else {
-            return Err(RobotRadioNoraError::PacketTypeUnknown);
+            Err(RobotRadioNoraError::PacketTypeUnknown)
         }
     }
 
@@ -751,19 +755,17 @@ impl<
         match res {
             Ok(res) => match res {
                 Some(pkt) => match pkt {
-                    Ok(pkt) => {
-                        return Ok(Some(pkt));
-                    }
+                    Ok(pkt) => Ok(Some(pkt)),
                     Err(e) => {
                         defmt::warn!("radio: undecodable data packet: {:?}", e);
-                        return Err(());
+                        Err(())
                     }
                 },
-                None => return Ok(None),
+                None => Ok(None),
             },
             Err(err_res) => {
                 defmt::warn!("radio: read failed: {:?}", err_res);
-                return Err(());
+                Err(())
             }
         }
     }

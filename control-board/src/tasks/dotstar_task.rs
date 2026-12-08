@@ -221,8 +221,7 @@ pub async fn start_dotstar_task(
     dotstar_mosi_pin: Peri<'static, DotstarSpiMosi>,
     dotstar_tx_dma: Peri<'static, DotstarTxDma>,
 ) {
-    let dotstar_spi_buf: &'static mut Apa102Buf =
-        unsafe { &mut *(&raw mut DOTSTAR_SPI_BUFFER_CELL) };
+    let dotstar_spi_buf: &'static mut Apa102Buf = unsafe { &mut DOTSTAR_SPI_BUFFER_CELL };
     let dotstars = Apa102::<NUM_LEDS>::new_from_pins(
         dotstar_peri,
         dotstar_sck_pin,

@@ -177,7 +177,7 @@ fn wrap_pi(a: f32) -> f32 {
 }
 
 fn phase_duration_ticks(phase_idx: u32) -> u32 {
-    if phase_idx % 2 == 0 {
+    if phase_idx.is_multiple_of(2) {
         EXEC_TICKS
     } else {
         HOLD_TICKS
@@ -496,15 +496,15 @@ async fn main(main_spawner: embassy_executor::Spawner) {
             },
 
             kick_vel: 0.0,
-            dribbler_setpoint: dribbler_setpoint,
+            dribbler_setpoint,
 
             cmd: BodyControlCommand {
                 heading_pivot: HeadingPivotCommand {
                     global_theta: target_theta,
                     max_angular_vel: 20.0,
-                    max_angular_acc: max_angular_acc,
+                    max_angular_acc,
                     orbit_radius,
-                    inset_angle: inset_angle,
+                    inset_angle,
                     ..Default::default()
                 },
             },

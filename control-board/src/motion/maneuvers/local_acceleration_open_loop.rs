@@ -17,6 +17,12 @@ impl LocalAccelerationOpenLoopManeuver {
     }
 }
 
+impl Default for LocalAccelerationOpenLoopManeuver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MotionManeuver for LocalAccelerationOpenLoopManeuver {
     fn entry(&mut self, _cmd: ManeuverCommand, _ctx: &mut ControlContext) {}
 
@@ -38,7 +44,9 @@ impl MotionManeuver for LocalAccelerationOpenLoopManeuver {
             )))
         })?;
 
-        let telem = ManeuverExtendedTelemetry::LocalAccelerationOpenLoop(ExtendedLocalAccelerationTelemetry { cmd_echo: c });
+        let telem = ManeuverExtendedTelemetry::LocalAccelerationOpenLoop(
+            ExtendedLocalAccelerationTelemetry { cmd_echo: c },
+        );
         Ok((setpoints, telem))
     }
 

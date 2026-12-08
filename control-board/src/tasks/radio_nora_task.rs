@@ -153,13 +153,13 @@ impl<
     ) -> Self {
         RadioNoraTask {
             shared_robot_state: robot_state,
-            command_publisher: command_publisher,
-            telemetry_subscriber: telemetry_subscriber,
+            command_publisher,
+            telemetry_subscriber,
             led_command_pub,
-            radio: radio,
-            radio_ndet_input: radio_ndet_input,
+            radio,
+            radio_ndet_input,
             connection_state: RadioConnectionState::Unconnected,
-            wifi_credentials: wifi_credentials,
+            wifi_credentials,
             last_software_packet: Instant::now(),
             last_basic_telemetry: Default::default(),
             seq_number: Default::default(),
@@ -231,8 +231,7 @@ impl<
             tx_ctr &= 0x03;
 
             let loop_start_time = Instant::now();
-            let connected_at_loop_start =
-                self.connection_state == RadioConnectionState::Connected;
+            let connected_at_loop_start = self.connection_state == RadioConnectionState::Connected;
             let loop_invocation_dead_time = loop_start_time - last_loop_term_time;
             if loop_start_time - last_loop_term_time > Duration::from_millis(11) {
                 defmt::warn!("radio loop scheuling lagged. Expected ~10ms between loop invocations, but got {:?}us", loop_invocation_dead_time.as_micros());
@@ -322,7 +321,7 @@ impl<
                     }
                 }
                 RadioConnectionState::ConnectedUart => {
-                    let wifi_network_ind = cur_robot_state.hw_wifi_network_index as usize;
+                    let wifi_network_ind = cur_robot_state.hw_wifi_network_index;
                     let wifi_credential = if wifi_network_ind >= self.wifi_credentials.len() {
                         self.wifi_credentials[self.wifi_credentials.len() - 1]
                     } else {
@@ -378,7 +377,7 @@ impl<
                                 .await;
                         } else {
                             // Software didn't respond to our hello, it may not be started yet.
-    
+
                             self.connection_state = RadioConnectionState::ConnectedNetwork;
                             self.led_command_pub
                                 .publish(ControlBoardLedCommand::Radio(
@@ -387,7 +386,6 @@ impl<
                                 .await;
                         }
                     } else {
-
                         // If network connection failed, go back up to verify UART.
                         self.connection_state = RadioConnectionState::ConnectedPhys;
                         self.led_command_pub
@@ -464,15 +462,15 @@ impl<
             Either::First(res) => {
                 if res.is_err() {
                     defmt::error!("failed to establish radio UART connection.");
-                    return Err(());
+                    Err(())
                 } else {
                     defmt::debug!("established radio uart coms");
-                    return Ok(());
+                    Ok(())
                 }
             }
             Either::Second(_) => {
                 defmt::error!("initial radio uart connection timed out");
-                return Err(());
+                Err(())
             }
         }
     }
@@ -500,7 +498,7 @@ impl<
         }
         defmt::info!("multicast open");
 
-        return Ok(());
+        Ok(())
     }
 
     /// Drop the software session (unicast peer) and reopen the hello socket, keeping
@@ -515,13 +513,21 @@ impl<
         self.radio.discard_pending_rx();
 
         let res = match self.radio.close_peer().await {
-            Ok(()) => self.radio.open_multicast().await.map_err(|e| ("open hello socket", e)),
+            Ok(()) => self
+                .radio
+                .open_multicast()
+                .await
+                .map_err(|e| ("open hello socket", e)),
             Err(e) => Err(("close peer", e)),
         };
         match res {
             Ok(()) => RadioConnectionState::ConnectedNetwork,
             Err((step, e)) => {
-                defmt::warn!("could not reset the software session ({}: {}), reconnecting network", step, e);
+                defmt::warn!(
+                    "could not reset the software session ({}: {}), reconnecting network",
+                    step,
+                    e
+                );
                 let _ = self.radio.disconnect_network().await;
                 RadioConnectionState::ConnectedUart
             }
@@ -579,16 +585,16 @@ impl<
                     (end_time - start_time).as_millis()
                 );
 
-                return Ok(true);
+                Ok(true)
             }
             Err(e) => {
                 defmt::warn!("hello response failed: {}", e);
-                return Ok(false);
+                Ok(false)
             }
         }
     }
 
-    async fn process_packets(&mut self, tx_ctr: i32) -> Result<(), ()> {
+    async fn process_packets(&mut self, _tx_ctr: i32) -> Result<(), ()> {
         // read any packets
         loop {
             if let Ok(pkt) = self.radio.read_packet_nonblocking() {
@@ -655,22 +661,27 @@ impl<
         }
 
         if let Some(control) = extended {
-            if self.radio.send_control_debug_telemetry(control).await.is_err() {
+            if self
+                .radio
+                .send_control_debug_telemetry(control)
+                .await
+                .is_err()
+            {
                 defmt::warn!("RadioNoraTask - failed to send control debug telemetry packet");
             }
         }
 
         // always send the latest telemetry
         // if tx_ctr == 0 {
-            self.last_basic_telemetry.transmission_sequence_number = self.seq_number as u8;
-            self.seq_number = (self.seq_number + 1) & 0x00FF;
+        self.last_basic_telemetry.transmission_sequence_number = self.seq_number as u8;
+        self.seq_number = (self.seq_number + 1) & 0x00FF;
 
-            if let Err(e) = self.radio.send_telemetry(self.last_basic_telemetry).await {
-                defmt::warn!("RadioNoraTask - failed to send basic telem packet {:?}", e);
-            }
+        if let Err(e) = self.radio.send_telemetry(self.last_basic_telemetry).await {
+            defmt::warn!("RadioNoraTask - failed to send basic telem packet {:?}", e);
+        }
         // }
 
-        return Ok(());
+        Ok(())
     }
 }
 

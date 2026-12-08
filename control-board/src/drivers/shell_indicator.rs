@@ -29,18 +29,15 @@ impl<'a> ShellIndicator<'a> {
         bl_pin3: Peri<'static, AnyPin>,
         team_pin4: Option<Peri<'static, AnyPin>>,
     ) -> Self {
-        let team_pin4: Option<Output<'a>> = if let Some(pin4) = team_pin4 {
-            Some(Output::new(pin4, Level::Low, Speed::Low))
-        } else {
-            None
-        };
+        let team_pin4: Option<Output<'a>> =
+            team_pin4.map(|pin4| Output::new(pin4, Level::Low, Speed::Low));
 
         Self {
             fr_pin0: Output::new(fr_pin0, Level::Low, Speed::Low),
             fl_pin1: Output::new(fl_pin1, Level::Low, Speed::Low),
             bl_pin2: Output::new(br_pin2, Level::Low, Speed::Low),
             br_pin3: Output::new(bl_pin3, Level::Low, Speed::Low),
-            team_pin4: team_pin4,
+            team_pin4,
         }
     }
 
