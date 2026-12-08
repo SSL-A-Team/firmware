@@ -54,14 +54,15 @@
 
 // 1 rotation/sec
 #define WHEEL_TURNING_VEL_THRESH_RADS 6.28f
-// 90% of the DF45M024053-A(2) rated continuous current (2.36 A), in mA
+// 90% of the DF45M024053-A(2) rated continuous current (2.36 A), in mA. Not
+// enforced: there is no thermal or stall current limit.
 #define MAX_CURR_WHEEL_NOT_TURNING 2124
 // DF45M024053-A(2) peak current in mA (datasheet 7.0 A)
 #define DF45_PEAK_CURRENT_MA 7000
 // 95% of peak current in mA (the fraction of peak the reference drive design clamps at)
 #define MAX_CURR_WHEEL_TURNING (DF45_PEAK_CURRENT_MA * 95 / 100)
 // Current allowed while the wheel is (nearly) stalled: the same as turning (the
-// reference design has no speed-dependent limit). Bounded by the I2T budget below.
+// reference design has no speed-dependent limit).
 #define MAX_CURR_WHEEL_BOOST MAX_CURR_WHEEL_TURNING
 // Wheel velocity loop defaults (P only). The gain scaled from a reference direct-drive
 // design (1.100 A/(rad/s); 2.78 kg robot, 32 mm wheels, 0.0369 N*m/A motors) by our
@@ -71,12 +72,6 @@
 // plan 1.5).
 #define WHEEL_VEL_KP_MA_PER_RADS 300.0f
 #define WHEEL_VEL_ANTI_JITTER_RADS 1.57f
-// I2T thermal budget above the continuous limit (MAX_CURR_WHEEL_NOT_TURNING), in A^2*s
-// (~1 s at 4 A; ~0.29 s at MAX_CURR_WHEEL_TURNING). Once spent, current is limited to
-// the continuous limit at any speed until it recovers (~2.5 s at zero current).
-// The datasheet gives no peak-current duration or thermal time constant; this is a
-// design choice. Long-term mean I^2 is bounded by the continuous limit regardless.
-#define CURRENT_I2T_BUDGET_A2S 11.3f
 // Allowable control autority by the wheel vel PID as a percentage of the commanded feedforward current
 #define MAX_VEL_CONTROL_AUTH 0.50f 
 
