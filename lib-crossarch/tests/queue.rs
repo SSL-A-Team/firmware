@@ -10,8 +10,8 @@
 //! DEPTH=4, LENGTH=8 for most tests; DEPTH=2 for the minimum-depth test.
 #![feature(sync_unsafe_cell)]
 
-use core::cell::SyncUnsafeCell;
 use ateam_lib_crossarch::queue::{Buffer, Queue};
+use core::cell::SyncUnsafeCell;
 
 static T1_BUFS: [SyncUnsafeCell<Buffer<8>>; 4] =
     [const { SyncUnsafeCell::new(Buffer::<8>::new()) }; 4];
@@ -103,7 +103,10 @@ fn override_no_eviction_cancel_preserves_depth() {
         let buf = T2_Q.try_dequeue().unwrap();
         assert_eq!(buf.data()[0], expected);
     }
-    assert!(!T2_Q.can_dequeue(), "queue should be empty after draining 2 entries");
+    assert!(
+        !T2_Q.can_dequeue(),
+        "queue should be empty after draining 2 entries"
+    );
 }
 
 // -----------------------------------------------------------------------
@@ -121,17 +124,28 @@ fn override_eviction_cancel_restores_depth() {
     let buf = T3_Q.try_enqueue_override().unwrap();
     buf.cancel();
 
-    assert!(T3_Q.is_full(), "queue must still be full after eviction+cancel");
+    assert!(
+        T3_Q.is_full(),
+        "queue must still be full after eviction+cancel"
+    );
 
     // Entries 0-2 are intact; the evicted slot (entry 3) is discarded — its buffer
     // was handed to the DMA engine so the old data cannot be trusted. It comes back
     // as a 0-length entry.
     for expected in 0u8..3 {
         let buf = T3_Q.try_dequeue().unwrap();
-        assert_eq!(buf.data()[0], expected, "entry corrupted after eviction+cancel");
+        assert_eq!(
+            buf.data()[0],
+            expected,
+            "entry corrupted after eviction+cancel"
+        );
     }
     let discarded = T3_Q.try_dequeue().unwrap();
-    assert_eq!(discarded.data().len(), 0, "evicted+cancelled slot must be empty");
+    assert_eq!(
+        discarded.data().len(),
+        0,
+        "evicted+cancelled slot must be empty"
+    );
     assert!(!T3_Q.can_dequeue());
 }
 
@@ -152,7 +166,10 @@ fn override_eviction_commit_replaces_newest() {
         *buf.len() = 1;
     }
 
-    assert!(T4_Q.is_full(), "queue must remain full after committed override");
+    assert!(
+        T4_Q.is_full(),
+        "queue must remain full after committed override"
+    );
 
     let expected = [0u8, 1, 2, 99];
     for &exp in &expected {
@@ -174,7 +191,10 @@ fn repeated_eviction_cancel_depth_stable() {
     }
 
     for _ in 0..8 {
-        assert!(T5_Q.is_full(), "queue must stay full across repeated eviction+cancel cycles");
+        assert!(
+            T5_Q.is_full(),
+            "queue must stay full across repeated eviction+cancel cycles"
+        );
         let buf = T5_Q.try_enqueue_override().unwrap();
         buf.cancel();
     }
@@ -185,10 +205,18 @@ fn repeated_eviction_cancel_depth_stable() {
     // always comes back empty (DMA may have touched it).
     for expected in 0u8..3 {
         let buf = T5_Q.try_dequeue().unwrap();
-        assert_eq!(buf.data()[0], expected, "entry corrupted by repeated eviction+cancel");
+        assert_eq!(
+            buf.data()[0],
+            expected,
+            "entry corrupted by repeated eviction+cancel"
+        );
     }
     let discarded = T5_Q.try_dequeue().unwrap();
-    assert_eq!(discarded.data().len(), 0, "repeatedly evicted+cancelled slot must be empty");
+    assert_eq!(
+        discarded.data().len(),
+        0,
+        "repeatedly evicted+cancelled slot must be empty"
+    );
 }
 
 // -----------------------------------------------------------------------
@@ -253,9 +281,16 @@ fn index_wrap_around() {
     assert!(T7_Q.is_full(), "queue must be full after second fill");
     for expected in 10u8..14 {
         let buf = T7_Q.try_dequeue().unwrap();
-        assert_eq!(buf.data()[0], expected, "second pass dequeue order mismatch (wrap bug)");
+        assert_eq!(
+            buf.data()[0],
+            expected,
+            "second pass dequeue order mismatch (wrap bug)"
+        );
     }
-    assert!(!T7_Q.can_dequeue(), "queue must be empty after second drain");
+    assert!(
+        !T7_Q.can_dequeue(),
+        "queue must be empty after second drain"
+    );
 }
 
 // -----------------------------------------------------------------------
@@ -285,7 +320,10 @@ fn eviction_at_write_index_zero() {
         buf.data()[0] = i;
         *buf.len() = 1;
     }
-    assert!(T8_Q.is_full(), "queue must be full before eviction-at-zero test");
+    assert!(
+        T8_Q.is_full(),
+        "queue must be full before eviction-at-zero test"
+    );
 
     // write_index is 0 here — this hits the special branch
     {
@@ -293,13 +331,20 @@ fn eviction_at_write_index_zero() {
         buf.data()[0] = 99;
         *buf.len() = 1;
     }
-    assert!(T8_Q.is_full(), "queue must remain full after eviction at write_index==0");
+    assert!(
+        T8_Q.is_full(),
+        "queue must remain full after eviction at write_index==0"
+    );
 
     // Entry 13 (the newest, at index DEPTH-1) was evicted and replaced with 99
     let expected = [10u8, 11, 12, 99];
     for &exp in &expected {
         let buf = T8_Q.try_dequeue().unwrap();
-        assert_eq!(buf.data()[0], exp, "wrong entry after eviction at write_index==0");
+        assert_eq!(
+            buf.data()[0],
+            exp,
+            "wrong entry after eviction at write_index==0"
+        );
     }
     assert!(!T8_Q.can_dequeue());
 }
@@ -326,12 +371,18 @@ fn dequeue_cancel_retains_entry() {
         buf.cancel();
     }
 
-    assert!(T9_Q.can_dequeue(), "queue must still have an entry after dequeue cancel");
+    assert!(
+        T9_Q.can_dequeue(),
+        "queue must still have an entry after dequeue cancel"
+    );
 
     // Dequeue again — must see the same entry
     let buf = T9_Q.try_dequeue().unwrap();
     assert_eq!(buf.data()[0], 42, "entry missing after dequeue cancel");
-    assert!(!T9_Q.can_dequeue(), "queue must be empty after consuming the entry");
+    assert!(
+        !T9_Q.can_dequeue(),
+        "queue must be empty after consuming the entry"
+    );
 }
 
 // -----------------------------------------------------------------------
@@ -453,7 +504,11 @@ fn minimum_depth_operations() {
     assert_eq!(b.data()[0], 10);
     drop(b);
     let b = T11_Q.try_dequeue().unwrap();
-    assert_eq!(b.data()[0], 99, "evicted newest slot must be replaced at DEPTH=2");
+    assert_eq!(
+        b.data()[0],
+        99,
+        "evicted newest slot must be replaced at DEPTH=2"
+    );
     drop(b);
     assert!(!T11_Q.can_dequeue());
 }

@@ -10,9 +10,9 @@ use embassy_sync::pubsub::PubSubChannel;
 use defmt_rtt as _;
 
 use ateam_control_board::{
-    create_audio_task, create_control_task, create_dotstar_task, create_imu_task,
-    create_io_task,
-    create_kicker_task, create_power_task, create_radio_nora_task, get_system_config, git_version as gv,
+    create_audio_task, create_control_task, create_dotstar_task, create_imu_task, create_io_task,
+    create_kicker_task, create_power_task, create_radio_nora_task, get_system_config,
+    git_version as gv,
     pins::{
         AccelDataPubSub, CommandsPubSub, GyroDataPubSub, KickerTelemetryPubSub, LedCommandPubSub,
         PowerTelemetryPubSub, TelemetryPubSub,
@@ -134,9 +134,7 @@ async fn main(main_spawner: embassy_executor::Spawner) {
         create_dotstar_task!(main_spawner, led_command_subscriber, p);
         let imu_led_publisher = LED_COMMAND_PUBSUB.publisher().unwrap();
 
-        let mut imu = build_imu(
-            p.SPI1, p.PA5, p.PA7, p.PA6, p.DMA2_CH7, p.DMA2_CH6, p.PA4,
-        );
+        let mut imu = build_imu(p.SPI1, p.PA5, p.PA7, p.PA6, p.DMA2_CH7, p.DMA2_CH6, p.PA4);
         let mut flash = embassy_stm32::flash::Flash::new_blocking(p.FLASH);
 
         run_boot_maintenance(&mut imu, &mut flash, &imu_led_publisher, boot_action).await;

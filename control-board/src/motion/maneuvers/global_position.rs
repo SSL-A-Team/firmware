@@ -26,7 +26,12 @@ impl OrientTargetLag {
 
     fn new(target: f32, heading: f32) -> Self {
         let target = heading + remainderf(target - heading, 2.0 * PI);
-        Self { out: target, last_in: target, last_target: target, heading }
+        Self {
+            out: target,
+            last_in: target,
+            last_target: target,
+            heading,
+        }
     }
 
     /// Filter `target` (any angle) given the estimated `heading`; the output is
@@ -61,6 +66,12 @@ pub struct GlobalPositionManeuver {
 impl GlobalPositionManeuver {
     pub fn new() -> Self {
         Self { orient_lag: None }
+    }
+}
+
+impl Default for GlobalPositionManeuver {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

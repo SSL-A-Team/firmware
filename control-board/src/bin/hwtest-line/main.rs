@@ -122,7 +122,7 @@ const FACE_POINT_Y: f32 = 1.0;
 const NUM_PHASES: u32 = 4;
 
 fn phase_duration_ticks(phase_idx: u32) -> u32 {
-    if phase_idx % 2 == 0 {
+    if phase_idx.is_multiple_of(2) {
         EXEC_TICKS
     } else {
         HOLD_TICKS

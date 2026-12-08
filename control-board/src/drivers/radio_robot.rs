@@ -490,9 +490,7 @@ impl<
                 command_code: CommandCode::CC_TELEMETRY,
                 data_length: size_of::<BasicTelemetry>() as u16,
             },
-            data: RadioData {
-                telemetry: telemetry,
-            },
+            data: RadioData { telemetry },
         };
         let packet_bytes = unsafe {
             core::slice::from_raw_parts(
@@ -651,7 +649,7 @@ impl<
             Ok(unsafe { DataPacket::ParameterCommand(packet.data.robot_parameter_command) })
         } else {
             defmt::error!("unknown packet type: {}", data);
-            return Err(RobotRadioError::PacketTypeUnknown);
+            Err(RobotRadioError::PacketTypeUnknown)
         }
     }
 

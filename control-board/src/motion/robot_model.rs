@@ -48,8 +48,8 @@ impl RobotModel {
         let t_wheel_to_body = ta.try_inverse().unwrap() * t_body_to_wheel.transpose();
 
         RobotModel {
-            t_body_to_wheel: t_body_to_wheel,
-            t_wheel_to_body: t_wheel_to_body,
+            t_body_to_wheel,
+            t_wheel_to_body,
         }
     }
 

@@ -22,7 +22,12 @@ pub struct EncoderModel {
 
 impl EncoderModel {
     pub fn new(dt: f32) -> Self {
-        Self { k: ENC_MODEL_K, t: ENC_MODEL_T, dt, state: [0.0; 2] }
+        Self {
+            k: ENC_MODEL_K,
+            t: ENC_MODEL_T,
+            dt,
+            state: [0.0; 2],
+        }
     }
 
     pub fn reset(&mut self) {

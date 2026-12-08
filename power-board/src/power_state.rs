@@ -181,3 +181,9 @@ impl SharedPowerState {
         guard.coms_established = new_val;
     }
 }
+
+impl Default for SharedPowerState {
+    fn default() -> Self {
+        Self::new()
+    }
+}

@@ -15,6 +15,12 @@ impl LocalAccelerationManeuver {
     }
 }
 
+impl Default for LocalAccelerationManeuver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MotionManeuver for LocalAccelerationManeuver {
     fn entry(&mut self, _cmd: ManeuverCommand, _ctx: &mut ControlContext) {}
 
@@ -36,7 +42,10 @@ impl MotionManeuver for LocalAccelerationManeuver {
             )))
         })?;
 
-        let telem = ManeuverExtendedTelemetry::LocalAcceleration(ExtendedLocalAccelerationTelemetry { cmd_echo: c });
+        let telem =
+            ManeuverExtendedTelemetry::LocalAcceleration(ExtendedLocalAccelerationTelemetry {
+                cmd_echo: c,
+            });
         Ok((setpoints, telem))
     }
 

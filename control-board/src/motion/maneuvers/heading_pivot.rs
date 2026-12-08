@@ -14,6 +14,12 @@ impl HeadingPivotManeuver {
     }
 }
 
+impl Default for HeadingPivotManeuver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MotionManeuver for HeadingPivotManeuver {
     fn entry(&mut self, _cmd: ManeuverCommand, _ctx: &mut ControlContext) {}
 

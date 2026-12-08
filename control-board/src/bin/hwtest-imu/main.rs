@@ -72,9 +72,7 @@ async fn main(main_spawner: embassy_executor::Spawner) {
         create_dotstar_task!(main_spawner, led_command_subscriber, p);
         let imu_led_publisher = LED_COMMAND_PUBSUB.publisher().unwrap();
 
-        let mut imu = build_imu(
-            p.SPI1, p.PA5, p.PA7, p.PA6, p.DMA2_CH7, p.DMA2_CH6, p.PA4,
-        );
+        let mut imu = build_imu(p.SPI1, p.PA5, p.PA7, p.PA6, p.DMA2_CH7, p.DMA2_CH6, p.PA4);
         let mut flash = embassy_stm32::flash::Flash::new_blocking(p.FLASH);
 
         run_boot_maintenance(&mut imu, &mut flash, &imu_led_publisher, boot_action).await;
@@ -189,7 +187,11 @@ async fn validate_imu(
                             gyro_stats.peak_x,
                             gyro_stats.peak_y,
                             gyro_stats.peak_z,
-                            if pass { "PASS (near zero)" } else { "FAIL (bias/motion?)" }
+                            if pass {
+                                "PASS (near zero)"
+                            } else {
+                                "FAIL (bias/motion?)"
+                            }
                         );
                         gyro_stats.reset();
                     }

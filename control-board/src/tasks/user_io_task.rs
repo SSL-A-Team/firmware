@@ -105,6 +105,8 @@ async fn user_io_task_entry(
         let cur_robot_state = robot_state.get_state();
 
         // read switches
+        // read_block takes the pins in either order (inclusive), so 7..4 reads pins 4-7
+        #[allow(clippy::reversed_empty_ranges)]
         let robot_network_index = dip_switch.read_block(7..4);
         let robot_radio_driver_use_flow_control = dip_switch.read_pin(3);
         let send_extended_telem = dip_switch.read_pin(0);

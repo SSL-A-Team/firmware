@@ -3,12 +3,12 @@ use core::mem::MaybeUninit;
 use ateam_common_packets::bindings::{
     CcmCommand,
     CcmCommandType::{CCM_CMD_MOTION, CCM_CMD_PARAMS},
+    CcmCurrentSenseTelemetry,
     CcmMotionControlType::{CCM_MCT_CURRENT, CCM_MCT_MOTOR_OFF, CCM_MCT_VELOCITY_CURRENT},
     CcmParameter::CCM_PARAM_FIRMWARE_IMAGE_HASH,
     CcmParameterDirection::CCM_PARAMDIR_COMMAND,
     CcmParameterOperation::CCM_PARAMOP_READ,
     CcmResponse,
-    CcmCurrentSenseTelemetry,
     CcmResponseType::{CCM_RESP_PARAMS, CCM_RESP_TELEM},
     CcmTelemetry,
     DribblerCommand::{

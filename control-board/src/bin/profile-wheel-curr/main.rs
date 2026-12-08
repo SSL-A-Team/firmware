@@ -90,7 +90,7 @@ async fn main(main_spawner: embassy_executor::Spawner) {
 
     defmt::info!("embassy HAL configured.");
 
-    let robot_state = ROBOT_STATE.take();
+    let _robot_state = ROBOT_STATE.take();
 
     ////////////////////////
     //  setup task pools  //
@@ -216,7 +216,7 @@ async fn main(main_spawner: embassy_executor::Spawner) {
     let mut usb_hw_config = embassy_stm32::usb::Config::default();
     usb_hw_config.vbus_detection = false;
 
-    let ep_out_buffer: &'static mut [u8; 4096] = unsafe { &mut (*(&raw mut EP_OUT_BUFFER_CELL)) };
+    let ep_out_buffer: &'static mut [u8; 4096] = unsafe { &mut EP_OUT_BUFFER_CELL };
 
     // USB Driver::new_hs() call doesn't work.
     let usb_driver = embassy_stm32::usb::Driver::new_fs(
@@ -234,12 +234,11 @@ async fn main(main_spawner: embassy_executor::Spawner) {
     usb_config.product = Some("Control Board");
     usb_config.serial_number = Some("12345678");
 
-    let usb_state: &'static mut State = unsafe { &mut (*(&raw mut USB_STATE_CELL)) };
+    let usb_state: &'static mut State = unsafe { &mut USB_STATE_CELL };
 
-    let config_descriptor: &'static mut [u8; 256] =
-        unsafe { &mut (*(&raw mut CONFIG_DESCRIPTOR_CELL)) };
-    let bos_descriptor: &'static mut [u8; 256] = unsafe { &mut (*(&raw mut BOS_DESCRIPTOR_CELL)) };
-    let control_buf: &'static mut [u8; 4096] = unsafe { &mut (*(&raw mut CONTROL_BUF_CELL)) };
+    let config_descriptor: &'static mut [u8; 256] = unsafe { &mut CONFIG_DESCRIPTOR_CELL };
+    let bos_descriptor: &'static mut [u8; 256] = unsafe { &mut BOS_DESCRIPTOR_CELL };
+    let control_buf: &'static mut [u8; 4096] = unsafe { &mut CONTROL_BUF_CELL };
 
     let mut usb_builder = embassy_usb::Builder::new(
         usb_driver,
@@ -328,8 +327,8 @@ async fn main(main_spawner: embassy_executor::Spawner) {
 
     let mut last_seq_num = 0;
 
-    let mut mv_cmd_counting_up = true;
-    let mut mv_cmd = 0.0;
+    let _mv_cmd_counting_up = true;
+    let _mv_cmd = 0.0;
 
     let mut fl_curr_iir = IirFilter::new(0.01);
     let mut bl_curr_iir = IirFilter::new(0.01);
@@ -346,11 +345,11 @@ async fn main(main_spawner: embassy_executor::Spawner) {
         br_ccm.process_packets();
         fr_ccm.process_packets();
 
-        let v = fl_ccm.read_vbus_voltage();
-        let i_sp = fl_ccm.read_current_setpoint_ma();
-        let i_ref = fl_ccm.read_current_estimate_ma();
-        let w = fl_ccm.read_rads();
-        let Vm = fl_ccm.read_vmotor_voltage_mv();
+        let _v = fl_ccm.read_vbus_voltage();
+        let _i_sp = fl_ccm.read_current_setpoint_ma();
+        let _i_ref = fl_ccm.read_current_estimate_ma();
+        let _w = fl_ccm.read_rads();
+        let _Vm = fl_ccm.read_vmotor_voltage_mv();
 
         let cur_seq_num = fl_ccm.get_latest_state_seqnum();
         if cur_seq_num != last_seq_num {

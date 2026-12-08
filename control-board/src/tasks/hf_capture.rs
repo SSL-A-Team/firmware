@@ -89,7 +89,11 @@ impl HfCapture {
     pub fn on_motors_enabled(&mut self) {
         if matches!(self.state, State::Idle | State::Done) {
             self.state = State::Waiting(0);
-            defmt::info!("HFCAP armed: start in {} ticks, {} samples", START_DELAY_TICKS, CAPTURE_LEN);
+            defmt::info!(
+                "HFCAP armed: start in {} ticks, {} samples",
+                START_DELAY_TICKS,
+                CAPTURE_LEN
+            );
         }
     }
 

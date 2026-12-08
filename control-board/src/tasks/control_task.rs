@@ -20,9 +20,7 @@ use embassy_time::{Duration, Instant, Ticker, Timer};
 
 use crate::{
     include_external_cpp_bin,
-    motion::{
-        active_brake::ActiveBrakeController, body_controller::BodyController,
-    },
+    motion::{active_brake::ActiveBrakeController, body_controller::BodyController},
     motor::CurrentControlledMotor,
     parameter_interface::ParameterInterface,
     pins::*,
@@ -184,10 +182,10 @@ impl<
     ) -> Self {
         ControlTask {
             shared_robot_state: robot_state,
-            command_subscriber: command_subscriber,
-            telemetry_publisher: telemetry_publisher,
-            gyro_subscriber: gyro_subscriber,
-            accel_subscriber: accel_subscriber,
+            command_subscriber,
+            telemetry_publisher,
+            gyro_subscriber,
+            accel_subscriber,
             power_telemetry_subscriber,
             kicker_telemetry_subscriber,
             last_imu_gyro_theta: 0.0,
@@ -219,10 +217,10 @@ impl<
             body_vel_clamp_err_limiter: RateLimiter::new(Duration::from_millis(
                 ERROR_TELEM_RATE_LIMIT_MS,
             )),
-            motor_fl: motor_fl,
-            motor_bl: motor_bl,
-            motor_br: motor_br,
-            motor_fr: motor_fr,
+            motor_fl,
+            motor_bl,
+            motor_br,
+            motor_fr,
             active_brake_controller: ActiveBrakeController::new(),
         }
     }
@@ -264,19 +262,19 @@ impl<
             reserved1: Default::default(),
             _bitfield_align_1: Default::default(),
             _bitfield_1: BasicTelemetry::new_bitfield_1(
-                !self.last_power_telemetry.power_ok() as u32, // power error
-                cur_state.power_inop as u32,                  // power board error
+                (!self.last_power_telemetry.power_ok()), // power error
+                cur_state.power_inop as u32,             // power board error
                 !self.last_power_telemetry.battery_info.battery_ok() as u32, // battery error
                 self.last_power_telemetry.battery_info.battery_low() as u32, // battery low
                 self.last_power_telemetry.battery_info.battery_critical() as u32, // battery crit
-                self.last_power_telemetry.shutdown_requested() as u32, // shutdown pending
-                cur_state.robot_tipped as u32,                // tipped error
+                self.last_power_telemetry.shutdown_requested(), // shutdown pending
+                cur_state.robot_tipped as u32,           // tipped error
                 self.last_kicker_telemetry.error_detected() as u32, // breakbeam error
                 self.last_kicker_telemetry.ball_detected() as u32, // ball detected
-                cur_state.imu_inop as u32,                    // accel 0 error
-                false as u32,                                 // accel 1 error, uninstalled
-                cur_state.imu_inop as u32,                    // gyro 0 error
-                false as u32,                                 // gyro 1 error, uninstalled
+                cur_state.imu_inop as u32,               // accel 0 error
+                false as u32,                            // accel 1 error, uninstalled
+                cur_state.imu_inop as u32,               // gyro 0 error
+                false as u32,                            // gyro 1 error, uninstalled
                 front_left_motor_error,
                 front_left_hall_error,
                 back_left_motor_error,
@@ -403,7 +401,11 @@ impl<
                 p.as_micros() > DEFAULT_CONTROL_DT_US as u64 + LOOP_PERIOD_LAG_MARGIN_US
             }) {
                 if self.sched_lag_err_limiter.is_allowed() {
-                    defmt::warn!("control loop scheduling lagged. Expected {}us loop period, but got {}us", DEFAULT_CONTROL_DT_US, period.as_micros());
+                    defmt::warn!(
+                        "control loop scheduling lagged. Expected {}us loop period, but got {}us",
+                        DEFAULT_CONTROL_DT_US,
+                        period.as_micros()
+                    );
                     self.telemetry_publisher
                         .publish_immediate(TelemetryPacket::ErrorTelemetry(
                             create_error_telemetry_from_string("control loop scheduling lagged"),
@@ -430,9 +432,7 @@ impl<
                 match latest_packet {
                     ateam_common_packets::radio::DataPacket::BasicControl(latest_control) => {
                         if latest_control.reboot_robot() != 0 {
-                            loop {
-                                cortex_m::peripheral::SCB::sys_reset();
-                            }
+                            cortex_m::peripheral::SCB::sys_reset();
                         }
 
                         if latest_control.request_shutdown() != 0 {
@@ -442,7 +442,9 @@ impl<
                         _cmd_mode = latest_control.body_control_mode;
                         _cmd = latest_control.cmd;
                         last_vision_pos_meas = latest_control.vision_position_update.into();
-                        last_vision_t_capture_host_us = (latest_control.vision_capture_us_hi as u64) << 32 | (latest_control.vision_capture_us_lo as u64);
+                        last_vision_t_capture_host_us =
+                            (latest_control.vision_capture_us_hi as u64) << 32
+                                | (latest_control.vision_capture_us_lo as u64);
                         vision_update = latest_control.vision_update() != 0;
 
                         // Wheel torque (current) control is always on; the radio bit
@@ -529,15 +531,13 @@ impl<
                 ticks_since_trace_print >= TRACE_PRINT_INTERVAL_TICKS,
             ) {
                 Ok(vel_clamped) => {
-                    if vel_clamped {
-                        if self.body_vel_clamp_err_limiter.is_allowed() {
-                            defmt::warn!("body velocity clamped");
-                            self.telemetry_publisher.publish_immediate(
-                                TelemetryPacket::ErrorTelemetry(
-                                    create_error_telemetry_from_string("body velocity clamped"),
-                                ),
-                            );
-                        }
+                    if vel_clamped && self.body_vel_clamp_err_limiter.is_allowed() {
+                        defmt::warn!("body velocity clamped");
+                        self.telemetry_publisher.publish_immediate(
+                            TelemetryPacket::ErrorTelemetry(create_error_telemetry_from_string(
+                                "body velocity clamped",
+                            )),
+                        );
                     }
                     if self.vision_gate_err_limiter.is_allowed() {
                         // let msg = match robot_controller.control_context.last_gate_event {
@@ -595,10 +595,9 @@ impl<
                 if in_hard_stop {
                     defmt::info!("control task - motor commands locked out");
                 } else {
-                    defmt::info!(
-                        "control task - motor commands enabled (mode {})",
-                        _cmd_mode as u8
-                    );
+                    {
+                        _cmd_mode
+                    };
                     #[cfg(feature = "hf-capture")]
                     hf_capture.on_motors_enabled();
                 }
@@ -734,28 +733,70 @@ impl<
                 let iff = wheel_ma;
                 let (fa, ff) = (od.ff_accel, od.ff_friction);
                 let vt = od.vel_track;
-                let (mfl, mbl, mbr, mfr) = (&self.motor_fl, &self.motor_bl, &self.motor_br, &self.motor_fr);
+                let (mfl, mbl, mbr, mfr) = (
+                    &self.motor_fl,
+                    &self.motor_bl,
+                    &self.motor_br,
+                    &self.motor_fr,
+                );
                 let ew = libm::remainderf(r[2] - est[(2, 0)], core::f32::consts::TAU);
                 hf_capture.tick(|| {
                     [
                         tick,
-                        q(r[0], 1e3), q(r[1], 1e3), q(r[2], 1e3),
-                        q(r[0] - est[(0, 0)], 1e5), q(r[1] - est[(1, 0)], 1e5), q(ew, 1e5),
-                        q(r[3], 1e3), q(r[4], 1e3), q(r[5], 1e3),
-                        q(ra.x, 1e3), q(ra.y, 1e3), q(ra.z, 1e2),
+                        q(r[0], 1e3),
+                        q(r[1], 1e3),
+                        q(r[2], 1e3),
+                        q(r[0] - est[(0, 0)], 1e5),
+                        q(r[1] - est[(1, 0)], 1e5),
+                        q(ew, 1e5),
+                        q(r[3], 1e3),
+                        q(r[4], 1e3),
+                        q(r[5], 1e3),
+                        q(ra.x, 1e3),
+                        q(ra.y, 1e3),
+                        q(ra.z, 1e2),
                         q(est[(5, 0)], 1e3),
-                        q(tr.scale_xy, 1e4), q(tr.scale_w, 1e4),
-                        q(tr.p_xy_local.x, 1e3), q(tr.p_xy_local.y, 1e3), q(tr.p_w, 1e3), q(tr.rate_fb_w, 1e3),
-                        q(vt.x, 1e3), q(vt.y, 1e3), q(vt.z, 1e3),
-                        q(vu.x, 1e3), q(vu.y, 1e3), q(vu.z, 1e3),
-                        q(au.x, 1e3), q(au.y, 1e3), q(au.z, 1e2),
-                        q(fa.x, 1e3), q(fa.y, 1e3), q(fa.z, 1e2),
-                        q(ff.x, 1e3), q(ff.y, 1e3), q(ff.z, 1e2),
-                        q(wk.x, 100.0), q(wk.y, 100.0), q(wk.z, 100.0), q(wk.w, 100.0),
-                        q(ws.x, 100.0), q(ws.y, 100.0), q(ws.z, 100.0), q(ws.w, 100.0),
-                        q(it.x, 1e3), q(it.y, 1e3), q(it.z, 1e3), q(it.w, 1e3),
-                        iff.x as i16, iff.y as i16, iff.z as i16, iff.w as i16,
-                        q(wm.x, 100.0), q(wm.y, 100.0), q(wm.z, 100.0), q(wm.w, 100.0),
+                        q(tr.scale_xy, 1e4),
+                        q(tr.scale_w, 1e4),
+                        q(tr.p_xy_local.x, 1e3),
+                        q(tr.p_xy_local.y, 1e3),
+                        q(tr.p_w, 1e3),
+                        q(tr.rate_fb_w, 1e3),
+                        q(vt.x, 1e3),
+                        q(vt.y, 1e3),
+                        q(vt.z, 1e3),
+                        q(vu.x, 1e3),
+                        q(vu.y, 1e3),
+                        q(vu.z, 1e3),
+                        q(au.x, 1e3),
+                        q(au.y, 1e3),
+                        q(au.z, 1e2),
+                        q(fa.x, 1e3),
+                        q(fa.y, 1e3),
+                        q(fa.z, 1e2),
+                        q(ff.x, 1e3),
+                        q(ff.y, 1e3),
+                        q(ff.z, 1e2),
+                        q(wk.x, 100.0),
+                        q(wk.y, 100.0),
+                        q(wk.z, 100.0),
+                        q(wk.w, 100.0),
+                        q(ws.x, 100.0),
+                        q(ws.y, 100.0),
+                        q(ws.z, 100.0),
+                        q(ws.w, 100.0),
+                        q(it.x, 1e3),
+                        q(it.y, 1e3),
+                        q(it.z, 1e3),
+                        q(it.w, 1e3),
+                        iff.x as i16,
+                        iff.y as i16,
+                        iff.z as i16,
+                        iff.w as i16,
+                        q(wm.x, 100.0),
+                        q(wm.y, 100.0),
+                        q(wm.z, 100.0),
+                        q(wm.w, 100.0),
                         mfl.read_current_setpoint_ma(),
                         mbl.read_current_setpoint_ma(),
                         mbr.read_current_setpoint_ma(),
@@ -771,7 +812,12 @@ impl<
                 let gyro = self.last_imu_gyro_theta;
                 let state = robot_controller.control_context.state_estimate;
                 let u = robot_controller.body_vel_out;
-                let (mfl, mbl, mbr, mfr) = (&self.motor_fl, &self.motor_bl, &self.motor_br, &self.motor_fr);
+                let (mfl, mbl, mbr, mfr) = (
+                    &self.motor_fl,
+                    &self.motor_bl,
+                    &self.motor_br,
+                    &self.motor_fr,
+                );
                 hf_capture.tick(|| {
                     [
                         tick,
@@ -850,23 +896,21 @@ impl<
             ////////// WARNING LOGGING //////////
             // threshold for logging a warning about control loop execution time
             const LOOP_EXECUTION_TIME_THRESHOLD_US: u64 = 600; // 60% of execution frame
-            if loop_execution_time_us > LOOP_EXECUTION_TIME_THRESHOLD_US {
-                if self.loop_exec_err_limiter.is_allowed() {
-                    defmt::warn!(
+            if loop_execution_time_us > LOOP_EXECUTION_TIME_THRESHOLD_US
+                && self.loop_exec_err_limiter.is_allowed()
+            {
+                defmt::warn!(
                         "control loop trace: motor_pkt_proc: {} us, cmd_pkt_proc: {} us, control_update: {} us, publish: {} us",
                         motor_packet_process_time.as_micros(),
                         command_packet_process_time.as_micros(),
                         control_update_time.as_micros(),
                         channel_update_time.as_micros(),
                     );
-                    defmt::warn!("control loop is taking >{}us: {} us (it may be interrupted by higher priority tasks)", LOOP_EXECUTION_TIME_THRESHOLD_US, loop_execution_time_us);
-                    self.telemetry_publisher
-                        .publish_immediate(TelemetryPacket::ErrorTelemetry(
-                            create_error_telemetry_from_string(
-                                "control loop execution time too high!",
-                            ),
-                        ));
-                }
+                defmt::warn!("control loop is taking >{}us: {} us (it may be interrupted by higher priority tasks)", LOOP_EXECUTION_TIME_THRESHOLD_US, loop_execution_time_us);
+                self.telemetry_publisher
+                    .publish_immediate(TelemetryPacket::ErrorTelemetry(
+                        create_error_telemetry_from_string("control loop execution time too high!"),
+                    ));
             }
             /////////////////////////////////////
 
