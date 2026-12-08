@@ -56,12 +56,31 @@
 #define WHEEL_TURNING_VEL_THRESH_RADS 6.28f
 // 90% of rated continuous current in mA
 #define MAX_CURR_WHEEL_NOT_TURNING 2160
-// 90% of peak current in mA
-#define MAX_CURR_WHEEL_TURNING 6300
+// DF45M024053-A2 peak current in mA
+#define DF45_PEAK_CURRENT_MA 7000
+// 95% of peak current in mA (the fraction of peak the reference drive design clamps at)
+#define MAX_CURR_WHEEL_TURNING (DF45_PEAK_CURRENT_MA * 95 / 100)
+// Current allowed while the wheel is (nearly) stalled: the same as turning (the
+// reference design has no speed-dependent limit). Bounded by the I2T budget below.
+#define MAX_CURR_WHEEL_BOOST MAX_CURR_WHEEL_TURNING
+// Wheel velocity loop defaults (P only). The gain scaled from a reference direct-drive
+// design (1.100 A/(rad/s); 2.78 kg robot, 32 mm wheels, 0.0369 N*m/A motors) by our
+// hardware (2.7 kg, 30 mm wheels, 0.0335 N*m/A), 1.034 A/(rad/s), limit-cycled at the
+// current clamp on robot 2 (on the stand and holding still on the floor), so the loop
+// runs at a lower hand-set gain and a wider anti-jitter band until it is tuned (test
+// plan 1.5).
+#define WHEEL_VEL_KP_MA_PER_RADS 300.0f
+#define WHEEL_VEL_ANTI_JITTER_RADS 1.57f
+// I2T thermal budget above the continuous limit (MAX_CURR_WHEEL_NOT_TURNING), in A^2*s
+// (1 s at 4 A; ~0.29 s at MAX_CURR_WHEEL_TURNING). Once spent, current is limited to
+// the continuous limit at any speed until it recovers (~2.4 s at zero current).
+#define CURRENT_I2T_BUDGET_A2S 11.3f
 // Allowable control autority by the wheel vel PID as a percentage of the commanded feedforward current
 #define MAX_VEL_CONTROL_AUTH 0.50f 
 
 
 #define ENCODER_IIR_TF_MS 190.0f
+// wheel speed low-pass cutoff (1st order); keeps the free-wheel P loop phase margin ~40 deg at kP 100
+#define ENCODER_VEL_LPF_HZ 100.0f
 #define TORQUE_IIR_TF_MS 0.40f
 // #define DC_IIR_TF_MS 0.20f
