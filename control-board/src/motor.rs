@@ -400,6 +400,27 @@ impl<
         }
     }
 
+    /// Write an f32 parameter on the motor controller (fire and forget).
+    pub fn send_param_write_f32(&mut self, parameter: CcmParameter::Type, value: f32) {
+        unsafe {
+            let mut cmd: CcmCommand = { MaybeUninit::zeroed().assume_init() };
+
+            cmd.type_ = CCM_CMD_PARAMS;
+            cmd.crc32 = 0;
+            cmd.data.param.parameter = parameter;
+            cmd.data.param.parameter_operation = CcmParameterOperation::CCM_PARAMOP_WRITE;
+            cmd.data.param.parameter_direction = CcmParameterDirection::CCM_PARAMDIR_COMMAND;
+            cmd.data.param.value.val_f32 = value;
+
+            let struct_bytes = core::slice::from_raw_parts(
+                (&cmd as *const CcmCommand) as *const u8,
+                core::mem::size_of::<CcmCommand>(),
+            );
+
+            self.stm32_uart_interface.send_or_discard_data(struct_bytes);
+        }
+    }
+
     pub fn send_motion_command(&mut self) {
         unsafe {
             let mut cmd: CcmCommand = { MaybeUninit::zeroed().assume_init() };
@@ -410,6 +431,9 @@ impl<
             cmd.data
                 .motion
                 .set_enable_telemetry(self.telemetry_enabled as u32);
+            cmd.data
+                .motion
+                .set_enable_motion(self.motion_enabled as u32);
             cmd.data
                 .motion
                 .set_cs_vel_source_encoder(self.cs_vel_source_encoder as u32);
@@ -486,6 +510,10 @@ impl<
     pub fn check_hall_error(&self) -> bool {
         return self.current_state.hall_power_error() != 0
             || self.current_state.hall_disconnected_error() != 0;
+    }
+
+    pub fn read_torque_limited(&self) -> bool {
+        return self.current_state.torque_limited() != 0;
     }
 
     pub fn read_rads(&self) -> f32 {
