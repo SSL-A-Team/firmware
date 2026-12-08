@@ -61,10 +61,24 @@ typedef struct MotorErrors {
 
 #define NUM_RAW_DC_STEPS (((uint16_t) (F_SYS_CLK_HZ / ((uint32_t) PWM_FREQ_HZ * (PWM_TIM_PRESCALER + 1)))) / 2)
 #define SCALING_FACTOR (MAX_DUTYCYCLE_COMMAND / NUM_RAW_DC_STEPS + 1U)
-#define MAP_MAX_DUTY_TO_ARR_DUTY(dc) (dc / SCALING_FACTOR)
+// dc / SCALING_FACTOR as a Q16 reciprocal multiply. This runs in the current
+// loop interrupt every PWM period, and the M0 has no 32x32->64 multiply, so GCC
+// can't turn a divide by a constant into a multiply: it called __udivsi3.
+// Rounding the reciprocal up makes it exact for every dc in 0..MAX_DUTYCYCLE_COMMAND
+// (checked for the 7 this builds to; recheck if PWM_FREQ_HZ or the duty range
+// changes).
+#define SCALING_FACTOR_RECIP_Q16 ((65536U + SCALING_FACTOR - 1U) / SCALING_FACTOR)
+#define MAP_MAX_DUTY_TO_ARR_DUTY(dc) ((uint16_t) (((uint32_t) (dc) * SCALING_FACTOR_RECIP_Q16) >> 16))
+_Static_assert(SCALING_FACTOR == 7U,
+        "MAP_MAX_DUTY_TO_ARR_DUTY reciprocal was verified exact for SCALING_FACTOR 7 only");
 
 #define ARR_VALUE (NUM_RAW_DC_STEPS)
-#define ARR_REG_VALUE (ARR_VALUE - 1)
+// TIM1 runs center-aligned, period = 2 * ARR clocks, so the register holds
+// ARR_VALUE itself: 600 -> 1200 clocks -> 40.000 kHz at 48 MHz. It held
+// ARR_VALUE - 1 before, which ran the PWM, and every rate derived from the
+// period count (1 ms loop tick, CcmResponse timestamp), 0.167% fast.
+// Duty compares span 0..ARR_VALUE: CCR = 0 is 0%, CCR >= ARR holds OCxREF high.
+#define ARR_REG_VALUE (ARR_VALUE)
 
 ///////////////////////////////////
 //  CURRENT SENSE INSTRUMENTATION //
@@ -120,6 +134,20 @@ void pwm6step_set_output_current_limit(int16_t output_current_limit_ma);
 
 // timekeeping
 bool pwm6step_1ms_flag();
+// count of 1 ms ticks since boot, wrapping; raised together with the 1 ms flag
+uint16_t pwm6step_get_1ms_tick_count();
+// TIM3->CNT (the encoder counter, free running) and the PWM period count, both
+// latched in the current loop interrupt at the most recent 1 ms tick
+void pwm6step_get_tick_latch(uint16_t *enc_cnt, uint32_t *pwm_periods);
+// Compute the current sense estimates (pwm6step_get_current_est_*, duty, flags)
+// from the last completed 1 ms frame. Main loop context; call before reading
+// them. Does nothing if no new frame has completed.
+void pwm6step_update_current_estimates();
+// worst single current loop interrupt, SysTick cycles, since the last call
+uint16_t pwm6step_prof_take_irq_max_cyc();
+// most current loop interrupt time within one 1 ms tick, SysTick cycles,
+// since the last call
+uint16_t pwm6step_prof_take_irq_per_ms_cyc();
 uint32_t pwm6step_get_pwm_period_count();
 
 // hall velocity estimate

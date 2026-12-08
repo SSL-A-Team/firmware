@@ -82,8 +82,9 @@ void uart_initialize() {
     // 9-bits with parity (PCE) insert parity bit at the 9th bit
     // defaults to even parity
     USART1->CR1 |= (USART_CR1_M | USART_CR1_PCE);
-    // Enable transmit and receive functionality.
-    USART1->CR1 |= (USART_CR1_TE | USART_CR1_RE);
+    // Enable transmit only. The receiver is enabled by uart_start_receive(),
+    // so traffic from the peer during the rest of boot is not received.
+    USART1->CR1 |= USART_CR1_TE;
     // we don't need anything here
     USART1->CR2 = 0;
     // enable DMA for transmission and receive
@@ -152,9 +153,25 @@ void uart_initialize() {
     SYSCFG->CFGR1 &= ~(SYSCFG_CFGR1_USART1TX_DMA_RMP);
     SYSCFG->CFGR1 &= ~(SYSCFG_CFGR1_USART1RX_DMA_RMP);
 
-    _uart_start_receive_dma();
-
     init_run = true;
+}
+
+/**
+ * @brief enable the receiver and start receive DMA
+ *
+ * Kept separate from uart_initialize() so an application can start receiving
+ * only once it is ready to service the UART. A wheel motor that enabled
+ * reception at the start of boot while the control board was already
+ * streaming commands came up without ever transmitting telemetry, and stayed
+ * that way through further resets as long as the commands kept coming
+ * (reproduced on hardware with hwtest-motor-flash; deferring reception to just
+ * before the main loop fixed it).
+ */
+void uart_start_receive() {
+    // drop anything latched before reception was intended to start
+    USART1->ICR = USART_ICR_IDLECF | USART_ICR_ORECF | USART_ICR_FECF | USART_ICR_NCF | USART_ICR_PECF;
+    USART1->CR1 |= USART_CR1_RE;
+    _uart_start_receive_dma();
 }
 
 //////////
@@ -263,6 +280,14 @@ void uart_read(void *dest, uint16_t len) {
             uart_logging_status_rx |= UART_LOGGING_UART_RX_BUFFER_EMPTY;
         }
     }
+}
+
+uint16_t uart_read_chunk(void *dest) {
+    uint16_t len = 0;
+    if (!ioq_read(&uart_rx_queue, dest, IOQ_BUF_LENGTH, &len)) {
+        return 0;
+    }
+    return len;
 }
 
 void _uart_start_receive_dma() {

@@ -158,6 +158,11 @@ impl<
 
     /// Get the first 4 bytes of the currently loaded image hash on the device, Run with timeout!
     pub async fn get_current_device_img_hash(&mut self) -> [u8; 4] {
+        // Drop any reply from an earlier check (or an earlier boot of the
+        // device), so only a reply to this request can satisfy the loop.
+        self.process_packets();
+        self.current_params_state = Default::default();
+
         loop {
             self.send_params_command();
 
@@ -232,12 +237,18 @@ impl<
     ) -> Result<(), ()> {
         if flash {
             defmt::info!("Wheel Interface - Flashing firmware image");
-            self.stm32_uart_interface
+            let load_res = self
+                .stm32_uart_interface
                 .load_firmware_image(fw_image_bytes, true)
-                .await?;
+                .await;
+            if load_res.is_err() {
+                defmt::error!("Wheel Interface - Firmware flash failed");
+            }
 
             // Flashing used the bootloader UART config; switch back to application speed
             // while the motor is still held in reset (DMA is idle, safe to reconfigure).
+            // Done on failure too: a failed bootloader sync boots the old application,
+            // which only talks at application speed.
             self.stm32_uart_interface
                 .update_uart_config(2_000_000, Parity::ParityEven)
                 .await;
@@ -246,6 +257,8 @@ impl<
 
             // load firmware image call leaves the part in reset, now that our uart is ready, bring the part out of reset
             self.stm32_uart_interface.leave_reset().await;
+
+            load_res?;
         } else {
             defmt::info!("Wheel Interface - Skipping firmware flash");
             // UART is already at 2MHz from check_device_has_latest_default_image;

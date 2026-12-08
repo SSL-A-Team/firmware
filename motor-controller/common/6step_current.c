@@ -258,7 +258,6 @@ static void apply_voltage(uint16_t voltage_mv);
 static void set_voltage(uint16_t voltage_mv);
 static void set_current(uint16_t current_ma);
 
-static void cs_update_estimates(uint16_t avg_control_tap_ma);
 
 
 /**
@@ -406,8 +405,10 @@ static void pwm6step_setup_commutation_timer() {
     // set the prescaler
     TIM1->PSC = PWM_TIM_PRESCALER;
 
-    // set PWM period relative to the scaled sysclk
-    TIM1->ARR = NUM_RAW_DC_STEPS - 1;
+    // set PWM period relative to the scaled sysclk. Center-aligned: the counter
+    // runs 0 -> ARR -> 0, so the period is 2 * ARR timer clocks (not
+    // 2 * (ARR + 1) as in edge-aligned mode).
+    TIM1->ARR = ARR_REG_VALUE;
 
 #ifdef CS_SYNC_SAMPLING
     // CMS = 0b10 flags capture/compare on up-count only. In CMS = 0b11 the CC4
@@ -490,6 +491,18 @@ static uint32_t logging_2frame_avg_cur = 0;
 static uint16_t adc_callback_ctr = 0;
 
 static volatile bool flag_1ms = false;
+static volatile uint16_t tick_1ms_count = 0;
+
+// TIM3 (encoder counter) and the PWM period count, latched together at each
+// 1 ms tick, so the main loop's speed estimate spans exactly the ticks no matter
+// when in the pass it reads them
+static volatile uint16_t tick_latch_enc_cnt = 0;
+static volatile uint32_t tick_latch_pwm_periods = 0;
+
+// current loop interrupt profiling, SysTick cycles
+static volatile uint16_t prof_irq_max_cyc = 0;
+static volatile uint16_t prof_irq_per_ms_max_cyc = 0;
+static uint32_t prof_irq_this_ms_cyc = 0;
 
 /**
  * @brief recompute the concurrent phase current estimates for a telemetry frame
@@ -501,25 +514,69 @@ static volatile bool flag_1ms = false;
  * @param avg_control_tap_ma frame-averaged reading from the tap the control
  *                           loop runs on, in mA
  */
-static void cs_update_estimates(uint16_t avg_control_tap_ma) {
+// One frame's accumulators, handed from the current loop interrupt to the
+// main loop at each 1 ms tick. The interrupt only copies them; the divides
+// happen in pwm6step_update_current_estimates(). Doing them in the interrupt
+// (plus the hall speed divide) stretched the tick's interrupt past a whole
+// 25 us PWM period.
+typedef struct CsFrameSnapshot {
+    uint32_t alt_tap_accu;
+    uint32_t alt_tap_samples;
+    uint32_t duty_arr_accu;
+    uint32_t duty_arr_samples;
+    uint16_t avg_control_tap_ma;
+} CsFrameSnapshot_t;
+
+static volatile CsFrameSnapshot_t cs_frame_snapshot;
+static volatile bool cs_frame_snapshot_ready = false;
+
+// interrupt context, at the 1 ms tick
+static void cs_snapshot_frame(uint16_t avg_control_tap_ma) {
+    cs_frame_snapshot.alt_tap_accu = cs_alt_tap_accu;
+    cs_frame_snapshot.alt_tap_samples = cs_alt_tap_samples;
+    cs_frame_snapshot.duty_arr_accu = cs_duty_arr_accu;
+    cs_frame_snapshot.duty_arr_samples = cs_duty_arr_samples;
+    cs_frame_snapshot.avg_control_tap_ma = avg_control_tap_ma;
+    cs_frame_snapshot_ready = true;
+
+    cs_alt_tap_accu = 0;
+    cs_alt_tap_samples = 0;
+    cs_duty_arr_accu = 0;
+    cs_duty_arr_samples = 0;
+}
+
+void pwm6step_update_current_estimates() {
+    if (!cs_frame_snapshot_ready) {
+        return;
+    }
+
+    // take the snapshot whole: the next tick may replace it
+    __disable_irq();
+    CsFrameSnapshot_t snap = {
+        .alt_tap_accu = cs_frame_snapshot.alt_tap_accu,
+        .alt_tap_samples = cs_frame_snapshot.alt_tap_samples,
+        .duty_arr_accu = cs_frame_snapshot.duty_arr_accu,
+        .duty_arr_samples = cs_frame_snapshot.duty_arr_samples,
+        .avg_control_tap_ma = cs_frame_snapshot.avg_control_tap_ma,
+    };
+    cs_frame_snapshot_ready = false;
+    __enable_irq();
+
+    uint16_t avg_control_tap_ma = snap.avg_control_tap_ma;
     uint8_t flags = 0;
 
     uint16_t avg_alt_tap_ma = 0;
-    if (cs_alt_tap_samples > 0) {
-        avg_alt_tap_ma = (uint16_t) (cs_alt_tap_accu / cs_alt_tap_samples);
+    if (snap.alt_tap_samples > 0) {
+        avg_alt_tap_ma = (uint16_t) (snap.alt_tap_accu / snap.alt_tap_samples);
     }
-    cs_alt_tap_accu = 0;
-    cs_alt_tap_samples = 0;
 
     // Mean effective on-time over the frame. The current estimate is an average
     // over the frame, so the duty it gets divided by has to be an average over
     // the same window, not whatever duty happens to be commanded at frame close.
     uint16_t mean_d_arr = 0;
-    if (cs_duty_arr_samples > 0) {
-        mean_d_arr = (uint16_t) (cs_duty_arr_accu / cs_duty_arr_samples);
+    if (snap.duty_arr_samples > 0) {
+        mean_d_arr = (uint16_t) (snap.duty_arr_accu / snap.duty_arr_samples);
     }
-    cs_duty_arr_accu = 0;
-    cs_duty_arr_samples = 0;
 
 #ifdef CS_SYNC_SAMPLING
     // the control loop runs on the pre-filter tap
@@ -624,6 +681,8 @@ static void cs_update_estimates(uint16_t avg_control_tap_ma) {
  */
 // void ADC1_IRQHandler() {
 void DMA1_Channel1_IRQHandler() {
+    const uint32_t prof_irq_start = time_cyc_now();
+
     // clear DMA interrupt flags
     DMA1->IFCR = DMA_IFCR_CGIF1;
 
@@ -731,21 +790,43 @@ void DMA1_Channel1_IRQHandler() {
 #endif
     cs_alt_tap_samples++;
 
+    // Refresh the duty-per-mV reciprocal once per ms, half way through the ms
+    // rather than at the tick: the tick's interrupt already carries the frame
+    // bookkeeping and is the longest one, and this is a software divide.
+    if (adc_callback_ctr == (PWM_FREQ_HZ / 1000) / 2 && measured_vbus_voltage > 0) {
+        duty_per_mv_s0f16 = ((uint32_t) MAX_DUTYCYCLE_COMMAND << 16) / (uint32_t) measured_vbus_voltage;
+    }
+
     pwm_period_count++;
     adc_callback_ctr++;
     if (adc_callback_ctr == PWM_FREQ_HZ / 1000) {
+        tick_latch_enc_cnt = (uint16_t) TIM3->CNT;
+        tick_latch_pwm_periods = pwm_period_count;
         flag_1ms = true;
+        tick_1ms_count++;
 
-        cs_update_estimates((uint16_t) avg_current);
-        if (measured_vbus_voltage > 0) {
-            duty_per_mv_s0f16 = ((uint32_t) MAX_DUTYCYCLE_COMMAND << 16) / (uint32_t) measured_vbus_voltage;
+        uint16_t prof_ms_cyc = time_cyc_sat_u16(prof_irq_this_ms_cyc);
+        if (prof_ms_cyc > prof_irq_per_ms_max_cyc) {
+            prof_irq_per_ms_max_cyc = prof_ms_cyc;
         }
+        prof_irq_this_ms_cyc = 0;
+
+        cs_snapshot_frame((uint16_t) avg_current);
 
         adc_callback_ctr = 0;
         double_buffer_ind = (double_buffer_ind + 1) & 0x1;
     }
 
     trigger_commutation();
+
+    // profiling: this interrupt's duration, and its total over the 1 ms tick.
+    // The tick boundary above closes the previous ms before this sample is
+    // added, so each ms total covers PWM_FREQ_HZ / 1000 interrupts.
+    uint16_t prof_irq_cyc = time_cyc_sat_u16(time_cyc_since(prof_irq_start));
+    if (prof_irq_cyc > prof_irq_max_cyc) {
+        prof_irq_max_cyc = prof_irq_cyc;
+    }
+    prof_irq_this_ms_cyc += prof_irq_cyc;
 }
 
 /**
@@ -796,8 +877,13 @@ static void perform_commutation_cycle() {
  * 
  * @return uint8_t 
  */
+// hall state straight from the pins, no error accounting
+static uint8_t read_hall_raw() {
+    return (uint8_t) (GPIOA->IDR & (GPIO_IDR_2 | GPIO_IDR_1 | GPIO_IDR_0));
+}
+
 static uint8_t read_hall() {
-    uint8_t hall_value = (GPIOA->IDR & (GPIO_IDR_2 | GPIO_IDR_1 | GPIO_IDR_0));
+    uint8_t hall_value = read_hall_raw();
     
     // check if hall sensor is floating/disconnected, all lines will be 1, 3b'111 = 7
     if (hall_value == 0x7) {
@@ -1013,16 +1099,32 @@ static void set_duty_cycle(uint16_t duty_cycle) {
  * The hall ISR also commutes, so do this with interrupts off.
  */
 static void refresh_commutation_if_needed(bool was_enabled, MotorDirection_t prev_direction) {
-    if (!motor_output_enabled) {
+    // Rewrite the phase pattern whenever the output turns on or off, or the
+    // direction changes while on; otherwise it would only change at the next
+    // hall edge:
+    //  - on, or direction change: a stalled rotor gets no hall edge, so it kept
+    //    the old direction's pattern and was driven the wrong way (3ea07ff1).
+    //  - off: the last drive pattern at zero duty has two low sides on, a
+    //    shorted winding, so a stopped wheel braked until pushed one hall step.
+    //    set_commutation_for_hall() picks coast while the output is disabled.
+    bool enable_changed = (was_enabled != motor_output_enabled);
+    bool direction_changed = motor_output_enabled && (commanded_motor_direction != prev_direction);
+    if (!enable_changed && !direction_changed) {
         return;
     }
 
-    if (!was_enabled || commanded_motor_direction != prev_direction) {
-        __disable_irq();
-        perform_commutation_cycle();
-        trigger_commutation();
-        __enable_irq();
+    // Only the pattern: perform_commutation_cycle() also runs the hall error
+    // filters and the transition check, and running those every time the
+    // command chattered around zero bled down the transition error count and
+    // over-sampled the hall fault filters. The hall interrupt keeps owning them.
+    __disable_irq();
+    if (motor_errors.hall_power || motor_errors.hall_disconnected) {
+        set_commutation_estop();
+    } else {
+        set_commutation_for_hall(read_hall_raw(), false);
     }
+    trigger_commutation();
+    __enable_irq();
 }
 
 void pwm6step_set_duty_cycle(int16_t duty_cycle) {
@@ -1045,13 +1147,18 @@ void pwm6step_set_duty_cycle(int16_t duty_cycle) {
 }
 
 void pwm6step_set_duty_cycle_f(float duty_cycle_pct) {
-    if (duty_cycle_pct < 0) {
-        pwm6step_set_direction(COUNTER_CLOCKWISE);
-    } else {
-        pwm6step_set_direction(CLOCKWISE);
+    // Keep the sign: this used to cast to uint16_t, which for a negative value
+    // is undefined (ARM soft-float gives 0), so negative duty did nothing. It
+    // also set the direction itself first, which hid the direction change from
+    // pwm6step_set_duty_cycle()'s commutation refresh.
+    float duty = duty_cycle_pct * (float) MAX_DUTYCYCLE_COMMAND;
+    if (duty > (float) MAX_DUTYCYCLE_COMMAND) {
+        duty = (float) MAX_DUTYCYCLE_COMMAND;
+    } else if (duty < -(float) MAX_DUTYCYCLE_COMMAND) {
+        duty = -(float) MAX_DUTYCYCLE_COMMAND;
     }
 
-    pwm6step_set_duty_cycle((uint16_t) (duty_cycle_pct * (float) MAX_DUTYCYCLE_COMMAND));
+    pwm6step_set_duty_cycle((int16_t) duty);
 }
 
 static void apply_voltage(uint16_t voltage_mv) {
@@ -1118,6 +1225,33 @@ uint32_t pwm6step_get_pwm_period_count() {
     return pwm_period_count;
 }
 
+void pwm6step_get_tick_latch(uint16_t *enc_cnt, uint32_t *pwm_periods) {
+    __disable_irq();
+    *enc_cnt = tick_latch_enc_cnt;
+    *pwm_periods = tick_latch_pwm_periods;
+    __enable_irq();
+}
+
+uint16_t pwm6step_get_1ms_tick_count() {
+    return tick_1ms_count;
+}
+
+uint16_t pwm6step_prof_take_irq_max_cyc() {
+    __disable_irq();
+    uint16_t v = prof_irq_max_cyc;
+    prof_irq_max_cyc = 0;
+    __enable_irq();
+    return v;
+}
+
+uint16_t pwm6step_prof_take_irq_per_ms_cyc() {
+    __disable_irq();
+    uint16_t v = prof_irq_per_ms_max_cyc;
+    prof_irq_per_ms_max_cyc = 0;
+    __enable_irq();
+    return v;
+}
+
 bool pwm6step_1ms_flag() {
     if (flag_1ms) {
         flag_1ms = false;
@@ -1136,13 +1270,22 @@ bool pwm6step_hall_rps_estimate_valid() {
     return TIM2->CNT < (F_SYS_CLK_HZ / 10);
 }
 
+// drad/s = HALL_DRADS_TICKS_NUMERATOR / (TIM2 ticks between hall edges)
+#define HALL_DRADS_TICKS_NUMERATOR ((uint32_t) (((uint64_t) F_SYS_CLK_HZ * 63ULL) / (6ULL * MOTOR_POLE_PAIRS)))
+_Static_assert(((uint64_t) F_SYS_CLK_HZ * 63ULL) / (6ULL * MOTOR_POLE_PAIRS) <= UINT32_MAX,
+        "hall speed numerator must fit 32 bits");
+
 int16_t pwm6step_hall_get_rps_estimate() {
     if (!pwm6step_hall_rps_estimate_valid()) return 0;
     uint32_t ticks = hall_last_transition_ticks;
     if (ticks == 0) return 0;
     // 6 transitions/electrical rev, MOTOR_POLE_PAIRS elec-revs/mech-rev, 10*2pi drad/rev.
-    // 63 = round(10 * 2 * pi); uint64 intermediate prevents overflow.
-    int32_t drads = (int32_t)((uint64_t)F_SYS_CLK_HZ * 63ULL / (6ULL * MOTOR_POLE_PAIRS * (uint64_t)ticks));
+    // 63 = round(10 * 2 * pi). The constant part is folded at compile time so
+    // this is a 32 bit divide: the 64 bit divide it replaced is a ~30 us
+    // software routine on the M0, and this runs inside the current loop
+    // interrupt (cs_update_estimates) whenever the rotor is turning, which
+    // stretched that interrupt past a whole 25 us PWM period.
+    int32_t drads = (int32_t) (HALL_DRADS_TICKS_NUMERATOR / ticks);
     if (hall_detected_direction == COUNTER_CLOCKWISE) drads = -drads;
     if (INVERT_MOTOR_DIRECTION) drads = -drads;
     if (drads >  INT16_MAX) drads = INT16_MAX;
