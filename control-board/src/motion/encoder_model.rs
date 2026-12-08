@@ -4,7 +4,6 @@
 //! model one control step ahead, and the model is then stepped with the
 //! compensated command.
 
-use crate::motion::params::controller_params::{ENC_MODEL_K, ENC_MODEL_T};
 use ateam_controls::Vector2f;
 use libm::fabsf;
 
@@ -21,10 +20,11 @@ pub struct EncoderModel {
 }
 
 impl EncoderModel {
-    pub fn new(dt: f32) -> Self {
+    /// `k` gain and `t` time constant per unit speed (s / (m/s)), per local axis [x, y].
+    pub fn new(dt: f32, k: [f32; 2], t: [f32; 2]) -> Self {
         Self {
-            k: ENC_MODEL_K,
-            t: ENC_MODEL_T,
+            k,
+            t,
             dt,
             state: [0.0; 2],
         }

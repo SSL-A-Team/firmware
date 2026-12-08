@@ -3,10 +3,6 @@ use crate::motion::control_context::{
 };
 use crate::motion::encoder_model::EncoderModel;
 use crate::motion::maneuvers::{requires_vision, ManeuverManager};
-use crate::motion::params::controller_params::{
-    BODY_VEL_CLAMP_ANGULAR, BODY_VEL_CLAMP_LINEAR, STOP_STATE_LINEAR_SPEED_LIMIT,
-    WHEEL_CURRENT_SLOPE_LIMIT_A_PER_S,
-};
 use crate::parameter_interface::ParameterInterface;
 use ateam_common_packets::bindings::BodyControlMode::{BCM_ESTOP_BRAKE, BCM_OFF};
 use ateam_common_packets::bindings::{
@@ -61,8 +57,14 @@ pub struct BodyController {
 
 impl BodyController {
     pub fn new(dt: f32) -> BodyController {
+        let control_context = ControlContext::new(dt);
+        let enc_model = EncoderModel::new(
+            dt,
+            control_context.params.enc_model_k,
+            control_context.params.enc_model_t,
+        );
         BodyController {
-            control_context: ControlContext::new(dt),
+            control_context,
             maneuver_manager: ManeuverManager::new(),
             vision_hold: false,
             body_vel_out: Vector3f::default(),
@@ -70,7 +72,7 @@ impl BodyController {
             wheel_vel_out: Vector4f::default(),
             wheel_torque_out: Vector4f::default(),
             wheel_current_out: Vector4f::default(),
-            enc_model: EncoderModel::new(dt),
+            enc_model,
             output_debug: OutputDebug::default(),
             telemetry: Default::default(),
             debug_telemetry: Default::default(),
@@ -172,6 +174,8 @@ impl BodyController {
         self.control_context
             .update_tracking_divergence_recovery(wheel_vel_meas);
 
+        let params = self.control_context.params;
+
         // Setpoints are in the local frame at the estimated heading.
         let mut vel = setpoints.body_vel;
         let mut accel = setpoints.body_accel;
@@ -181,14 +185,14 @@ impl BodyController {
         // SSL stop state: limit the linear speed of the output (feedback included).
         if last_command.game_state_in_stop() != 0 {
             let linear_speed = hypotf(vel.x, vel.y);
-            if linear_speed > STOP_STATE_LINEAR_SPEED_LIMIT {
-                let scale = STOP_STATE_LINEAR_SPEED_LIMIT / linear_speed;
+            if linear_speed > params.stop_state_linear_speed_limit {
+                let scale = params.stop_state_linear_speed_limit / linear_speed;
                 vel.x *= scale;
                 vel.y *= scale;
             }
             let ref_speed = hypotf(vel_ref.x, vel_ref.y);
-            if ref_speed > STOP_STATE_LINEAR_SPEED_LIMIT {
-                let scale = STOP_STATE_LINEAR_SPEED_LIMIT / ref_speed;
+            if ref_speed > params.stop_state_linear_speed_limit {
+                let scale = params.stop_state_linear_speed_limit / ref_speed;
                 vel_ref.x *= scale;
                 vel_ref.y *= scale;
             }
@@ -206,9 +210,14 @@ impl BodyController {
 
         // Clamp body-level velocity before converting to wheel velocity setpoints.
         let vel_clamped_out = Vector3f::new(
-            vel.x.clamp(-BODY_VEL_CLAMP_LINEAR, BODY_VEL_CLAMP_LINEAR),
-            vel.y.clamp(-BODY_VEL_CLAMP_LINEAR, BODY_VEL_CLAMP_LINEAR),
-            vel.z.clamp(-BODY_VEL_CLAMP_ANGULAR, BODY_VEL_CLAMP_ANGULAR),
+            vel.x
+                .clamp(-params.body_vel_clamp_linear, params.body_vel_clamp_linear),
+            vel.y
+                .clamp(-params.body_vel_clamp_linear, params.body_vel_clamp_linear),
+            vel.z.clamp(
+                -params.body_vel_clamp_angular,
+                params.body_vel_clamp_angular,
+            ),
         );
         let vel_clamped = vel_clamped_out != vel;
         let vel = vel_clamped_out;
@@ -232,13 +241,14 @@ impl BodyController {
         let vel_ref = Vector3f::new(
             vel_ref
                 .x
-                .clamp(-BODY_VEL_CLAMP_LINEAR, BODY_VEL_CLAMP_LINEAR),
+                .clamp(-params.body_vel_clamp_linear, params.body_vel_clamp_linear),
             vel_ref
                 .y
-                .clamp(-BODY_VEL_CLAMP_LINEAR, BODY_VEL_CLAMP_LINEAR),
-            vel_ref
-                .z
-                .clamp(-BODY_VEL_CLAMP_ANGULAR, BODY_VEL_CLAMP_ANGULAR),
+                .clamp(-params.body_vel_clamp_linear, params.body_vel_clamp_linear),
+            vel_ref.z.clamp(
+                -params.body_vel_clamp_angular,
+                params.body_vel_clamp_angular,
+            ),
         );
         let ff_friction_part = if ctx.bypassed(stage_bypass::FRICTION_FF) {
             Vector3f::zeros()
@@ -268,7 +278,7 @@ impl BodyController {
         let max_step = if ctx.bypassed(stage_bypass::SLOPE_LIMIT) {
             f32::INFINITY
         } else {
-            WHEEL_CURRENT_SLOPE_LIMIT_A_PER_S * dt
+            params.wheel_current_slope_limit_a_per_s * dt
         };
         for i in 0..4 {
             let step = (target_currents[i] - self.wheel_current_out[i]).clamp(-max_step, max_step);
@@ -420,7 +430,17 @@ impl ParameterInterface for BodyController {
                 return Err(reply);
             }
             self.control_context.write_param(param_cmd);
+            let params = self.control_context.params;
+            self.enc_model = EncoderModel::new(
+                self.control_context.dt,
+                params.enc_model_k,
+                params.enc_model_t,
+            );
             self.reset();
+            // reply with the values in effect (an invalid write leaves them unchanged)
+            reply.data_format = fmt;
+            self.control_context
+                .read_param(param_cmd.parameter_name, &mut reply);
         }
 
         reply.command_code = PCC_ACK;

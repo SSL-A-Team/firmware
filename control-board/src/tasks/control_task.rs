@@ -25,6 +25,7 @@ use crate::{
     parameter_interface::ParameterInterface,
     pins::*,
     robot_state::{RobotState, SharedRobotState},
+    tasks::imu_task,
     SystemIrqs, DEBUG_MOTOR_UART_QUEUES,
 };
 
@@ -59,7 +60,6 @@ const CONTROL_FREQ: f32 = 1.0 / (DEFAULT_CONTROL_DT_US as f32 * 1e-6); // Hz
 const BASIC_TELEM_FREQ: f32 = 100.0; // Hz, send basic telemetry at this frequency
 const EXTENDED_TELEM_FREQ: f32 = 100.0; // Hz, send extended telemetry at this frequency, or immediately when a vision update is received
 const TRACE_PRINT_FREQ: f32 = 10.0; // Hz, print trace info at this frequency
-const TIME_WITHOUT_PACKET_STOP: f32 = 0.5; // seconds, time without receiving a control packet before locking out motor commands
 
 // rate limit for error telemetry — prevents 1kHz error flood from starving radio
 // value is a diagnostic choice: UART at 5.25 Mbaud has negligible bandwidth constraint
@@ -67,7 +67,6 @@ const ERROR_TELEM_RATE_LIMIT_MS: u64 = 50;
 const BASIC_TELEM_INTERVAL_TICKS: usize = (1.0 / BASIC_TELEM_FREQ * CONTROL_FREQ) as usize; // number of control loop ticks between basic telemetry sends
 const EXTENDED_TELEM_INTERVAL_TICKS: usize = (1.0 / EXTENDED_TELEM_FREQ * CONTROL_FREQ) as usize; // number of control loop ticks between extended telemetry sends
 const TRACE_PRINT_INTERVAL_TICKS: usize = (1.0 / TRACE_PRINT_FREQ * CONTROL_FREQ) as usize; // number of control loop ticks between trace prints
-const TICKS_WITHOUT_PACKET_STOP: usize = (TIME_WITHOUT_PACKET_STOP * CONTROL_FREQ) as usize; // number of control loop ticks without receiving a control packet before locking out motor commands
 
 #[macro_export]
 macro_rules! create_control_task {
@@ -221,7 +220,7 @@ impl<
             motor_bl,
             motor_br,
             motor_fr,
-            active_brake_controller: ActiveBrakeController::new(),
+            active_brake_controller: ActiveBrakeController::default(),
         }
     }
 
@@ -470,6 +469,16 @@ impl<
                     }
                     ateam_common_packets::radio::DataPacket::ParameterCommand(latest_param_cmd) => {
                         let param_cmd_resp = robot_controller.apply_command(&latest_param_cmd);
+                        if param_cmd_resp.is_ok() {
+                            // parameters used outside the body controller
+                            let params = robot_controller.control_context.params;
+                            self.active_brake_controller = ActiveBrakeController::new(
+                                params.brake_kp,
+                                params.brake_anti_jitter_rads,
+                                params.brake_max_current_a,
+                            );
+                            imu_task::set_accel_filter_cutoff_hz(params.imu_accel_lpf_cutoff_hz);
+                        }
 
                         if let Ok(resp) = param_cmd_resp {
                             defmt::info!("sending successful parameter update command response");
@@ -581,7 +590,9 @@ impl<
             vision_update = false; // reset vision update flag after use
 
             let in_hard_stop = self.stop_wheels()
-                || ticks_since_control_packet >= TICKS_WITHOUT_PACKET_STOP
+                || ticks_since_control_packet
+                    >= (robot_controller.control_context.params.command_timeout_s * CONTROL_FREQ)
+                        as usize
                 || _cmd_mode == BodyControlMode::BCM_OFF;
 
             let in_active_brake = !in_hard_stop
