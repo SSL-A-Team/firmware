@@ -19,16 +19,18 @@ pub struct ActiveBrakeController {
 }
 
 impl ActiveBrakeController {
-    pub fn new() -> Self {
+    /// `kp` braking current per wheel speed (A/(rad/s)), `anti_jitter_rads` speed below
+    /// which the output scales to zero, `max_current_a` per-wheel current clamp.
+    pub fn new(kp: f32, anti_jitter_rads: f32, max_current_a: f32) -> Self {
         // Gain rows: [Kp, Ki, Kd, Ki_err_min, Ki_err_max]
         let gains = SMatrix::<f32, 4, 5>::from_row_slice(&[
-            BRAKE_KP, 0.0, 0.0, 0.0, 0.0, BRAKE_KP, 0.0, 0.0, 0.0, 0.0, BRAKE_KP, 0.0, 0.0, 0.0,
-            0.0, BRAKE_KP, 0.0, 0.0, 0.0, 0.0,
+            kp, 0.0, 0.0, 0.0, 0.0, kp, 0.0, 0.0, 0.0, 0.0, kp, 0.0, 0.0, 0.0, 0.0, kp, 0.0, 0.0,
+            0.0, 0.0,
         ]);
-        let anti_jitter = Some(Vector4f::from_element(BRAKE_ANTI_JITTER_RADS));
+        let anti_jitter = Some(Vector4f::from_element(anti_jitter_rads));
         let limits = Some((
-            Vector4f::from_element(-BRAKE_MAX_CURRENT_A),
-            Vector4f::from_element(BRAKE_MAX_CURRENT_A),
+            Vector4f::from_element(-max_current_a),
+            Vector4f::from_element(max_current_a),
         ));
         let mut pid = PidController::from_gains_matrix_with_anti_jitter(&gains, anti_jitter);
         pid.set_output_limits(limits);
@@ -51,6 +53,6 @@ impl ActiveBrakeController {
 
 impl Default for ActiveBrakeController {
     fn default() -> Self {
-        Self::new()
+        Self::new(BRAKE_KP, BRAKE_ANTI_JITTER_RADS, BRAKE_MAX_CURRENT_A)
     }
 }

@@ -1,5 +1,6 @@
 use ateam_controls::defaults::{
     DEFAULT_PHYS_MASS, DEFAULT_PHYS_MOTOR_TORQUE_CONSTANT, DEFAULT_PHYS_R,
+    DEFAULT_XY_TRAJ_SYNC_ANGLE_PRECISION,
 };
 use ateam_controls::{Vector3f, Vector4f};
 
@@ -154,3 +155,76 @@ pub const TRACKING_DIVERGENCE_RECOVERY_REST_TICKS: u32 = 1;
 // the robot must receive SEED_SAMPLES consecutive vision measurements whose
 // positional standard deviation is below the threshold before the KF is seeded,
 // implicitly requiring the robot to be near-stationary at boot.
+
+/// Heading target smoothing for position moves (see global_position.rs): low-pass
+/// time constant of the heading target, and the per-tick target change above which
+/// the target is applied without filtering.
+pub const HEADING_TARGET_TAU_S: f32 = 0.1;
+pub const HEADING_TARGET_JUMP_RAD: f32 = 0.05;
+
+/// Time without a control packet before motor commands are locked out.
+pub const COMMAND_TIMEOUT_S: f32 = 0.5;
+
+/// -3 dB cutoff of the firmware low-pass filter on the X and Y accelerations (imu_task),
+/// rejecting motor and wheel vibration before the state estimator uses them.
+pub const IMU_ACCEL_LPF_CUTOFF_HZ: f32 = 40.0;
+
+/// Controller parameters settable at runtime over the radio (robot_parameters.h). The
+/// defaults are the compiled constants above.
+#[derive(Clone, Copy, Debug)]
+pub struct ControlParams {
+    /// Encoder model gain per local axis [x, y] (ENC_MODEL).
+    pub enc_model_k: [f32; 2],
+    /// Encoder model time constant per unit speed, s / (m/s), per local axis [x, y].
+    pub enc_model_t: [f32; 2],
+    /// Feed-forward wheel current slope limit, A/s (FF_WHEEL_CURRENT_SLOPE_LIMIT).
+    pub wheel_current_slope_limit_a_per_s: f32,
+    /// Centripetal acceleration limit for position moves, m/s^2 (MAX_CENTRIPETAL_ACC).
+    pub max_centripetal_acc: f32,
+    /// Bang-bang trajectory X/Y time sync angle precision, rad (TRAJ_XY_SYNC).
+    pub traj_xy_sync_angle_precision: f32,
+    /// Heading target low-pass time constant, s (HEADING_TARGET_FILTER).
+    pub heading_target_tau_s: f32,
+    /// Heading target change per tick that bypasses the filter, rad.
+    pub heading_target_jump_rad: f32,
+    /// Body velocity output clamps, m/s and rad/s (BODY_VEL_LIMIT).
+    pub body_vel_clamp_linear: f32,
+    pub body_vel_clamp_angular: f32,
+    /// Linear speed limit during the SSL stop state, m/s.
+    pub stop_state_linear_speed_limit: f32,
+    /// Active brake gain A/(rad/s), anti-jitter rad/s and current clamp A (ACTIVE_BRAKE).
+    pub brake_kp: f32,
+    pub brake_anti_jitter_rads: f32,
+    pub brake_max_current_a: f32,
+    /// Divergence recovery rest wheel speed, rad/s, and ticks (TRACKING_DIVERGENCE_RECOVERY).
+    pub recovery_rest_wheel_vel_radps: f32,
+    pub recovery_rest_ticks: u32,
+    /// Time without a control packet before motor commands are locked out, s (COMMAND_TIMEOUT).
+    pub command_timeout_s: f32,
+    /// IMU X/Y acceleration low-pass cutoff, Hz (IMU_ACCEL).
+    pub imu_accel_lpf_cutoff_hz: f32,
+}
+
+impl Default for ControlParams {
+    fn default() -> Self {
+        Self {
+            enc_model_k: ENC_MODEL_K,
+            enc_model_t: ENC_MODEL_T,
+            wheel_current_slope_limit_a_per_s: WHEEL_CURRENT_SLOPE_LIMIT_A_PER_S,
+            max_centripetal_acc: MAX_CENTRIPETAL_ACC,
+            traj_xy_sync_angle_precision: DEFAULT_XY_TRAJ_SYNC_ANGLE_PRECISION,
+            heading_target_tau_s: HEADING_TARGET_TAU_S,
+            heading_target_jump_rad: HEADING_TARGET_JUMP_RAD,
+            body_vel_clamp_linear: BODY_VEL_CLAMP_LINEAR,
+            body_vel_clamp_angular: BODY_VEL_CLAMP_ANGULAR,
+            stop_state_linear_speed_limit: STOP_STATE_LINEAR_SPEED_LIMIT,
+            brake_kp: BRAKE_KP,
+            brake_anti_jitter_rads: BRAKE_ANTI_JITTER_RADS,
+            brake_max_current_a: BRAKE_MAX_CURRENT_A,
+            recovery_rest_wheel_vel_radps: TRACKING_DIVERGENCE_RECOVERY_REST_WHEEL_VEL,
+            recovery_rest_ticks: TRACKING_DIVERGENCE_RECOVERY_REST_TICKS,
+            command_timeout_s: COMMAND_TIMEOUT_S,
+            imu_accel_lpf_cutoff_hz: IMU_ACCEL_LPF_CUTOFF_HZ,
+        }
+    }
+}

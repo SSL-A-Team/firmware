@@ -24,7 +24,7 @@ mod set {
     pub const CAPTURE_LEN: usize = 2500;
 }
 
-/// Controller stage set (stage numbers as in the controls test plan), i16 with fixed
+/// Controller stage set (stage numbers as checked by controls/analysis/hf_stage_check.py), i16 with fixed
 /// scales; positions/headings are split into a coarse absolute value and a fine
 /// tracking error so both fit:
 ///  0 tick (wraps)
