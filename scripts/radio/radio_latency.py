@@ -6,9 +6,15 @@ Performs the standard multicast hello handshake to discover the robot,
 then sends probe packets at a configurable rate and measures echo latency.
 
 Probe packet layout (payload bytes, default 512):
-  [0:4]   seq_num     uint32 LE  — monotonic counter
-  [4:12]  tx_time     float64 LE — seconds since epoch (time.perf_counter base)
-  [12:N]  padding     zeros
+  [0:4]   magic       4 bytes    — sync marker for stream reassembly
+  [4:8]   seq_num     uint32 LE  — monotonic counter
+  [8:16]  tx_time     float64 LE — seconds (time.perf_counter base)
+  [16:N]  padding     zeros
+
+Echoes are treated as a byte stream and reassembled into probes by scanning for
+the magic marker. This handles transparent-mode links, where datagram boundaries
+are not preserved (one probe may be echoed as several datagrams, or several
+probes coalesced into one).
 
 Metrics reported:
   RTT      — round-trip time (mean, stddev, min, max, p50, p95, p99)
@@ -66,8 +72,12 @@ HELLO_REQ_PACKET_SIZE = RADIO_HEADER_SIZE + HELLO_REQUEST_SIZE   # 24
 HELLO_RESP_PACKET_SIZE = RADIO_HEADER_SIZE + HELLO_RESPONSE_SIZE  # 14
 
 # Probe packet header embedded in payload
-PROBE_HEADER_FMT = "<Id"  # uint32 seq + float64 tx_time
-PROBE_HEADER_SIZE = struct.calcsize(PROBE_HEADER_FMT)  # 12
+PROBE_MAGIC = b"\xA7\xEA\x5A\x17"
+PROBE_HEADER_FMT = "<4sId"  # magic + uint32 seq + float64 tx_time
+PROBE_HEADER_SIZE = struct.calcsize(PROBE_HEADER_FMT)  # 16
+
+# Echoes with an RTT outside this window are treated as corrupt.
+MAX_VALID_RTT_S = 10.0
 
 
 # ---------------------------------------------------------------------------
@@ -89,16 +99,32 @@ def build_hello_resp(local_ip: str, port: int) -> bytes:
 
 
 def build_probe(seq: int, tx_time: float, payload_size: int) -> bytes:
-    header = struct.pack(PROBE_HEADER_FMT, seq, tx_time)
+    header = struct.pack(PROBE_HEADER_FMT, PROBE_MAGIC, seq, tx_time)
     return header + bytes(payload_size - PROBE_HEADER_SIZE)
 
 
-def parse_probe(data: bytes):
-    """Return (seq, tx_time) from an echo'd probe packet."""
-    if len(data) < PROBE_HEADER_SIZE:
-        return None, None
-    seq, tx_time = struct.unpack_from(PROBE_HEADER_FMT, data, 0)
-    return seq, tx_time
+def extract_probes(buf: bytearray, payload_size: int):
+    """
+    Pull complete probes out of the echo byte stream in `buf` (consumed in place).
+    Returns a list of (seq, tx_time). A candidate whose padding is not all zero
+    (i.e. bytes were lost mid-probe) is skipped and the scan resyncs on the next magic.
+    """
+    probes = []
+    while True:
+        idx = buf.find(PROBE_MAGIC)
+        if idx < 0:
+            # Keep a possible partial magic at the tail.
+            del buf[:max(0, len(buf) - (len(PROBE_MAGIC) - 1))]
+            return probes
+        del buf[:idx]
+        if len(buf) < payload_size:
+            return probes
+        if any(buf[PROBE_HEADER_SIZE:payload_size]):
+            del buf[:1]
+            continue
+        _, seq, tx_time = struct.unpack_from(PROBE_HEADER_FMT, buf, 0)
+        del buf[:payload_size]
+        probes.append((seq, tx_time))
 
 
 # ---------------------------------------------------------------------------
@@ -306,9 +332,8 @@ def run_probe_loop(
     # At high rates (>100 Hz) use a fixed 100 ms floor so we don't drop prematurely.
     drop_timeout = max(3.0 * interval, 0.1)
 
-    sock.settimeout(drop_timeout)
-
     pending: dict = {}  # seq -> tx_time
+    rx_buf = bytearray()
     seq = 0
     start_time = time.perf_counter()
     deadline = start_time + duration_s if duration_s else None
@@ -355,40 +380,46 @@ def run_probe_loop(
                 seq += 1
                 next_tx += interval
 
-            # Try to receive an echo
+            # Expire pending probes that have waited longer than drop_timeout
+            now = time.perf_counter()
+            expired = [s for s, t in pending.items() if now - t > drop_timeout]
+            for s in expired:
+                stats.record_drop()
+                if csv_writer:
+                    csv_writer.writerow([s, pending[s], 0, 0, 1])
+                del pending[s]
+
+            # Wait for an echo, but no longer than until the next scheduled send
+            sock.settimeout(max(next_tx - time.perf_counter(), 0.0005))
             try:
-                data, src = sock.recvfrom(payload_size + 64)
-                rx_time = time.perf_counter()
-
-                # Firmware reconnected and re-sent CC_HELLO_REQ — re-handshake transparently.
-                # In-flight probes will drain as drops, which accurately reflects the outage.
-                if is_hello_req(data):
-                    resp = build_hello_resp(local_ip, LOCAL_PORT)
-                    sock.sendto(resp, (src[0], LOCAL_PORT))
-                    print(f"\n  [reconnect] firmware re-hello from {src[0]}, sent response")
-                    continue
-
-                rx_seq, tx_time_embedded = parse_probe(data)
-
-                if rx_seq is not None and tx_time_embedded is not None:
-                    rtt = rx_time - tx_time_embedded
-                    stats.record_echo(rx_seq, rtt)
-                    pending.pop(rx_seq, None)
-
-                    if csv_writer:
-                        csv_writer.writerow(
-                            [rx_seq, tx_time_embedded, rx_time, rtt * 1e3, 0]
-                        )
-
+                data, src = sock.recvfrom(4096)
             except socket.timeout:
-                # Drop all pending packets older than drop_timeout
-                now2 = time.perf_counter()
-                expired = [s for s, t in pending.items() if now2 - t > drop_timeout]
-                for s in expired:
+                continue
+            rx_time = time.perf_counter()
+
+            # Firmware reconnected and re-sent CC_HELLO_REQ — re-handshake transparently.
+            # In-flight probes will drain as drops, which accurately reflects the outage.
+            if is_hello_req(data):
+                resp = build_hello_resp(local_ip, LOCAL_PORT)
+                sock.sendto(resp, (src[0], LOCAL_PORT))
+                rx_buf.clear()
+                print(f"\n  [reconnect] firmware re-hello from {src[0]}, sent response")
+                continue
+
+            rx_buf.extend(data)
+            for rx_seq, tx_time_embedded in extract_probes(rx_buf, payload_size):
+                # Ignore echoes of probes already counted as dropped, or corrupt ones.
+                if pending.pop(rx_seq, None) is None:
+                    continue
+                rtt = rx_time - tx_time_embedded
+                if not (0.0 <= rtt <= MAX_VALID_RTT_S):
                     stats.record_drop()
-                    del pending[s]
-                    if csv_writer:
-                        csv_writer.writerow([s, pending.get(s, 0), 0, 0, 1])
+                    continue
+                stats.record_echo(rx_seq, rtt)
+                if csv_writer:
+                    csv_writer.writerow(
+                        [rx_seq, tx_time_embedded, rx_time, rtt * 1e3, 0]
+                    )
 
     except KeyboardInterrupt:
         print("\n  Interrupted.")
