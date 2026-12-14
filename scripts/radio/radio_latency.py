@@ -118,7 +118,7 @@ def discover_robot(sock: socket.socket, timeout: float = 30.0):
     while time.monotonic() < deadline:
         try:
             data, src = sock.recvfrom(256)
-        except TimeoutError:
+        except socket.timeout:
             print("  ... waiting")
             continue
 
@@ -380,7 +380,7 @@ def run_probe_loop(
                             [rx_seq, tx_time_embedded, rx_time, rtt * 1e3, 0]
                         )
 
-            except TimeoutError:
+            except socket.timeout:
                 # Drop all pending packets older than drop_timeout
                 now2 = time.perf_counter()
                 expired = [s for s, t in pending.items() if now2 - t > drop_timeout]
@@ -490,7 +490,7 @@ def main():
     sock.bind(("", LOCAL_PORT))
 
     # Join multicast group
-    mreq = socket.inet_aton(MULTICAST_IP) + socket.inet_aton("0.0.0.0")
+    mreq = socket.inet_aton(MULTICAST_IP) + socket.inet_aton(local_ip)
     sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
 
     try:
