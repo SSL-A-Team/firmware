@@ -364,8 +364,8 @@ def run_probe_loop(
             if max_count and stats.sent >= max_count:
                 break
 
-            # Send next probe if it's time
-            if now >= next_tx:
+            # Send every probe that is due, so a slow loop pass doesn't lower the rate.
+            while now >= next_tx and not (max_count and stats.sent >= max_count):
                 tx_time = time.perf_counter()
                 pkt = build_probe(seq, tx_time, payload_size)
                 try:
@@ -423,6 +423,11 @@ def run_probe_loop(
 
     except KeyboardInterrupt:
         print("\n  Interrupted.")
+
+    elapsed = time.perf_counter() - start_time
+    if elapsed > 0:
+        print(f"\n  Achieved send rate: {stats.sent / elapsed:.1f} Hz "
+              f"(requested {rate_hz:.1f} Hz over {elapsed:.1f}s)")
 
     # Mark any remaining pending as dropped
     for s in list(pending.keys()):
