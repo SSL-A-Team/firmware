@@ -312,6 +312,9 @@ impl BodyController {
             _bitfield_1: BodyControlExtendedTelemetry::new_bitfield_1(
                 vision_update as u8,
                 vision_old as u8,
+                0,
+                0,
+                0,
                 Default::default(),
             ),
             _reserved2: Default::default(),
@@ -322,6 +325,7 @@ impl BodyController {
                 self.control_context.imu_input.x,
                 self.control_context.imu_input.y,
             ],
+            imu_accel_bias_xy: self.control_context.state_estimator.get_accel_bias().into(),
             vision_pos: vision_pos.into(),
             pos_ekf: state_prediction.fixed_rows::<3>(0).into(),
             vel_ekf: state_prediction.fixed_rows::<3>(3).into(),

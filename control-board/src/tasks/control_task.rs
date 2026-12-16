@@ -725,6 +725,20 @@ impl<
             self.motor_br.set_current_setpoint(wheel_ma.z as i16);
             self.motor_fr.set_current_setpoint(wheel_ma.w as i16);
 
+            // Control-task output stage, for reconstructing the commanded wheel currents offline.
+            {
+                let dt = &mut robot_controller.debug_telemetry;
+                dt.wheel_ff_current_ma = [
+                    wheel_ma.x as i16,
+                    wheel_ma.y as i16,
+                    wheel_ma.z as i16,
+                    wheel_ma.w as i16,
+                ];
+                dt.set_active_brake(in_active_brake as u8);
+                dt.set_motors_off(in_hard_stop as u8);
+                dt.set_ff_current_clamped((wheel_ma != unclamped_ma) as u8);
+            }
+
             #[cfg(feature = "hf-capture-stages")]
             {
                 use super::hf_capture::q;
