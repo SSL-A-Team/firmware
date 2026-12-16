@@ -9,6 +9,12 @@
 // echo loop: any UDP payload received is immediately sent back to the host.
 // No A-Team packet parsing is performed.
 //
+// Link mode: PROFILE_LINK_MODE selects binary (AT+USOWB / +UESODB) or transparent
+// (AT+UTM raw UART passthrough) for the echo phase. The hello handshake always uses
+// binary mode. In transparent mode each raw UART chunk is echoed as-is; a payload split
+// across UART idle boundaries is echoed as multiple datagrams. The companion script
+// reassembles the echoed byte stream, so the echo only needs to be byte-exact.
+//
 // Payload size: 512 bytes.
 // Constraint: RobotRadioNora::read_data uses AT+USORB with a fixed
 // read length of size_of::<RadioPacket>() = 524 bytes. Sending packets
@@ -19,7 +25,7 @@
 
 use ateam_control_board::{
     drivers::radio_robot::TeamColor,
-    drivers::radio_robot_nora::RobotRadioNora,
+    drivers::radio_robot_nora::{NoraLinkMode, RobotRadioNora},
     get_system_config, SystemIrqs, DEBUG_RADIO_UART_QUEUES,
 };
 use ateam_lib_stm32::{
@@ -44,7 +50,9 @@ use defmt_rtt as _;
 // Set false if DIP switch 3 is off on your board.
 pub const USE_FLOW_CONTROL: bool = true;
 
-// Send echoes without waiting for the +USOWB/OK acknowledgement.
+pub const PROFILE_LINK_MODE: NoraLinkMode = NoraLinkMode::Transparent;
+
+// Binary mode only: send echoes without waiting for the +USOWB/OK acknowledgement.
 pub const PROFILE_BINARY_SKIP_ACK: bool = true;
 
 // 512-byte payload; AT protocol framing overhead for TX is ~15 bytes,
@@ -133,6 +141,7 @@ async fn main(_main_spawner: embassy_executor::Spawner) {
         RADIO_NORA_PROF_IDLE_BUFFERED_UART.get_uart_write_queue(),
         p.PD7.into(),
         USE_FLOW_CONTROL,
+        PROFILE_LINK_MODE,
     );
 
     defmt::info!("UART queues started, entering connection loop");
@@ -212,16 +221,19 @@ async fn main(_main_spawner: embassy_executor::Spawner) {
                 let _ = radio.disconnect_network().await;
                 continue 'net;
             }
-            defmt::info!("unicast open, entering echo loop");
+            defmt::info!("unicast open ({}), entering echo loop", radio.link_mode());
 
-            // Skip the ~3.6ms +USOWB ack wait per echo; the binary receive path
+            // Binary mode: skip the ~3.6ms +USOWB ack wait per echo; the binary receive path
             // discards the acks. Only enabled here, as setup commands still need their responses.
             radio.set_fire_and_forget_sends(PROFILE_BINARY_SKIP_ACK);
 
             // --- Echo loop ---
-            // Radio is in direct binary mode (AT+USORM=2): data arrives as +UESODBF URCs.
-            // read_data uses AT+USORB (buffered mode) and will fail. Poll read_data_nonblocking
-            // instead, which reads from the direct-binary event queue.
+            // Binary mode: radio is in direct binary mode (AT+USORM=2), data arrives as
+            // +UESODBF URCs. read_data uses AT+USORB (buffered mode) and will fail, so poll
+            // read_data_nonblocking, which reads from the direct-binary event queue.
+            // Transparent mode: read raw UART chunks (payload has no A-Team header to deframe).
+            // Copy the whole chunk: transparent-mode chunks need not align with probes and
+            // may exceed PROFILE_PAYLOAD_SIZE; truncating them would corrupt the echo stream.
             let copy_payload = |data: &[u8]| {
                 let mut buf = [0u8; PROFILE_BUF_SIZE];
                 let n = data.len().min(PROFILE_BUF_SIZE);
@@ -250,7 +262,12 @@ async fn main(_main_spawner: embassy_executor::Spawner) {
                 }
 
                 let result = loop {
-                    match radio.read_data_nonblocking(copy_payload) {
+                    let read = if radio.is_transparent() {
+                        radio.read_raw_nonblocking(copy_payload)
+                    } else {
+                        radio.read_data_nonblocking(copy_payload)
+                    };
+                    match read {
                         Ok(Some(val)) => break Ok(val),
                         Ok(None) => Timer::after_micros(100).await,
                         Err(e) => break Err(e),
