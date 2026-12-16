@@ -69,6 +69,11 @@ impl<const LENGTH: usize, const DEPTH: usize> EnqueueRef<'_, LENGTH, DEPTH> {
         self.len
     }
 
+    /// True if acquiring this buffer overwrote an unread entry.
+    pub fn evicted(&self) -> bool {
+        self.evicted
+    }
+
     pub fn cancel(self) {
         if self.evicted {
             // Restore write_index and size so the queue stays at DEPTH entries.
