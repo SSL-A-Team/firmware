@@ -26,6 +26,9 @@ pub struct PlantParams {
     pub coulomb_xy_n: f32,
     /// Angular Coulomb friction (N*m).
     pub coulomb_w_nm: f32,
+    /// Viscous drag per local axis (N per m/s, [x, y]) and angular (N*m per rad/s).
+    pub viscous_xy_nspm: [f32; 2],
+    pub viscous_w_nmsprad: f32,
     /// Drive efficiency, linear and angular.
     pub efficiency_xy: f32,
     pub efficiency_w: f32,
@@ -50,6 +53,12 @@ pub struct PlantParams {
     /// Per-wheel speed slip added to the directional one (front-left,
     /// back-left, back-right, front-right).
     pub slip_speed_wheel: [f32; 4],
+    /// Wheel (encoder) speed lag behind the body, per local axis [x, y]: a
+    /// first-order response with gain `enc_lag_k` and time constant
+    /// `enc_lag_t_s_per_mps * |v| + 1 ms` (the form of the controller's
+    /// ENC_MODEL; the omni-wheel rollers let the body lead the wheels).
+    pub enc_lag_k: [f32; 2],
+    pub enc_lag_t_s_per_mps: [f32; 2],
     /// Center of mass relative to the robot origin, robot frame (m). The wheel
     /// forces act about the origin, so a lateral offset turns the robot when
     /// it accelerates.
@@ -85,6 +94,8 @@ impl Default for PlantParams {
             motor_torque_constant_nmpa: p.motor_torque_constant_nmpa,
             coulomb_xy_n: p.coulomb_xy_n,
             coulomb_w_nm: p.coulomb_w_nm,
+            viscous_xy_nspm: [p.viscous_xy_nspm; 2],
+            viscous_w_nmsprad: p.viscous_w_nmsprad,
             efficiency_xy: p.efficiency_xy,
             efficiency_w: p.efficiency_w,
             efficiency_y_ratio: 1.0,
@@ -94,6 +105,8 @@ impl Default for PlantParams {
             slip_speed_x: 0.0,
             slip_speed_y: 0.0,
             slip_speed_wheel: [0.0; 4],
+            enc_lag_k: [1.0, 1.0],
+            enc_lag_t_s_per_mps: [0.0, 0.0],
             com_offset_m: [0.0, 0.0],
             vibration_force_n: 0.0,
             vibration_torque_nm: 0.0,
@@ -134,6 +147,8 @@ pub struct DrivePlant {
     spin_rads: [f32; 4],
     /// Last body acceleration (load transfer).
     last_accel: Vector2f,
+    /// Body velocity the wheels follow (encoder lag state), local x and y.
+    enc_vel: Vector2f,
 }
 
 impl DrivePlant {
@@ -162,6 +177,7 @@ impl DrivePlant {
             slipping: [false; 4],
             spin_rads: [0.0; 4],
             last_accel: Vector2f::zeros(),
+            enc_vel: Vector2f::zeros(),
         })
     }
 
@@ -238,8 +254,19 @@ impl DrivePlant {
 
     /// Wheel speeds (rad/s) at the local body velocity `vel_local`, including
     /// the speed slip and the slip from the wheel currents.
-    pub fn wheel_speeds(&self, vel_local: &Vector3f, wheel_current_a: &Vector4f) -> Vector4f {
-        let p = &self.params;
+    pub fn wheel_speeds(&mut self, vel_local: &Vector3f, wheel_current_a: &Vector4f, dt: f32) -> Vector4f {
+        let p = self.params;
+        for i in 0..2 {
+            let target = p.enc_lag_k[i] * vel_local[i];
+            if p.enc_lag_t_s_per_mps[i] > 0.0 {
+                let t_eff = p.enc_lag_t_s_per_mps[i] * libm::fabsf(vel_local[i]) + 1e-3;
+                self.enc_vel[i] += (target - self.enc_vel[i]) * (dt / t_eff).min(1.0);
+            } else {
+                self.enc_vel[i] = target;
+            }
+        }
+        let wheel_vel = Vector3f::new(self.enc_vel.x, self.enc_vel.y, vel_local.z);
+        let p = &p;
         let speed = libm::hypotf(vel_local.x, vel_local.y);
         let slide = (speed / 0.05).min(1.0);
         let speed_slip = if speed > 1e-6 {
@@ -248,7 +275,7 @@ impl DrivePlant {
         } else {
             0.0
         };
-        let kinematic = self.model.transform_vel2wheel_local() * vel_local;
+        let kinematic = self.model.transform_vel2wheel_local() * wheel_vel;
         Vector4f::from_fn(|i, _| {
             kinematic[i] * (1.0 + speed_slip + p.slip_speed_wheel[i])
                 + wheel_current_a[i] * p.wheel_slip_rads_per_a * slide
@@ -291,7 +318,9 @@ impl DrivePlant {
             }
         } else {
             let dir = v_xy / speed;
-            let acc = (f_drive - dir * (p.coulomb_xy_n * m.friction_direction_factor(dir))) / p.mass_kg;
+            let viscous = Vector2f::new(p.viscous_xy_nspm[0] * v_xy.x, p.viscous_xy_nspm[1] * v_xy.y);
+            let acc =
+                (f_drive - dir * (p.coulomb_xy_n * m.friction_direction_factor(dir)) - viscous) / p.mass_kg;
             if (v_xy + acc * dt).dot(&v_xy) < 0.0 {
                 -v_xy / dt
             } else {
@@ -307,7 +336,7 @@ impl DrivePlant {
                 (t_drive - libm::copysignf(p.coulomb_w_nm, t_drive)) / p.iz_kgm2
             }
         } else {
-            let acc = (t_drive - libm::copysignf(p.coulomb_w_nm, w)) / p.iz_kgm2;
+            let acc = (t_drive - libm::copysignf(p.coulomb_w_nm, w) - p.viscous_w_nmsprad * w) / p.iz_kgm2;
             if (w + acc * dt) * w < 0.0 {
                 -w / dt
             } else {
@@ -384,7 +413,7 @@ mod tests {
             * (big_i * p.motor_torque_constant_nmpa);
         assert!(a.xy().norm() < 0.6 * ideal.xy().norm(), "{a:?} vs {ideal:?}");
         assert!(small.xy().norm() > 0.0);
-        let spin = plant.wheel_speeds(&Vector3f::zeros(), &Vector4f::zeros());
+        let spin = plant.wheel_speeds(&Vector3f::zeros(), &Vector4f::zeros(), 1e-3);
         assert!(spin.iter().any(|w| w.abs() > 1.0), "{spin:?}");
     }
 

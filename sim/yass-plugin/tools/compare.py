@@ -107,16 +107,24 @@ def move_metrics(d, m):
         err = np.hypot(px - m["p1"][0], py - m["p1"][1])
         inside = np.where(err > 0.02)[0]
         r["t_2cm"] = float(t[inside[-1]] - t[0]) if len(inside) else 0.0
-        # achieved / planned peak acceleration along the move (from the
-        # estimate's speed along the move vs the trajectory's)
+        # achieved / planned acceleration along the move: the slope of a
+        # linear fit of the speed along the move over each constant
+        # acceleration (braking) phase of the planned trajectory, over the
+        # planned acceleration of that phase
         va = _field_speed_along(d, sel, ux, uy)
         vt = d["traj_vel_0"][sel] * ux + d["traj_vel_1"][sel] * uy
-        dt = np.gradient(t)
-        a_est = _smooth(np.gradient(va) / dt, 5)
-        a_traj = np.gradient(vt) / dt
-        if np.max(np.abs(a_traj)) > 0.2:
-            r["acc_ratio"] = float(np.max(a_est) / max(np.max(a_traj), 1e-3))
-            r["dec_ratio"] = float(np.min(a_est) / min(np.min(a_traj), -1e-3))
+        at = np.gradient(vt, t)
+        a_peak = np.max(np.abs(at)) if len(at) else 0.0
+        if a_peak > 0.2:
+            for key, phase in (("acc_ratio", at > 0.8 * a_peak), ("dec_ratio", at < -0.8 * a_peak)):
+                idx = np.where(phase)[0]
+                if len(idx) >= 8:
+                    # the longest contiguous run of the phase
+                    runs = np.split(idx, np.where(np.diff(idx) > 1)[0] + 1)
+                    k = max(runs, key=len)
+                    if len(k) >= 8:
+                        slope = np.polyfit(t[k], va[k], 1)[0]
+                        r[key] = float(slope / np.mean(at[k]))
         r["final_err_mm"] = 1e3 * float(err[-1])
     cur = np.column_stack([d[f"current_setpoint_ma_{i}"][sel] for i in range(4)])
     r["peak_current_a"] = float(np.max(np.abs(cur))) * 1e-3
@@ -201,10 +209,34 @@ def response(d, cmd, axis: int, fmin=0.2, fmax=5.0):
     return f[band], np.abs(h), np.degrees(np.angle(h))
 
 
-def score(prefix: str, sim_path: str):
+def align_lag(ref, sim, max_lag=0.3):
+    """Time shift (s) to add to the sim so its firmware trajectory lines up
+    with the real one: the command delivery latency differs between the
+    capture and the simulated run, and the planner starts each move when the
+    command arrives."""
+    t = np.arange(max(ref["t"][0], sim["t"][0]) + max_lag, min(ref["t"][-1], sim["t"][-1]) - max_lag, 0.01)
+    if len(t) < 100:
+        return 0.0
+    rx, ry = np.interp(t, ref["t"], ref["traj_pos_0"]), np.interp(t, ref["t"], ref["traj_pos_1"])
+    rth = np.interp(t, ref["t"], np.unwrap(ref["traj_pos_2"]))
+    sth_u = np.unwrap(sim["traj_pos_2"])
+    best, best_lag = np.inf, 0.0
+    for lag in np.arange(-max_lag, max_lag + 1e-9, 0.002):
+        sx, sy = np.interp(t, sim["t"] + lag, sim["traj_pos_0"]), np.interp(t, sim["t"] + lag, sim["traj_pos_1"])
+        sth = np.interp(t, sim["t"] + lag, sth_u)
+        # heading weighted as the arc at 0.1 m
+        e = np.mean((sx - rx) ** 2 + (sy - ry) ** 2 + (0.1 * wrap(sth - rth)) ** 2)
+        if e < best:
+            best, best_lag = e, lag
+    return float(best_lag)
+
+
+def score(prefix: str, sim_path: str, align: bool = True):
     cmd = load_csv(prefix + ".cmd.csv")
     ref = load_csv(prefix + ".ref.csv")
     sim = load_csv(sim_path)
+    lag = align_lag(ref, sim) if align else 0.0
+    sim["t"] = sim["t"] + lag
     t_end = min(ref["t"][-1], sim["t"][-1])
     ref = {k: v[ref["t"] <= t_end] for k, v in ref.items()}
     sim = {k: v[sim["t"] <= t_end] for k, v in sim.items()}
@@ -227,6 +259,7 @@ def score(prefix: str, sim_path: str):
     dx = np.interp(t, sp["t"], sp["pos_est_0"]) - rp_["pos_est_0"]
     dy = np.interp(t, sp["t"], sp["pos_est_1"]) - rp_["pos_est_1"]
     dth = wrap(np.interp(t, sp["t"], np.unwrap(sp["pos_est_2"])) - rp_["pos_est_2"])
+    out["sim_time_shift_ms"] = 1e3 * lag
     out["pose_diff_rms_mm"] = 1e3 * float(np.sqrt(np.mean(dx**2 + dy**2)))
     out["heading_diff_rms_deg"] = math.degrees(float(np.sqrt(np.mean(dth**2))))
     return out, cmd, rp, sp

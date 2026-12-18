@@ -1,0 +1,46 @@
+# Robot 2 (TDPBags_15DEC2026): the controller's radio parameters as recorded,
+# and the plant and sensor model fitted to the clean-traction captures with
+# tools/fit_plant.py (fit6; train 17 / holdout 8 captures, holdout sim - real
+# rms: pose 9.1 mm, heading 0.89 deg). Wheel slip at high accelerations (the
+# traction model) is not fitted yet. Use as the yass `firmware:` block (with
+# lib/name) or as the replay --config.
+plant:
+  coulomb_w_nm: 0.0
+  coulomb_xy_n: 2.3533
+  efficiency_w: 0.6993
+  efficiency_xy: 0.9115
+  efficiency_y_ratio: 0.6968
+  slip_speed_wheel: [0.0, 0.1, 0.09, 0.015]
+  slip_speed_x: 0.0398
+  slip_speed_y: 0.1488
+  vibration_force_n: 3.3444
+  vibration_hz: 60
+  viscous_w_nmsprad: 0.0072
+  viscous_xy_nspm: [3.1274, 3.463]
+sensors: {accel_noise_mps2: 0.023, gyro_noise_radps: 0.0016, radio_jitter_ms: 5, radio_latency_ms: 5,
+  vision_drop_prob: 0.1, vision_jitter_ms: 10, vision_latency_ms: 52.5836, vision_noise_th_rad: 0.0018,
+  vision_noise_xy_m: 0.00018}
+controller_params:
+  PHYS_WHEEL: [0.523599, 0.785398, 0.0814, 0.03]
+  PHYS_INERTIA: [2.7, 0.008]
+  PHYS_MOTOR_TORQUE_CONSTANT: [0.0335]
+  FRICTION_MODEL: [3.97, 0.097, 0, 0]
+  EFFICIENCY: [0.72, 0.72]
+  EKF_PROCESS_STD: [0.001, 0.001, 0.005]
+  EKF_MEASUREMENT_STD: [0.01, 0.01, 0.002]
+  EKF_DELAY: [0.13, 1]
+  IMU_ACCEL: [40, 0.05, 1]
+  VISION_TIMING: [0.056, 0.13]
+  VISION_GATE: [20, 0.03, 0.5, 2, 0.5]
+  ENC_STANDSTILL: [0.005, 0.01]
+  ENC_MODEL: [1, 0.95, 0.05, 0.095]
+  FB_POS: [8, 8, 2, 8, 0.01, 0.01, 2]
+  FF_WHEEL_CURRENT_SLOPE_LIMIT: [368.421]
+  MAX_CENTRIPETAL_ACC: [2.93875]
+  TRAJ_XY_SYNC: [0.01]
+  HEADING_TARGET_FILTER: [0.1, 0.05]
+  BODY_VEL_LIMIT: [10, 31.4159, 1.25]
+  ACTIVE_BRAKE: [0.01, 5, 1]
+  ERROR_TRACKING_DIVERGENCE_THRESHOLD: [1, 1.57, 5, 10]
+  TRACKING_DIVERGENCE_RECOVERY: [50, 1]
+  COMMAND_TIMEOUT: [0.5]

@@ -17,6 +17,7 @@
 //! ```
 //! Further keys are [`config::PluginConfig`] fields.
 
+pub mod clock;
 pub mod config;
 pub mod core;
 pub mod link;
@@ -27,6 +28,7 @@ pub mod robot;
 pub mod sensors;
 
 use config::PluginConfig;
+use clock::SimClock;
 use robot::{SimRobot, CONTROL_DT_US};
 use std::ffi::{c_char, c_void, CStr};
 use std::time::Instant;
@@ -39,7 +41,7 @@ pub struct AteamFirmware {
     robots: Vec<Option<SimRobot>>,
     /// Robots that could not be created, reported once.
     failed: [bool; 16],
-    start: Instant,
+    clock: SimClock,
     warned_dt: bool,
 }
 
@@ -50,7 +52,7 @@ impl AteamFirmware {
             blue: color == TeamColor::Blue,
             robots: (0..16).map(|_| None).collect(),
             failed: [false; 16],
-            start: Instant::now(),
+            clock: SimClock::new(),
             warned_dt: false,
         }
     }
@@ -67,9 +69,10 @@ impl AteamFirmware {
             );
             self.warned_dt = true;
         }
-        // The robot clock is wall time, like the vision capture timestamps.
+        // The robot clock is simulated time; the radio link's session timing
+        // stays on the wall clock.
+        self.clock.advance(delta_t_us);
         let now = Instant::now();
-        let t_us = now.duration_since(self.start).as_micros() as u64;
         let bots = if self.blue { &state.blue_robots } else { &state.yellow_robots };
         for (i, bot) in bots.iter().enumerate() {
             if !bot.present {
@@ -86,7 +89,7 @@ impl AteamFirmware {
                 }
             }
             if let Some(robot) = self.robots[i].as_mut() {
-                commands_out[i] = robot.frame(bot, t_us, now);
+                commands_out[i] = robot.frame(bot, &self.clock, now);
             }
         }
     }

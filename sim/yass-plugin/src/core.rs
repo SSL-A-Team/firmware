@@ -280,7 +280,7 @@ impl RobotCore {
 
         // Motor boards: encoders over the last period, then the new command.
         let prev_current = Vector4f::from_fn(|i, _| self.motors[i].current_a());
-        let wheel_vel_true = self.plant.wheel_speeds(&body.vel_local, &prev_current);
+        let wheel_vel_true = self.plant.wheel_speeds(&body.vel_local, &prev_current, DT);
         for (i, m) in self.motors.iter_mut().enumerate() {
             m.step(wheel_vel_true[i] * DT, wheel_vel_true[i], wheel_vel_cmd[i], wheel_ff_ma[i] as i16);
         }

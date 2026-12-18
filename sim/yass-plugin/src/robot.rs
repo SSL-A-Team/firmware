@@ -3,11 +3,13 @@
 //! (moving about its center of mass) and the drive (moving about the robot
 //! origin).
 
+use crate::clock::SimClock;
 use crate::config::PluginConfig;
 use crate::core::{BodyState, RobotCore, TickOutput};
 use crate::link::RadioLink;
 use crate::log::RobotLog;
 use ateam_common_packets::bindings::{DribblerCommand as RadioDribbler, KickRequest};
+use ateam_common_packets::radio::DataPacket;
 use ateam_controls::{z_rotation_mat, Vector3f};
 use ateam_robot_motion::drive::DriveMode;
 use std::time::Instant;
@@ -68,9 +70,21 @@ impl SimRobot {
         self.last_output.as_ref()
     }
 
-    /// Run one control period for this robot. `t_us` is the robot clock.
-    pub fn frame(&mut self, bot: &Robot, t_us: u64, now: Instant) -> RobotCommand {
-        for packet in self.link.poll(now) {
+    /// Run one control period for this robot on the simulated clock `clock`;
+    /// `now` is the wall clock for the radio link.
+    pub fn frame(&mut self, bot: &Robot, clock: &SimClock, now: Instant) -> RobotCommand {
+        let t_us = clock.now_us();
+        for mut packet in self.link.poll(now) {
+            // Vision capture timestamps arrive on the wall clock; move them to
+            // the simulated host clock the robot clock is related to.
+            if let DataPacket::BasicControl(c) = &mut packet {
+                if c.vision_update() != 0 {
+                    let wall = (c.vision_capture_us_hi as u64) << 32 | c.vision_capture_us_lo as u64;
+                    let host = clock.wall_to_host_us(wall);
+                    c.vision_capture_us_lo = host as u32;
+                    c.vision_capture_us_hi = (host >> 32) as u32;
+                }
+            }
             self.core.receive(t_us, packet);
         }
 
