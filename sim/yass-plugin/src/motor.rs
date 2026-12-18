@@ -1,8 +1,7 @@
 //! Wheel motor board emulation (`motor-controller/bin/wheel-torque`), the
 //! stages after the control board (S12-S13): encoder speed estimate, the wheel
-//! velocity P loop plus the feed-forward current, the current limits (total
-//! clamp, I2T thermal budget) and an ideal current loop limited by the bus
-//! voltage. One instance per wheel, stepped once per 1 ms motor loop.
+//! velocity P loop plus the feed-forward current, the current clamp and an
+//! ideal current loop limited by the bus voltage. One instance per wheel, stepped once per 1 ms motor loop.
 
 use ateam_common_packets::bindings::{CcmMotionControlType, CcmTelemetry};
 use core::f32::consts::PI;
@@ -24,10 +23,6 @@ pub struct MotorBoardParams {
     pub vel_anti_jitter_rads: f32,
     /// Total current command clamp (A).
     pub current_limit_a: f32,
-    /// Continuous current (A); the I2T budget accumulates above it.
-    pub continuous_current_a: f32,
-    /// I2T budget above the continuous current (A^2*s).
-    pub i2t_budget_a2s: f32,
     /// Bus (battery) voltage (V).
     pub bus_voltage_v: f32,
     /// Drive loop resistance (ohm).
@@ -42,14 +37,12 @@ impl Default for MotorBoardParams {
             encoder_counts: 4000.0,
             encoder_lpf_hz: 100.0,
             // WHEEL_VEL_KP_MA_PER_RADS: 1.100 A/(rad/s) scaled by (m r^2 / Km) ours / reference.
-            vel_kp_a_per_rads: 1.1 * (2.7 * 0.030 * 0.030 / 0.0335) / (2.78 * 0.032 * 0.032 / 0.0369),
-            // WHEEL_VEL_ANTI_JITTER_RADS: 1.364 rad/s scaled by r_ref / r_ours.
-            vel_anti_jitter_rads: 1.364 * 0.032 / 0.030,
-            // MAX_CURR_WHEEL_TURNING: 95 % of the 7 A peak.
+            // WHEEL_VEL_KP_MA_PER_RADS (wheel-torque main.h)
+            vel_kp_a_per_rads: 0.300,
+            // WHEEL_VEL_ANTI_JITTER_RADS
+            vel_anti_jitter_rads: 1.57,
+            // MAX_CURR_WHEEL_TURNING (= MAX_CURR_WHEEL_BOOST): 95 % of the 7 A peak.
             current_limit_a: 6.65,
-            // MAX_CURR_WHEEL_NOT_TURNING.
-            continuous_current_a: 2.16,
-            i2t_budget_a2s: 11.3,
             bus_voltage_v: 24.0,
             // MOTOR_R_LOOP_MOHM.
             resistance_ohm: 0.864,
@@ -75,7 +68,8 @@ pub struct WheelMotorBoard {
     current_setpoint_ma: i16,
     /// Current flowing in the motor (A): the command, limited by the bus voltage.
     current_a: f32,
-    i2t_a2s: f32,
+    /// The last command hit the current clamp.
+    current_limited: bool,
 }
 
 impl WheelMotorBoard {
@@ -90,7 +84,7 @@ impl WheelMotorBoard {
             vel_setpoint_rads: 0.0,
             current_setpoint_ma: 0,
             current_a: 0.0,
-            i2t_a2s: 0.0,
+            current_limited: false,
         }
     }
 
@@ -109,9 +103,9 @@ impl WheelMotorBoard {
         self.current_setpoint_ma
     }
 
-    /// I2T budget spent: the current is held to the continuous limit.
+    /// The last current command hit the clamp.
     pub fn torque_limited(&self) -> bool {
-        self.i2t_a2s >= self.params.i2t_budget_a2s
+        self.current_limited
     }
 
     /// One 1 ms motor loop. `wheel_angle_delta_rad` is the wheel rotation since
@@ -152,19 +146,12 @@ impl WheelMotorBoard {
             _ => 0.0,
         };
         let limit_ma = p.current_limit_a * 1000.0;
-        // clamp_motion_current (int16 truncation), then apply_current_limits.
-        let mut applied_ma = command_ma.clamp(-limit_ma, limit_ma) as i16;
-        if self.torque_limited() {
-            let cont_ma = (p.continuous_current_a * 1000.0) as i16;
-            applied_ma = applied_ma.clamp(-cont_ma, cont_ma);
-        }
+        // clamp_motion_current (int16 truncation), then apply_current_limits
+        // (the stall boost and turning limits are equal).
+        let applied_ma = command_ma.clamp(-limit_ma, limit_ma) as i16;
+        self.current_limited = command_ma.abs() > limit_ma;
         self.current_setpoint_ma = applied_ma;
-
-        // update_current_i2t
         let i_a = applied_ma as f32 * 1e-3;
-        self.i2t_a2s = (self.i2t_a2s
-            + (i_a * i_a - p.continuous_current_a * p.continuous_current_a) * DT)
-            .clamp(0.0, p.i2t_budget_a2s);
 
         // Current loop: ideal tracking within the bus voltage.
         let bemf_v = p.ke_v_per_rads * wheel_vel_true_rads;
@@ -209,24 +196,6 @@ mod tests {
         m.motion_type = CcmMotionControlType::CCM_MCT_CURRENT;
         m.step(0.0, 0.0, 50.0, 9000);
         assert_eq!(m.current_setpoint_ma(), 6650);
-    }
-
-    #[test]
-    fn i2t_budget_limits_to_continuous_current() {
-        let p = MotorBoardParams::default();
-        let mut m = WheelMotorBoard::new(p);
-        m.motion_type = CcmMotionControlType::CCM_MCT_CURRENT;
-        // 6.65 A: (6.65^2 - 2.16^2) = 39.6 A^2 -> 11.3 A^2s spent after ~285 ms.
-        let mut limited_at = None;
-        for k in 0..400 {
-            m.step(0.0, 0.0, 0.0, 6650);
-            if m.torque_limited() && limited_at.is_none() {
-                limited_at = Some(k);
-            }
-        }
-        let k = limited_at.expect("budget spent");
-        assert!((280..=290).contains(&k), "limited after {k} ms");
-        assert_eq!(m.current_setpoint_ma(), 2160);
     }
 
     #[test]

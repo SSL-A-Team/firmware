@@ -108,6 +108,35 @@ impl Rng {
     }
 }
 
+/// Narrow-band noise: white noise through a second-order resonator (AR(2)),
+/// scaled to unit standard deviation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Resonator {
+    a1: f32,
+    a2: f32,
+    gain: f32,
+    x: [f32; 2],
+}
+
+impl Resonator {
+    pub fn new(center_hz: f32, q: f32, dt: f32) -> Self {
+        let w = core::f32::consts::TAU * center_hz * dt;
+        let bw = core::f32::consts::TAU * center_hz / q.max(0.1) * dt;
+        let r = libm::expf(-0.5 * bw);
+        let (a1, a2) = (2.0 * r * libm::cosf(w), -r * r);
+        // stationary variance of x[n] = a1 x[n-1] + a2 x[n-2] + e[n], var(e) = 1
+        let var = (1.0 - a2) / ((1.0 + a2) * ((1.0 - a2) * (1.0 - a2) - a1 * a1));
+        Self { a1, a2, gain: 1.0 / libm::sqrtf(var), x: [0.0; 2] }
+    }
+
+    /// Next sample, unit standard deviation in steady state.
+    pub fn next(&mut self, rng: &mut Rng) -> f32 {
+        let x = self.a1 * self.x[0] + self.a2 * self.x[1] + rng.normal();
+        self.x = [x, self.x[0]];
+        x * self.gain
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,5 +150,15 @@ mod tests {
         let var = xs.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / n as f32;
         assert!(mean.abs() < 0.02, "{mean}");
         assert!((var.sqrt() - 2.0).abs() < 0.02, "{}", var.sqrt());
+    }
+
+    #[test]
+    fn resonator_has_unit_variance() {
+        let mut rng = Rng::new(3);
+        let mut res = Resonator::new(22.0, 2.0, 1e-3);
+        let n = 400_000;
+        let xs: Vec<f32> = (0..n).map(|_| res.next(&mut rng)).collect();
+        let var = xs.iter().skip(1000).map(|x| x * x).sum::<f32>() / (n - 1000) as f32;
+        assert!((var.sqrt() - 1.0).abs() < 0.05, "{}", var.sqrt());
     }
 }

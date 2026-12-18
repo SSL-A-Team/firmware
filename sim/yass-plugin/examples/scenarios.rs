@@ -8,7 +8,7 @@
 //! commands at 100 Hz. The scenarios match the host controller simulation's
 //! stage runs (hold, 180 deg turn, 0.5 m forward, 0.5 m sideways, diagonal
 //! with a 90 deg turn). Each scenario runs in a fresh yass process, so it
-//! starts from rest with full wheel motor I2T budgets like the host
+//! starts from rest like the host
 //! simulation's runs. The plugin's 1 kHz log is cut into the scenario window
 //! and scored; the plugin also writes controller stage captures for
 //! `controls/analysis/hf_stage_check.py`.
@@ -365,7 +365,7 @@ struct Metrics {
     head_rms_deg: f32,
     path_dev_mm: f32,
     i_max: f32,
-    /// Fraction of the run any wheel motor was torque (I2T) limited.
+    /// Fraction of the run any wheel motor was current limited.
     torque_limited: f32,
 }
 
@@ -557,7 +557,7 @@ fn main() {
 
     println!(
         "\n{:<13} {:<5} {:>6} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>6} {:>6}",
-        "scenario", "", "settle", "fin mm", "fin deg", "lag mm", "rms mm", "rms deg", "path mm", "I max", "I2T %"
+        "scenario", "", "settle", "fin mm", "fin deg", "lag mm", "rms mm", "rms deg", "path mm", "I max", "Ilim %"
     );
     for (s, log_dir, (w0, w1, target)) in &runs {
         let (header, rows) = read_csv(&log_dir.join("blue0.csv"));

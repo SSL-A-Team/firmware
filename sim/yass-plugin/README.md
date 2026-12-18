@@ -13,15 +13,16 @@ Runs the A-Team robot body controller for simulated robots in
   brake / track) and per-wheel feed-forward current clamp.
 - sends each wheel's speed setpoint and feed-forward current to an emulated
   wheel motor board (`motor-controller/bin/wheel-torque`): 4000-count encoder
-  with a 100 Hz low-pass, P velocity loop (1.03 A/(rad/s), 1.45 rad/s
-  anti-jitter) plus the feed-forward current, 6.65 A clamp, I2T thermal budget
-  (11.3 A^2s above 2.16 A), and an ideal current loop limited by the bus voltage.
+  with a 100 Hz low-pass, P velocity loop (0.3 A/(rad/s), 1.57 rad/s
+  anti-jitter) plus the feed-forward current, 6.65 A clamp, and an ideal current
+  loop limited by the bus voltage.
   With `wheel_vel_control_enabled` off, or while active braking, the motors run
   current only, as on hardware.
 - turns the motor currents into a body acceleration with a drive and floor
   model (torque through the drive efficiency, Coulomb friction scaled by the
-  omni-wheel roller direction, stiction, optional wheel slip) and commands it to
-  yass as a local acceleration. yass integrates it and resolves collisions.
+  omni-wheel roller direction, stiction, wheel slip, per-wheel traction with
+  load transfer, drive vibration) and commands it to yass as a local
+  acceleration. yass integrates it and resolves collisions.
 - takes the IMU from the simulator state and the wheel speeds from the emulated
   motor boards. Kick, chip and dribbler requests map to yass kick and dribbler
   commands.
@@ -70,9 +71,10 @@ Options (all optional, under `firmware:`):
 | `discovery_address`, `discovery_port` | `224.4.20.69`, `42069` | The radio bridge's discovery group and port. |
 | `multicast_interface` | `127.0.0.1` | Interface hellos are sent on. |
 | `coms_hash` | this build's `software-communication` commit | Packet version sent in the hello (8 hex digits). The radio bridge ignores robots whose hash differs from its own. |
-| `vision_min_latency_ms` | `10` | Vision latency the estimator assumes (the real camera pipeline uses 56 ms). |
-| `plant` | the controller's model | Simulated drive and floor: `mass_kg`, `iz_kgm2`, `motor_torque_constant_nmpa`, `coulomb_xy_n`, `coulomb_w_nm`, `efficiency_xy`, `efficiency_w`, `static_friction_mult` (1), `wheel_slip_rads_per_a` (0). |
-| `motor` | the wheel firmware constants | Emulated motor board: `encoder_counts`, `encoder_lpf_hz`, `vel_kp_a_per_rads`, `vel_anti_jitter_rads`, `current_limit_a`, `continuous_current_a`, `i2t_budget_a2s`, `bus_voltage_v`, `resistance_ohm`, `ke_v_per_rads`. |
+| `controller_params` | none | Controller radio parameters applied at startup, by `ParameterName`, e.g. `VISION_TIMING: [0.056, 0.13]`. The estimator assumes the real 56 ms vision latency by default: add it with `sensors.vision_latency_ms` or lower `VISION_TIMING`. |
+| `plant` | the controller's model | Simulated drive and floor (`src/plant.rs`): `mass_kg`, `iz_kgm2`, `motor_torque_constant_nmpa`, `coulomb_xy_n`, `coulomb_w_nm`, `efficiency_xy`, `efficiency_w`, `efficiency_y_ratio`, `wheel_torque_scale`, `static_friction_mult`, wheel slip (`wheel_slip_rads_per_a`, `slip_speed_x/y`, `slip_speed_wheel`), `com_offset_m`, drive vibration (`vibration_force_n`, `vibration_torque_nm`, `vibration_hz`, `vibration_q`), traction (`traction_mu` (0 = unlimited grip), `traction_kinetic_ratio`, `com_height_m`, `wheel_inertia_kgm2`). |
+| `motor` | the wheel firmware constants | Emulated motor board: `encoder_counts`, `encoder_lpf_hz`, `vel_kp_a_per_rads`, `vel_anti_jitter_rads`, `current_limit_a`, `bus_voltage_v`, `resistance_ohm`, `ke_v_per_rads`. |
+| `sensors` | ideal | Sensor and radio imperfections (`src/sensors.rs`): `radio_latency_ms`, `radio_jitter_ms`, `vision_latency_ms`, `vision_jitter_ms`, `vision_drop_prob`, `vision_noise_xy_m`, `vision_noise_th_rad`, `gyro_noise_radps`, `gyro_bias_radps`, `accel_noise_mps2`, `accel_bias_mps2`, `accel_lpf`, `seed`. |
 | `com_offset_m` | `[-0.0017, 0]` | yass body center of mass relative to the pose origin (robot frame). yass rotates bodies about the center of mass; the plugin moves the robot about its origin, as the drive does. The default is for yass's default robot shape. |
 | `log_dir` | off | Per-robot logs: `blue<id>.csv` (1 kHz controller and simulator signals) and `blue<id>_hfcap_stages_<n>.log` (controller stage captures in the control board's `hf-capture-stages` format, one per continuous tracking segment). |
 | `sticky_dribbler` | `true` | Dribbler holds the ball instead of spinning it. |
@@ -86,7 +88,7 @@ emulated 56 ms pipeline latency, `GlobalPosition` commands at 100 Hz) and runs
 the host controller simulation's stage scenarios (hold, 180 deg turn, 0.5 m
 forward, 0.5 m sideways, 0.4/0.4 m with a 90 deg turn), each in a fresh yass
 process. It reports settle time, final error, tracking lag, path deviation,
-peak motor current and time spent I2T limited:
+peak motor current and time spent current limited:
 
 ```shell
 cargo build --release
@@ -104,6 +106,25 @@ python3 controls/analysis/hf_stage_check.py \
 
 With noise-free vision a pure x or y move has no rotation at all, which leaves
 two checks of `hf_stage_check.py` without samples (NaN); add `--vision-noise`.
+
+## Replaying real captures
+
+`examples/replay.rs` runs the same robot core (controller, motor boards,
+plant, sensors) without yass or the software stack against a recorded command
+stream, much faster than real time, and writes the telemetry the simulated
+robot would have sent. `tools/` turns a capture bag (extracted with the
+capture's `bag_extract.py`) into replay inputs and scores sim against real per
+move and direction (tracking, overshoot, heading deviation, settle time,
+current, hold jitter, vision timing):
+
+```shell
+python3 tools/bag_to_replay.py star1_amax15.npz --out /tmp/star1
+cargo run --release --example replay -- --config robot.yaml \
+    --commands /tmp/star1.cmd.csv --init $(cat /tmp/star1.init) --out /tmp/star1.sim.csv
+python3 tools/compare.py /tmp/star1 --sim /tmp/star1.sim.csv
+```
+
+`--config` takes the same keys as the yass `firmware:` block.
 
 ## Notes
 

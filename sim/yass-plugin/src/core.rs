@@ -7,7 +7,7 @@
 
 use crate::motor::{MotorBoardParams, WheelMotorBoard};
 use crate::plant::{DrivePlant, PlantParams};
-use crate::sensors::{Rng, SensorParams};
+use crate::sensors::{Resonator, Rng, SensorParams};
 use ateam_common_packets::bindings::{
     BasicControl, BasicTelemetry, CcmMotionControlType, ExtendedTelemetry, ParameterCommand,
     PowerTelemetry,
@@ -76,6 +76,10 @@ pub struct RobotCore {
     last_cmd: BasicControl,
     ticks_since_cmd: u32,
     accel_filtered: [f32; 2],
+    /// Drive vibration (force x, force y, torque).
+    vibration: [Resonator; 3],
+    /// The motors were driven last tick.
+    motors_driven: bool,
     tick: u32,
 }
 
@@ -103,6 +107,8 @@ impl RobotCore {
             last_cmd: BasicControl::default(),
             ticks_since_cmd: u32::MAX / 2,
             accel_filtered: [0.0; 2],
+            vibration: [Resonator::new(plant.vibration_hz, plant.vibration_q, DT); 3],
+            motors_driven: false,
             tick: 0,
         })
     }
@@ -270,6 +276,7 @@ impl RobotCore {
             }
         };
         let (wheel_ff_ma, _) = clamp_ff_current_ma(wheel_current_cmd);
+        self.motors_driven = drive != DriveMode::Off;
 
         // Motor boards: encoders over the last period, then the new command.
         let prev_current = Vector4f::from_fn(|i, _| self.motors[i].current_a());
@@ -278,7 +285,11 @@ impl RobotCore {
             m.step(wheel_vel_true[i] * DT, wheel_vel_true[i], wheel_vel_cmd[i], wheel_ff_ma[i] as i16);
         }
         let wheel_current = Vector4f::from_fn(|i, _| self.motors[i].current_a());
-        let accel_local = self.plant.accel_local(&body.vel_local, &wheel_current, DT);
+        let mut accel_local = self.plant.accel_local(&body.vel_local, &wheel_current, DT);
+        if self.motors_driven {
+            let v = [0, 1, 2].map(|i| self.vibration[i].next(&mut self.rng));
+            accel_local += self.plant.vibration_accel(v);
+        }
 
         (
             TickOutput {

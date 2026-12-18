@@ -29,11 +29,51 @@ pub struct PlantParams {
     /// Drive efficiency, linear and angular.
     pub efficiency_xy: f32,
     pub efficiency_w: f32,
+    /// Sideways drive efficiency relative to forward: the linear efficiency
+    /// is `efficiency_xy` for forward force and `efficiency_xy *
+    /// efficiency_y_ratio` for sideways force (interpolated by the squared
+    /// direction cosines in between).
+    pub efficiency_y_ratio: f32,
+    /// Per-wheel drive torque scale (motor and wheel differences; front-left,
+    /// back-left, back-right, front-right).
+    pub wheel_torque_scale: [f32; 4],
     /// Static friction at rest, as a multiple of the Coulomb friction.
     pub static_friction_mult: f32,
-    /// Wheel slip: measured wheel speed offset per amp of linear drive current
-    /// ((rad/s)/A), faded in over the first 5 cm/s of body speed.
+    /// Wheel slip: measured wheel speed offset per amp of the wheel's own
+    /// current ((rad/s)/A), faded in over the first 5 cm/s of body speed.
     pub wheel_slip_rads_per_a: f32,
+    /// Speed slip: the wheels turn faster than the body by this fraction of
+    /// their kinematic speed, for forward (x) and sideways (y) body motion
+    /// (interpolated by the squared direction cosines in between).
+    pub slip_speed_x: f32,
+    pub slip_speed_y: f32,
+    /// Per-wheel speed slip added to the directional one (front-left,
+    /// back-left, back-right, front-right).
+    pub slip_speed_wheel: [f32; 4],
+    /// Center of mass relative to the robot origin, robot frame (m). The wheel
+    /// forces act about the origin, so a lateral offset turns the robot when
+    /// it accelerates.
+    pub com_offset_m: [f32; 2],
+    /// Drive vibration while the motors are driven: narrow-band force (N, per
+    /// axis) and torque (N*m) disturbances around `vibration_hz` (standard
+    /// deviations), with band quality factor `vibration_q`.
+    pub vibration_force_n: f32,
+    pub vibration_torque_nm: f32,
+    pub vibration_hz: f32,
+    pub vibration_q: f32,
+    /// Wheel traction: a wheel grips while its ground force stays below
+    /// `traction_mu` times its normal load, then breaks loose and transmits
+    /// only `traction_mu * traction_kinetic_ratio` times the load against its
+    /// spin (which the encoder sees) until the spin stops. 0 disables it
+    /// (unlimited grip).
+    pub traction_mu: f32,
+    pub traction_kinetic_ratio: f32,
+    /// Center of mass height (m): load transfer between the wheels under
+    /// acceleration.
+    pub com_height_m: f32,
+    /// Wheel and motor rotor inertia at the wheel (kg*m^2): how fast a loose
+    /// wheel spins up.
+    pub wheel_inertia_kgm2: f32,
 }
 
 impl Default for PlantParams {
@@ -47,8 +87,22 @@ impl Default for PlantParams {
             coulomb_w_nm: p.coulomb_w_nm,
             efficiency_xy: p.efficiency_xy,
             efficiency_w: p.efficiency_w,
+            efficiency_y_ratio: 1.0,
+            wheel_torque_scale: [1.0; 4],
             static_friction_mult: 1.0,
             wheel_slip_rads_per_a: 0.0,
+            slip_speed_x: 0.0,
+            slip_speed_y: 0.0,
+            slip_speed_wheel: [0.0; 4],
+            com_offset_m: [0.0, 0.0],
+            vibration_force_n: 0.0,
+            vibration_torque_nm: 0.0,
+            vibration_hz: 22.0,
+            vibration_q: 2.0,
+            traction_mu: 0.0,
+            traction_kinetic_ratio: 0.8,
+            com_height_m: 0.04,
+            wheel_inertia_kgm2: 3e-5,
         }
     }
 }
@@ -72,6 +126,14 @@ impl PlantParams {
 pub struct DrivePlant {
     params: PlantParams,
     model: RobotModel,
+    /// Wheel contact positions, robot frame (m).
+    wheel_pos: [Vector2f; 4],
+    wheel_radius_m: f32,
+    /// Wheels slipping on the floor, and their spin above the ground speed (rad/s).
+    slipping: [bool; 4],
+    spin_rads: [f32; 4],
+    /// Last body acceleration (load transfer).
+    last_accel: Vector2f,
 }
 
 impl DrivePlant {
@@ -81,30 +143,139 @@ impl DrivePlant {
         phys.iz_kgm2 = params.iz_kgm2;
         phys.motor_torque_constant_nmpa = params.motor_torque_constant_nmpa;
         let model = RobotModel::new(phys).map_err(|e| format!("plant robot model: {e:?}"))?;
-        Ok(Self { params, model })
+        // Positions from the wheel drive directions: the drive direction is the
+        // position turned by +90 deg (wheel_mat in ateam_controls::robot_model).
+        let (sa, ca) = libm::sincosf(phys.alpha_rad);
+        let (sb, cb) = libm::sincosf(phys.beta_rad);
+        let drive = [
+            Vector2f::new(-ca, sa),
+            Vector2f::new(-cb, -sb),
+            Vector2f::new(cb, -sb),
+            Vector2f::new(ca, sa),
+        ];
+        let wheel_pos = drive.map(|d| Vector2f::new(d.y, -d.x) * phys.l_m);
+        Ok(Self {
+            params,
+            model,
+            wheel_pos,
+            wheel_radius_m: phys.r_m,
+            slipping: [false; 4],
+            spin_rads: [0.0; 4],
+            last_accel: Vector2f::zeros(),
+        })
+    }
+
+    /// Wheels currently slipping on the floor.
+    pub fn slipping(&self) -> [bool; 4] {
+        self.slipping
+    }
+
+    /// Normal load per wheel (N) at body acceleration `a`, with load transfer
+    /// from the center of mass height (least-norm distribution over the four
+    /// contacts; never below 5 % of the static load).
+    fn wheel_loads(&self, a: Vector2f) -> [f32; 4] {
+        let p = &self.params;
+        let sx: f32 = self.wheel_pos.iter().map(|q| q.x * q.x).sum();
+        let sy: f32 = self.wheel_pos.iter().map(|q| q.y * q.y).sum();
+        let n0 = p.mass_kg * 9.81 / 4.0;
+        self.wheel_pos.map(|q| {
+            (n0 - p.mass_kg * p.com_height_m * (a.x * q.x / sx + a.y * q.y / sy)).max(0.05 * n0)
+        })
+    }
+
+    /// Wheel torques (N*m) that reach the floor from the motor torques, with
+    /// the traction limit; steps the slip state over `dt`.
+    fn traction(&mut self, motor_torque: Vector4f, dt: f32) -> Vector4f {
+        let p = self.params;
+        if p.traction_mu <= 0.0 {
+            return motor_torque;
+        }
+        let loads = self.wheel_loads(self.last_accel);
+        let r = self.wheel_radius_m;
+        Vector4f::from_fn(|i, _| {
+            let tau = motor_torque[i];
+            let grip = p.traction_mu * loads[i] * r;
+            let kinetic = grip * p.traction_kinetic_ratio;
+            if !self.slipping[i] {
+                if libm::fabsf(tau) <= grip {
+                    return tau;
+                }
+                self.slipping[i] = true;
+                self.spin_rads[i] = 0.0;
+            }
+            let dir = if libm::fabsf(self.spin_rads[i]) > 1e-3 {
+                libm::copysignf(1.0, self.spin_rads[i])
+            } else {
+                libm::copysignf(1.0, tau)
+            };
+            let floor = kinetic * dir;
+            let spin = self.spin_rads[i] + (tau - floor) / p.wheel_inertia_kgm2 * dt;
+            if spin * dir <= 0.0 && libm::fabsf(tau) <= kinetic {
+                // spin stopped and the wheel can hold: grip again
+                self.slipping[i] = false;
+                self.spin_rads[i] = 0.0;
+                return tau;
+            }
+            self.spin_rads[i] = spin;
+            floor
+        })
+    }
+
+    pub fn params(&self) -> &PlantParams {
+        &self.params
+    }
+
+    /// Acceleration of a unit-variance drive vibration sample `v` (force x,
+    /// force y, torque).
+    pub fn vibration_accel(&self, v: [f32; 3]) -> Vector3f {
+        let p = &self.params;
+        Vector3f::new(
+            v[0] * p.vibration_force_n / p.mass_kg,
+            v[1] * p.vibration_force_n / p.mass_kg,
+            v[2] * p.vibration_torque_nm / p.iz_kgm2,
+        )
     }
 
     /// Wheel speeds (rad/s) at the local body velocity `vel_local`, including
-    /// slip from the wheel currents.
+    /// the speed slip and the slip from the wheel currents.
     pub fn wheel_speeds(&self, vel_local: &Vector3f, wheel_current_a: &Vector4f) -> Vector4f {
-        let m = &self.model;
-        let kt = self.params.motor_torque_constant_nmpa;
-        let a = m.transform_wheel2accel_local() * (wheel_current_a * kt);
-        let linear_current =
-            m.torques_to_currents(m.transform_accel2wheel_local() * Vector3f::new(a.x, a.y, 0.0));
-        let slide = (libm::hypotf(vel_local.x, vel_local.y) / 0.05).min(1.0);
-        m.transform_vel2wheel_local() * vel_local
-            + linear_current * (self.params.wheel_slip_rads_per_a * slide)
+        let p = &self.params;
+        let speed = libm::hypotf(vel_local.x, vel_local.y);
+        let slide = (speed / 0.05).min(1.0);
+        let speed_slip = if speed > 1e-6 {
+            let (c, s) = (vel_local.x / speed, vel_local.y / speed);
+            p.slip_speed_x * c * c + p.slip_speed_y * s * s
+        } else {
+            0.0
+        };
+        let kinematic = self.model.transform_vel2wheel_local() * vel_local;
+        Vector4f::from_fn(|i, _| {
+            kinematic[i] * (1.0 + speed_slip + p.slip_speed_wheel[i])
+                + wheel_current_a[i] * p.wheel_slip_rads_per_a * slide
+                + self.spin_rads[i]
+        })
     }
 
     /// Local body acceleration over a step of `dt` from the wheel currents at
     /// local velocity `vel_local`. Friction never reverses the motion within the
     /// step (it stops the body instead).
-    pub fn accel_local(&self, vel_local: &Vector3f, wheel_current_a: &Vector4f, dt: f32) -> Vector3f {
+    pub fn accel_local(&mut self, vel_local: &Vector3f, wheel_current_a: &Vector4f, dt: f32) -> Vector3f {
+        let p = &self.params;
+        let torque =
+            Vector4f::from_fn(|i, _| wheel_current_a[i] * p.motor_torque_constant_nmpa * p.wheel_torque_scale[i]);
+        let torque = self.traction(torque, dt);
         let p = &self.params;
         let m = &self.model;
-        let a = m.transform_wheel2accel_local() * (wheel_current_a * p.motor_torque_constant_nmpa);
-        let f_drive = Vector2f::new(a.x, a.y) * (p.efficiency_xy * p.mass_kg);
+        let a = m.transform_wheel2accel_local() * torque;
+        let a_xy = Vector2f::new(a.x, a.y);
+        let a_n = a_xy.norm();
+        let eff_xy = if a_n > 1e-9 {
+            let s2 = (a.y / a_n) * (a.y / a_n);
+            p.efficiency_xy * (1.0 + (p.efficiency_y_ratio - 1.0) * s2)
+        } else {
+            p.efficiency_xy
+        };
+        let f_drive = a_xy * (eff_xy * p.mass_kg);
         let t_drive = a.z * p.efficiency_w * p.iz_kgm2;
 
         let v_xy = Vector2f::new(vel_local.x, vel_local.y);
@@ -143,7 +314,18 @@ impl DrivePlant {
                 acc
             }
         };
-        Vector3f::new(acc_xy.x, acc_xy.y, acc_w)
+        self.last_accel = acc_xy;
+        let p = &self.params;
+        let [rx, ry] = p.com_offset_m;
+        if rx == 0.0 && ry == 0.0 {
+            return Vector3f::new(acc_xy.x, acc_xy.y, acc_w);
+        }
+        // The net force accelerates the center of mass and, acting at the
+        // origin, turns the body about it; return the origin's acceleration.
+        let f = acc_xy * p.mass_kg;
+        let alpha = acc_w - (rx * f.y - ry * f.x) / p.iz_kgm2;
+        let acc_o = acc_xy - Vector2f::new(-ry, rx) * alpha + Vector2f::new(rx, ry) * (w * w);
+        Vector3f::new(acc_o.x, acc_o.y, alpha)
     }
 }
 
@@ -164,7 +346,7 @@ mod tests {
 
     #[test]
     fn frictionless_drive_matches_the_robot_model() {
-        let plant = DrivePlant::new(frictionless()).unwrap();
+        let mut plant = DrivePlant::new(frictionless()).unwrap();
         let model = RobotModel::new(RobotPhysicalParams::default()).unwrap();
         let accel = Vector3f::new(1.0, -0.5, 3.0);
         let currents = model.torques_to_currents(model.transform_accel2wheel_local() * accel);
@@ -174,7 +356,7 @@ mod tests {
 
     #[test]
     fn friction_stops_a_coasting_robot_without_reversing() {
-        let plant = DrivePlant::new(PlantParams::host_sim()).unwrap();
+        let mut plant = DrivePlant::new(PlantParams::host_sim()).unwrap();
         let mut v = Vector3f::new(0.2, -0.1, 2.0);
         for _ in 0..1000 {
             v += plant.accel_local(&v, &Vector4f::zeros(), 1e-3) * 1e-3;
@@ -183,8 +365,32 @@ mod tests {
     }
 
     #[test]
+    fn traction_limit_breaks_grip_and_spins_the_wheel() {
+        let mut p = frictionless();
+        p.traction_mu = 0.5;
+        let mut plant = DrivePlant::new(p).unwrap();
+        // within grip: unchanged
+        let small = plant.accel_local(&Vector3f::zeros(), &Vector4f::new(-0.5, -0.5, 0.5, 0.5), 1e-3);
+        assert!(plant.slipping().iter().all(|s| !s));
+        // a sideways command far past grip: the wheels break loose, the drive
+        // force is capped and the encoders see the spin
+        let big_i = Vector4f::new(-6.0, -6.0, 6.0, 6.0);
+        let mut a = Vector3f::zeros();
+        for _ in 0..20 {
+            a = plant.accel_local(&Vector3f::zeros(), &big_i, 1e-3);
+        }
+        assert!(plant.slipping().iter().any(|s| *s));
+        let ideal = DrivePlant::new(frictionless()).unwrap().model.transform_wheel2accel_local()
+            * (big_i * p.motor_torque_constant_nmpa);
+        assert!(a.xy().norm() < 0.6 * ideal.xy().norm(), "{a:?} vs {ideal:?}");
+        assert!(small.xy().norm() > 0.0);
+        let spin = plant.wheel_speeds(&Vector3f::zeros(), &Vector4f::zeros());
+        assert!(spin.iter().any(|w| w.abs() > 1.0), "{spin:?}");
+    }
+
+    #[test]
     fn stiction_holds_against_a_small_drive() {
-        let plant = DrivePlant::new(PlantParams::host_sim()).unwrap();
+        let mut plant = DrivePlant::new(PlantParams::host_sim()).unwrap();
         let a = plant.accel_local(&Vector3f::zeros(), &Vector4f::new(0.1, 0.1, -0.1, -0.1), 1e-3);
         assert_eq!(a, Vector3f::zeros());
     }
