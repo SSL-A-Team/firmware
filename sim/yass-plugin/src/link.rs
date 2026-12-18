@@ -12,7 +12,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::io::ErrorKind;
 use std::mem::size_of;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
-use crate::sensors::{sample_telemetry_jitter_ms, Rng};
+use crate::sensors::{telemetry_delay_trace_ms, Rng, TELEMETRY_DELAY_TRACE_PERIOD_S};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -109,6 +109,8 @@ pub struct RadioLink {
     outbox: VecDeque<(Instant, SocketAddrV4, Vec<u8>)>,
     uplink_latency: Duration,
     uplink_jitter_scale: f32,
+    /// Start of the delay trace replay: (wall time, trace offset in s).
+    uplink_trace_start: Option<(Instant, f32)>,
     uplink_rng: Rng,
 }
 
@@ -138,6 +140,7 @@ impl RadioLink {
             outbox: VecDeque::new(),
             uplink_latency: Duration::ZERO,
             uplink_jitter_scale: 0.0,
+            uplink_trace_start: None,
             uplink_rng: Rng::new(0x7E1E_0000 ^ robot_id as u64),
         })
     }
@@ -148,6 +151,20 @@ impl RadioLink {
         self.uplink_latency = Duration::from_secs_f32(latency_ms.max(0.0) / 1e3);
         self.uplink_jitter_scale = jitter_scale.max(0.0);
         self.uplink_rng = Rng::new(seed ^ 0x7E1E_0000 ^ self.robot_id as u64);
+    }
+
+    /// Measured delay variation (ms) at `now`, replayed from the real trace by
+    /// time from a random start (per robot), looping.
+    fn trace_delay_ms(&mut self, now: Instant) -> f32 {
+        let trace = telemetry_delay_trace_ms();
+        if trace.is_empty() {
+            return 0.0;
+        }
+        let span = trace.len() as f32 * TELEMETRY_DELAY_TRACE_PERIOD_S;
+        let rng = &mut self.uplink_rng;
+        let (t0, offset) = *self.uplink_trace_start.get_or_insert_with(|| (now, rng.uniform() * span));
+        let t = (now.duration_since(t0).as_secs_f32() + offset) % span;
+        trace[((t / TELEMETRY_DELAY_TRACE_PERIOD_S) as usize).min(trace.len() - 1)]
     }
 
     /// Send the queued outbound packets whose delay has elapsed.
@@ -254,7 +271,7 @@ impl RadioLink {
             let _ = self.socket.send_to(&bytes, peer);
             return;
         }
-        let jitter_ms = self.uplink_jitter_scale * sample_telemetry_jitter_ms(&mut self.uplink_rng);
+        let jitter_ms = self.uplink_jitter_scale * self.trace_delay_ms(now);
         let mut due = now + self.uplink_latency + Duration::from_secs_f32(jitter_ms / 1e3);
         // In order: a delayed packet holds back the ones behind it.
         if let Some((last_due, _, _)) = self.outbox.back() {

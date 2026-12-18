@@ -17,10 +17,9 @@ pub struct SensorParams {
     /// Outbound radio (telemetry) latency (ms): minimum one-way delay of every
     /// packet the robot sends.
     pub telemetry_latency_ms: f32,
-    /// Scale of the measured telemetry jitter added on top of
-    /// `telemetry_latency_ms` (0 = none, 1 = the real robot's distribution, see
-    /// [`TELEMETRY_JITTER_QUANTILES_MS`]). Packets stay in order, so a late
-    /// packet holds back the ones behind it, as on the real link.
+    /// Scale of the real robot's measured telemetry delay variation added on
+    /// top of `telemetry_latency_ms` (0 = none, 1 = as measured; replayed from
+    /// [`telemetry_delay_trace_ms`] by time, from a random start per robot).
     pub telemetry_jitter_scale: f32,
     /// Vision latency added on top of the radio latency (ms), plus a uniform
     /// random jitter in [0, `vision_jitter_ms`). The simulator's vision arrives
@@ -68,24 +67,26 @@ impl Default for SensorParams {
     }
 }
 
-/// Real robot 2 telemetry delay above its minimum (ms) at cumulative
-/// probabilities 0, 5, 50, 95, 99 and 100 % (TDP capture `latency1`, 60 s, 6000
-/// packets: host receive time minus robot tick time, clock offset and drift
-/// removed). The tail comes from radio stalls.
-pub const TELEMETRY_JITTER_QUANTILES_MS: [(f32, f32); 6] =
-    [(0.0, 0.0), (0.05, 0.9), (0.5, 5.7), (0.95, 13.5), (0.99, 45.6), (1.0, 127.0)];
+/// Real robot 2 telemetry delay above its minimum (ms), one value per packet in
+/// order (TDP capture `latency1`: 60 s at ~100 Hz, host receive time minus robot
+/// tick time with the clock offset and drift removed). Replaying the sequence
+/// keeps both the distribution (p50 6, p95 14, p99 46, max 127 ms) and its
+/// correlation in time: delays drift and stall rather than jump per packet.
+const TELEMETRY_DELAY_TRACE: &str = include_str!("../config/telemetry_delay_robot2.txt");
 
-/// Sample the measured telemetry jitter (ms) by inverse-CDF interpolation.
-pub fn sample_telemetry_jitter_ms(rng: &mut Rng) -> f32 {
-    let u = rng.uniform();
-    let q = &TELEMETRY_JITTER_QUANTILES_MS;
-    for w in q.windows(2) {
-        let ((p0, v0), (p1, v1)) = (w[0], w[1]);
-        if u <= p1 {
-            return v0 + (v1 - v0) * (u - p0) / (p1 - p0);
-        }
-    }
-    q[q.len() - 1].1
+/// Packet spacing of [`TELEMETRY_DELAY_TRACE`] (s).
+pub const TELEMETRY_DELAY_TRACE_PERIOD_S: f32 = 0.0099;
+
+/// The measured telemetry delay trace (ms).
+pub fn telemetry_delay_trace_ms() -> &'static [f32] {
+    static TRACE: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    TRACE.get_or_init(|| {
+        TELEMETRY_DELAY_TRACE
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .filter_map(|l| l.trim().parse().ok())
+            .collect()
+    })
 }
 
 /// Small deterministic random source (SplitMix64) with uniform and Gaussian
@@ -172,18 +173,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn telemetry_jitter_matches_measured_quantiles() {
-        let mut r = Rng::new(3);
-        let n = 200_000;
-        let mut xs: Vec<f32> = (0..n).map(|_| sample_telemetry_jitter_ms(&mut r)).collect();
-        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        for &(p, v) in &TELEMETRY_JITTER_QUANTILES_MS[1..5] {
-            let got = xs[(p * n as f32) as usize];
-            // the tail above p99 is steep (45.6 -> 127 ms over 1 %), so allow more there
-            let tol = if p > 0.98 { 0.15 } else { 0.05 };
-            assert!((got - v).abs() < tol * v + 0.1, "p{p}: {got} vs {v}");
-        }
-        assert!(*xs.last().unwrap() <= 127.0);
+    fn telemetry_delay_trace_loads() {
+        let mut t = telemetry_delay_trace_ms().to_vec();
+        assert!(t.len() > 6000);
+        t.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let p50 = t[t.len() / 2];
+        assert!((5.0..7.0).contains(&p50), "p50 {p50}");
+        assert!(*t.last().unwrap() <= 127.0);
     }
 
     #[test]
