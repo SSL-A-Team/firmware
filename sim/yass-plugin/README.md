@@ -149,13 +149,18 @@ the yass config, or pass it to the replay as `--config`.
   captures in parallel (Nelder-Mead; `--param plant.x=x0:lo:hi`, `--seeds N`
   averages the noise), logging every evaluation and scoring held-out captures.
 
-To watch a capture next to the simulated robot, play its commands and the real
-robot's vision track (as an unused robot id) together:
+To watch a capture next to the simulated robot, relay the real robot's raw
+vision into the live stack as an unused id (`tools/ghost_vision.py`) and play
+the capture's commands and vision together:
 
 ```shell
-ros2 bag play BAG --topics /robot_motion_commands/robot2 /blue_team/robot2 \
-    --remap /blue_team/robot2:=/blue_team/robot8
+python3 tools/ghost_vision.py --robot 2 --as-id 8 &
+ros2 bag play BAG --topics /robot_motion_commands/robot2 /vision_messages \
+    --remap /vision_messages:=/ghost/vision_messages
 ```
+
+(Remapping the bag's `/blue_team/robot2` to another id flickers: the live
+vision filter publishes every id, unseen ones as not visible.)
 
 ## Notes
 
