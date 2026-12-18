@@ -532,7 +532,10 @@ impl<const LENGTH: usize, const DEPTH: usize, const DEBUG: bool>
                 let mut buf = self.queue_rx.try_enqueue_override().expect("multiple threads concurrently attempted to bind an internal queue buffer to dma");
                 if buf.evicted() {
                     // Single writer (read task); load/store avoids RMW atomics on thumbv6m.
-                    self.rx_evictions.store(self.rx_evictions.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
+                    self.rx_evictions.store(
+                        self.rx_evictions.load(Ordering::Relaxed).wrapping_add(1),
+                        Ordering::Relaxed,
+                    );
                 }
                 match select(
                     rx.read_until_idle(buf.data()),
@@ -552,7 +555,10 @@ impl<const LENGTH: usize, const DEPTH: usize, const DEBUG: bool>
                         } else {
                             // Framing and Parity Error occur here
                             //defmt::warn!("uart rx error: {}", len);
-                            self.rx_errors.store(self.rx_errors.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
+                            self.rx_errors.store(
+                                self.rx_errors.load(Ordering::Relaxed).wrapping_add(1),
+                                Ordering::Relaxed,
+                            );
                             buf.cancel();
                         }
                     }
