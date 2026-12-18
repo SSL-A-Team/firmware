@@ -57,12 +57,12 @@ def set_path(cfg: dict, path: str, value: float):
 
 
 def run_one(job):
-    caps, name, config_path, out_dir = job
+    caps, name, config_path, out_dir, seed = job
     prefix = os.path.join(caps, name)
-    out = os.path.join(out_dir, name + ".sim.csv")
+    out = os.path.join(out_dir, f"{name}.{seed}.sim.csv")
     init = open(prefix + ".init").read().strip()
-    subprocess.run([REPLAY, "--config", config_path, "--commands", prefix + ".cmd.csv", "--init", init, "--out", out],
-                   check=True, capture_output=True)
+    subprocess.run([REPLAY, "--config", config_path, "--commands", prefix + ".cmd.csv", "--init", init, "--out", out,
+                    "--seed", str(seed)], check=True, capture_output=True)
     res, cmd, rp, sp = score(prefix, out)
     t_from = cmd["t"][np.argmax(cmd["mode"] != 0)] + 2.0
     ser = series_rms(rp, sp, t_from)
@@ -76,15 +76,15 @@ def run_one(job):
     return name, ser, groups
 
 
-def evaluate(pool, caps, names, cfg):
+def evaluate(pool, caps, names, cfg, seeds=(0,)):
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "config.yaml")
         with open(path, "w") as f:
             yaml.safe_dump(cfg, f)
-        results = list(pool.map(run_one, [(caps, n, path, d) for n in names]))
+        results = list(pool.map(run_one, [(caps, n, path, d, sd) for n in names for sd in seeds]))
     groups, per_run = {}, {}
-    for name, ser, g in results:
-        per_run[name] = ser
+    for (name, ser, g), sd in zip(results, [sd for _ in names for sd in seeds]):
+        per_run[f"{name}#{sd}" if len(seeds) > 1 else name] = ser
         for k, v in g.items():
             gg = groups.setdefault(k, {"real": [], "sim": []})
             gg["real"] += v["real"]
@@ -155,6 +155,7 @@ def main():
     ap.add_argument("--param", action="append", default=[], help="path=x0:lo:hi")
     ap.add_argument("--max-evals", type=int, default=150)
     ap.add_argument("--step", type=float, default=0.15, help="initial simplex step, fraction of each range")
+    ap.add_argument("--seeds", type=int, default=1, help="noise seeds per capture (averages the noise)")
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     ap.add_argument("--out", required=True)
     ap.add_argument("--log", required=True)
@@ -184,7 +185,7 @@ def main():
     with ProcessPoolExecutor(args.workers) as pool:
         def f(u):
             cfg, vals = config_for(u)
-            obj, parts, _ = evaluate(pool, args.caps, args.train, cfg)
+            obj, parts, _ = evaluate(pool, args.caps, args.train, cfg, range(args.seeds))
             n_eval[0] += 1
             mark = ""
             if obj < best["obj"]:
@@ -210,7 +211,7 @@ def main():
         summary = ["best: obj %.3f " % best["obj"] + " ".join(f"{k}={v:.4g}" for k, v in best["vals"].items())]
         if args.holdout:
             for label, cfg in (("start", config_for(u0)[0]), ("best", best["cfg"])):
-                obj, parts, per_run = evaluate(pool, args.caps, args.holdout, cfg)
+                obj, parts, per_run = evaluate(pool, args.caps, args.holdout, cfg, range(args.seeds))
                 summary.append(f"holdout {label}: obj {obj:.3f} pos {parts['pos_mm']:.1f}mm hdg {parts['hdg_deg']:.2f}deg "
                                f"moves {parts['move_mismatch']:.2f}")
         for s in summary:
