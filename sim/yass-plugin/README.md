@@ -126,10 +126,44 @@ python3 tools/compare.py /tmp/star1 --sim /tmp/star1.sim.csv
 
 `--config` takes the same keys as the yass `firmware:` block.
 
+## Robot profile
+
+`config/robot2.yaml` is robot 2 as captured on 15-16 Dec 2026: its controller
+radio parameters, and the plant and sensors fitted to the captures (drive
+efficiency by axis, Coulomb and viscous friction, encoder speed slip, drive
+vibration, vision latency and noise, and a per-wheel traction limit with load
+transfer for wheel slip at high accelerations). Paste it under `firmware:` in
+the yass config, or pass it to the replay as `--config`.
+
+## Live replay and fitting
+
+- `tools/live_replay.py` plays a capture's driver commands
+  (`/robot_motion_commands/robot<R>`) with `ros2 bag play` through the running
+  radio bridge to the robot in yass (teleported to the capture's start pose
+  through yass's control port) and records its extended telemetry in the
+  replay output format. Nothing else may command the robot (no kenobi).
+- `tools/score_runs.py` scores many runs: rms sim - real of pose, heading,
+  speed and tracking error, and per-move metrics by experiment, direction and
+  acceleration (sim time aligned on the firmware trajectory).
+- `tools/fit_plant.py` fits config parameters with offline replays of many
+  captures in parallel (Nelder-Mead; `--param plant.x=x0:lo:hi`, `--seeds N`
+  averages the noise), logging every evaluation and scoring held-out captures.
+
+To watch a capture next to the simulated robot, play its commands and the real
+robot's vision track (as an unused robot id) together:
+
+```shell
+ros2 bag play BAG --topics /robot_motion_commands/robot2 /blue_team/robot2 \
+    --remap /blue_team/robot2:=/blue_team/robot8
+```
+
 ## Notes
 
-- yass must step at 1 ms (`yass_headless` does). The robot clock is wall time,
-  like the vision timestamps, so the simulation should keep up with real time.
+- yass must step at 1 ms (`yass_headless` does). The robot clock is simulated
+  time (the sum of the frame periods); vision capture timestamps, which arrive
+  on the wall clock, are mapped to it through the recent frames (`clock.rs`).
+  The software stack runs on the wall clock, so yass should still keep up with
+  real time.
 - Without a game controller the radio bridge sends HALT, and the robots brake,
   as on hardware.
 - The yass plugin interface passes structs by value, so `yass-corelib` in
