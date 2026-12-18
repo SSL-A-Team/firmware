@@ -37,9 +37,14 @@ impl SimRobot {
         for p in config.controller_parameters()? {
             core.apply_parameter(&p);
         }
-        let link = RadioLink::new(config, id, blue).map_err(|e| {
+        let mut link = RadioLink::new(config, id, blue).map_err(|e| {
             format!("cannot open radio on {}:{}: {e}", config.robot_ip(id), config.discovery_port)
         })?;
+        link.set_uplink_delay(
+            config.sensors.telemetry_latency_ms,
+            config.sensors.telemetry_jitter_scale,
+            config.sensors.seed.wrapping_add(seed),
+        );
         let log = match &config.log_dir {
             Some(dir) => Some(
                 RobotLog::new(dir, id, blue).map_err(|e| format!("cannot open log in {dir:?}: {e}"))?,
@@ -104,7 +109,7 @@ impl SimRobot {
 
         let (output, param_reply) = self.core.step(t_us, &body);
         if let Some(reply) = param_reply {
-            self.link.send_parameter_response(&reply);
+            self.link.send_parameter_response(&reply, now);
         }
         // Center of mass acceleration for the origin acceleration.
         let a = output.accel_local;
@@ -119,11 +124,13 @@ impl SimRobot {
 
         if self.core.periodic_telemetry_due() {
             self.link
-                .send_basic_telemetry(&self.core.basic_telemetry(bot.ball_sense, output.controller_reset));
+                .send_basic_telemetry(&self.core.basic_telemetry(bot.ball_sense, output.controller_reset), now);
         }
         if self.core.extended_telemetry_due() {
-            self.link.send_extended_telemetry(&self.core.extended_telemetry(t_us));
+            self.link.send_extended_telemetry(&self.core.extended_telemetry(t_us), now);
         }
+
+        self.link.flush(now);
 
         let mut command = RobotCommand { id: self.id, active: true, ..Default::default() };
         command.motion_command =

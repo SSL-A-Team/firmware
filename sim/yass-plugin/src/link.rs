@@ -12,6 +12,8 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::io::ErrorKind;
 use std::mem::size_of;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use crate::sensors::{sample_telemetry_jitter_ms, Rng};
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 const HEADER_LEN: usize = size_of::<RadioHeader>();
@@ -103,6 +105,11 @@ pub struct RadioLink {
     software_timeout: Duration,
     state: LinkState,
     buf: [u8; MAX_PACKET_LEN],
+    /// Outbound packets waiting for their simulated radio delay: (due, peer, bytes).
+    outbox: VecDeque<(Instant, SocketAddrV4, Vec<u8>)>,
+    uplink_latency: Duration,
+    uplink_jitter_scale: f32,
+    uplink_rng: Rng,
 }
 
 impl RadioLink {
@@ -128,7 +135,31 @@ impl RadioLink {
             software_timeout: Duration::from_millis(config.software_timeout_ms),
             state: LinkState::Hello { last_sent: None },
             buf: [0; MAX_PACKET_LEN],
+            outbox: VecDeque::new(),
+            uplink_latency: Duration::ZERO,
+            uplink_jitter_scale: 0.0,
+            uplink_rng: Rng::new(0x7E1E_0000 ^ robot_id as u64),
         })
+    }
+
+    /// Delay every outbound packet by `latency_ms` plus `jitter_scale` times the
+    /// measured telemetry jitter, keeping packets in order.
+    pub fn set_uplink_delay(&mut self, latency_ms: f32, jitter_scale: f32, seed: u64) {
+        self.uplink_latency = Duration::from_secs_f32(latency_ms.max(0.0) / 1e3);
+        self.uplink_jitter_scale = jitter_scale.max(0.0);
+        self.uplink_rng = Rng::new(seed ^ 0x7E1E_0000 ^ self.robot_id as u64);
+    }
+
+    /// Send the queued outbound packets whose delay has elapsed.
+    pub fn flush(&mut self, now: Instant) {
+        while let Some((due, peer, _)) = self.outbox.front() {
+            if *due > now {
+                break;
+            }
+            let peer = *peer;
+            let (_, _, bytes) = self.outbox.pop_front().unwrap();
+            let _ = self.socket.send_to(&bytes, peer);
+        }
     }
 
     pub fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
@@ -143,6 +174,7 @@ impl RadioLink {
     /// session after `software_timeout` of silence. Returns the received
     /// control and parameter packets; unsafe control packets (NaNs) are dropped.
     pub fn poll(&mut self, now: Instant) -> Vec<DataPacket> {
+        self.flush(now);
         let mut received = Vec::new();
         loop {
             let (len, _src) = match self.socket.recv_from(&mut self.buf) {
@@ -212,21 +244,35 @@ impl RadioLink {
             .send_to(&encode(CommandCode::CC_HELLO_REQ, &hello, false), self.discovery);
     }
 
-    fn send<T: Copy>(&self, command_code: CommandCode::Type, payload: &T) {
-        if let LinkState::Connected { peer, .. } = self.state {
-            let _ = self.socket.send_to(&encode(command_code, payload, false), peer);
+    fn send<T: Copy>(&mut self, command_code: CommandCode::Type, payload: &T, now: Instant) {
+        let LinkState::Connected { peer, .. } = self.state else {
+            return;
+        };
+        let bytes = encode(command_code, payload, false);
+        if self.uplink_latency.is_zero() && self.uplink_jitter_scale == 0.0 && self.outbox.is_empty()
+        {
+            let _ = self.socket.send_to(&bytes, peer);
+            return;
         }
+        let jitter_ms = self.uplink_jitter_scale * sample_telemetry_jitter_ms(&mut self.uplink_rng);
+        let mut due = now + self.uplink_latency + Duration::from_secs_f32(jitter_ms / 1e3);
+        // In order: a delayed packet holds back the ones behind it.
+        if let Some((last_due, _, _)) = self.outbox.back() {
+            due = due.max(*last_due);
+        }
+        self.outbox.push_back((due, peer, bytes));
+        self.flush(now);
     }
 
-    pub fn send_basic_telemetry(&self, telemetry: &BasicTelemetry) {
-        self.send(CommandCode::CC_TELEMETRY, telemetry);
+    pub fn send_basic_telemetry(&mut self, telemetry: &BasicTelemetry, now: Instant) {
+        self.send(CommandCode::CC_TELEMETRY, telemetry, now);
     }
 
-    pub fn send_extended_telemetry(&self, telemetry: &ExtendedTelemetry) {
-        self.send(CommandCode::CC_CONTROL_DEBUG_TELEMETRY, telemetry);
+    pub fn send_extended_telemetry(&mut self, telemetry: &ExtendedTelemetry, now: Instant) {
+        self.send(CommandCode::CC_CONTROL_DEBUG_TELEMETRY, telemetry, now);
     }
 
-    pub fn send_parameter_response(&self, response: &ParameterCommand) {
-        self.send(CommandCode::CC_ROBOT_PARAMETER_COMMAND, response);
+    pub fn send_parameter_response(&mut self, response: &ParameterCommand, now: Instant) {
+        self.send(CommandCode::CC_ROBOT_PARAMETER_COMMAND, response, now);
     }
 }

@@ -22,7 +22,7 @@ plant:
   traction_kinetic_ratio: 0.63
   com_height_m: 0.0714
   wheel_inertia_kgm2: 5e-06
-sensors: {accel_noise_mps2: 0.023, gyro_noise_radps: 0.0016, radio_jitter_ms: 5, radio_latency_ms: 5,
+sensors: {accel_noise_mps2: 0.023, gyro_noise_radps: 0.0016, radio_jitter_ms: 5, radio_latency_ms: 5, telemetry_latency_ms: 9, telemetry_jitter_scale: 1,
   vision_drop_prob: 0.1, vision_jitter_ms: 10, vision_latency_ms: 52.5836, vision_noise_th_rad: 0.0018,
   vision_noise_xy_m: 0.00018}
 controller_params:

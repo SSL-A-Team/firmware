@@ -14,6 +14,14 @@ pub struct SensorParams {
     /// [0, `radio_jitter_ms`).
     pub radio_latency_ms: f32,
     pub radio_jitter_ms: f32,
+    /// Outbound radio (telemetry) latency (ms): minimum one-way delay of every
+    /// packet the robot sends.
+    pub telemetry_latency_ms: f32,
+    /// Scale of the measured telemetry jitter added on top of
+    /// `telemetry_latency_ms` (0 = none, 1 = the real robot's distribution, see
+    /// [`TELEMETRY_JITTER_QUANTILES_MS`]). Packets stay in order, so a late
+    /// packet holds back the ones behind it, as on the real link.
+    pub telemetry_jitter_scale: f32,
     /// Vision latency added on top of the radio latency (ms), plus a uniform
     /// random jitter in [0, `vision_jitter_ms`). The simulator's vision arrives
     /// without the camera and network pipeline delay of the real system.
@@ -43,6 +51,8 @@ impl Default for SensorParams {
         Self {
             radio_latency_ms: 0.0,
             radio_jitter_ms: 0.0,
+            telemetry_latency_ms: 0.0,
+            telemetry_jitter_scale: 0.0,
             vision_latency_ms: 0.0,
             vision_jitter_ms: 0.0,
             vision_drop_prob: 0.0,
@@ -56,6 +66,26 @@ impl Default for SensorParams {
             seed: 1,
         }
     }
+}
+
+/// Real robot 2 telemetry delay above its minimum (ms) at cumulative
+/// probabilities 0, 5, 50, 95, 99 and 100 % (TDP capture `latency1`, 60 s, 6000
+/// packets: host receive time minus robot tick time, clock offset and drift
+/// removed). The tail comes from radio stalls.
+pub const TELEMETRY_JITTER_QUANTILES_MS: [(f32, f32); 6] =
+    [(0.0, 0.0), (0.05, 0.9), (0.5, 5.7), (0.95, 13.5), (0.99, 45.6), (1.0, 127.0)];
+
+/// Sample the measured telemetry jitter (ms) by inverse-CDF interpolation.
+pub fn sample_telemetry_jitter_ms(rng: &mut Rng) -> f32 {
+    let u = rng.uniform();
+    let q = &TELEMETRY_JITTER_QUANTILES_MS;
+    for w in q.windows(2) {
+        let ((p0, v0), (p1, v1)) = (w[0], w[1]);
+        if u <= p1 {
+            return v0 + (v1 - v0) * (u - p0) / (p1 - p0);
+        }
+    }
+    q[q.len() - 1].1
 }
 
 /// Small deterministic random source (SplitMix64) with uniform and Gaussian
@@ -140,6 +170,21 @@ impl Resonator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telemetry_jitter_matches_measured_quantiles() {
+        let mut r = Rng::new(3);
+        let n = 200_000;
+        let mut xs: Vec<f32> = (0..n).map(|_| sample_telemetry_jitter_ms(&mut r)).collect();
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        for &(p, v) in &TELEMETRY_JITTER_QUANTILES_MS[1..5] {
+            let got = xs[(p * n as f32) as usize];
+            // the tail above p99 is steep (45.6 -> 127 ms over 1 %), so allow more there
+            let tol = if p > 0.98 { 0.15 } else { 0.05 };
+            assert!((got - v).abs() < tol * v + 0.1, "p{p}: {got} vs {v}");
+        }
+        assert!(*xs.last().unwrap() <= 127.0);
+    }
 
     #[test]
     fn gaussian_moments() {
