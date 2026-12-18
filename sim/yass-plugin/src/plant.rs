@@ -77,6 +77,14 @@ pub struct PlantParams {
     /// (unlimited grip).
     pub traction_mu: f32,
     pub traction_kinetic_ratio: f32,
+    /// Soft traction: instead of stick-slip, each wheel's ground force
+    /// saturates smoothly, `F_max * tanh(F / F_max)` with `F_max = mu * load`,
+    /// and the torque that does not reach the floor spins the wheel up
+    /// (`traction_spin_rads_per_nm` rad/s per N*m, seen by the encoder).
+    pub traction_soft: bool,
+    /// Per-wheel grip relative to `traction_mu` (worn or uneven rollers).
+    pub traction_mu_wheel: [f32; 4],
+    pub traction_spin_rads_per_nm: f32,
     /// Center of mass height (m): load transfer between the wheels under
     /// acceleration.
     pub com_height_m: f32,
@@ -114,6 +122,9 @@ impl Default for PlantParams {
             vibration_q: 2.0,
             traction_mu: 0.0,
             traction_kinetic_ratio: 0.8,
+            traction_soft: false,
+            traction_mu_wheel: [1.0; 4],
+            traction_spin_rads_per_nm: 0.0,
             com_height_m: 0.04,
             wheel_inertia_kgm2: 3e-5,
         }
@@ -208,9 +219,19 @@ impl DrivePlant {
         }
         let loads = self.wheel_loads(self.last_accel);
         let r = self.wheel_radius_m;
+        if p.traction_soft {
+            return Vector4f::from_fn(|i, _| {
+                let t_max = p.traction_mu * p.traction_mu_wheel[i] * loads[i] * r;
+                let tau = motor_torque[i];
+                let floor = t_max * libm::tanhf(tau / t_max);
+                self.spin_rads[i] = (tau - floor) * p.traction_spin_rads_per_nm;
+                self.slipping[i] = libm::fabsf(tau - floor) > 0.05 * libm::fabsf(tau);
+                floor
+            });
+        }
         Vector4f::from_fn(|i, _| {
             let tau = motor_torque[i];
-            let grip = p.traction_mu * loads[i] * r;
+            let grip = p.traction_mu * p.traction_mu_wheel[i] * loads[i] * r;
             let kinetic = grip * p.traction_kinetic_ratio;
             if !self.slipping[i] {
                 if libm::fabsf(tau) <= grip {

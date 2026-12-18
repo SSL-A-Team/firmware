@@ -1,8 +1,8 @@
 # Robot 2 (TDPBags_15DEC2026): the controller's radio parameters as recorded,
 # and the plant and sensor model fitted to the clean-traction captures with
 # tools/fit_plant.py (fit6; train 17 / holdout 8 captures, holdout sim - real
-# rms: pose 9.1 mm, heading 0.89 deg). Wheel slip at high accelerations (the
-# traction model) is not fitted yet. Use as the yass `firmware:` block (with
+# rms: pose 9.1 mm, heading 0.89 deg); the per-wheel traction limit (wheel
+# slip at high accelerations) fitted on the slipping and game captures (fit7). Use as the yass `firmware:` block (with
 # lib/name) or as the replay --config.
 plant:
   coulomb_w_nm: 0.0
@@ -17,6 +17,11 @@ plant:
   vibration_hz: 60
   viscous_w_nmsprad: 0.0072
   viscous_xy_nspm: [3.1274, 3.463]
+  traction_mu: 1.174
+  traction_mu_wheel: [1.1, 1.03, 0.968, 1.19]
+  traction_kinetic_ratio: 0.63
+  com_height_m: 0.0714
+  wheel_inertia_kgm2: 5e-06
 sensors: {accel_noise_mps2: 0.023, gyro_noise_radps: 0.0016, radio_jitter_ms: 5, radio_latency_ms: 5,
   vision_drop_prob: 0.1, vision_jitter_ms: 10, vision_latency_ms: 52.5836, vision_noise_th_rad: 0.0018,
   vision_noise_xy_m: 0.00018}

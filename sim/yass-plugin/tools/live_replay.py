@@ -158,7 +158,8 @@ def main():
     args = ap.parse_args()
 
     d = np.load(args.npz)
-    t_bag, msgs = build_commands(d)
+    # the extracted arrays are only needed when not playing the bag itself
+    t_bag, msgs = (None, None) if args.bag else build_commands(d)
     with open(args.prefix + ".cmd.csv") as f:
         f.readline()
         t_cmd0 = float(f.readline().split(",")[0])
@@ -192,6 +193,7 @@ def main():
         # the first played command marks the capture's first command
         t0 = node.cmd_times[0]
         n_sent = len(node.cmd_times)
+        n_total = int(len(d["cmd__t_bag"]))
     else:
         t0 = time.time()
         for i, m in enumerate(msgs):
@@ -201,7 +203,7 @@ def main():
                 time.sleep(dt)
             node.pub.publish(m)
         time.sleep(0.3)
-        n_sent = len(msgs)
+        n_sent = n_total = len(msgs)
     with node.lock:
         rows = [r for r in node.rows if r["t_host"] >= t0 - 0.05]
     node.destroy_node()
@@ -224,7 +226,7 @@ def main():
     np.savetxt(args.out, data, delimiter=",", header=",".join(names), comments="", fmt="%.6f")
     late = np.diff(t_robot)
     print(f"{args.out}: {len(rows)} telemetry frames over {t[-1] - t[0]:.1f} s "
-          f"({len(rows) / (t[-1] - t[0]):.0f} Hz, max gap {late.max() * 1e3:.0f} ms), {n_sent} of {len(msgs)} commands")
+          f"({len(rows) / (t[-1] - t[0]):.0f} Hz, max gap {late.max() * 1e3:.0f} ms), {n_sent} of {n_total} commands")
 
 
 if __name__ == "__main__":
