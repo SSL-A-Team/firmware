@@ -1,0 +1,30 @@
+[package]
+name = "ateam-yass-plugin"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "YASS firmware plugin: runs the A-Team robot body controller for simulated robots, speaking the robot radio protocol to the software stack."
+repository = "https://github.com/SSL-A-Team/firmware"
+
+[lib]
+# cdylib for yass; rlib for the tests and examples.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ateam-robot-motion = { path = "../../robot-motion" }
+ateam-controls = { path = "../../controls/ateam-controls", features = ["std"] }
+ateam-common-packets = { path = "../../software-communication/ateam-common-packets/rust-lib", default-features = false }
+# Must match the yass binary the plugin is loaded into (the C ABI is shared by value).
+yass-corelib = { git = "https://github.com/SSL-A-Team/yass", tag = "0.1.0-alpha2" }
+libm = "0.2.15"
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+socket2 = "0.5"
+
+[dev-dependencies]
+# Scenario runner (examples/scenarios.rs): SSL vision and simulator control protobufs.
+yass-league-protos = { git = "https://github.com/SSL-A-Team/yass", tag = "0.1.0-alpha2" }
+prost = "0.14"
+
+[profile.release]
+debug = true
