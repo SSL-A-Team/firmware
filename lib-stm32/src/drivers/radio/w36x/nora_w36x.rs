@@ -411,8 +411,11 @@ impl<
         escape_timeout_ms: u16,
     ) -> Result<(), NoraRadioError> {
         let mut str: String<32> = String::new();
-        write!(str, "AT+UTMES={pre_timeout_ms},{post_timeout_ms},{escape_timeout_ms}")
-            .or(Err(NoraRadioError::CommandConstructionFailed))?;
+        write!(
+            str,
+            "AT+UTMES={pre_timeout_ms},{post_timeout_ms},{escape_timeout_ms}"
+        )
+        .or(Err(NoraRadioError::CommandConstructionFailed))?;
         self.send_command(str.as_str()).await?;
         self.read_ok().await?;
         self.tm_pre_guard_ms.set(pre_timeout_ms);
@@ -438,7 +441,11 @@ impl<
         self.transparent.set(true);
         // UART bytes are now raw peer data, never binary events.
         self.clear_rx_accum();
-        defmt::debug!("NoraW36x - entered transparent mode ({}, {})", link_type, handle);
+        defmt::debug!(
+            "NoraW36x - entered transparent mode ({}, {})",
+            link_type,
+            handle
+        );
         Ok(())
     }
 
@@ -1422,7 +1429,10 @@ impl<
     /// Refused in transparent mode, where the bytes would be forwarded to the peer.
     pub async fn send_command(&self, cmd: &str) -> Result<(), NoraRadioError> {
         if self.transparent.get() {
-            defmt::warn!("NoraW36x - refusing AT command in transparent mode: {}", cmd);
+            defmt::warn!(
+                "NoraW36x - refusing AT command in transparent mode: {}",
+                cmd
+            );
             return Err(NoraRadioError::TransparentModeActive);
         }
 

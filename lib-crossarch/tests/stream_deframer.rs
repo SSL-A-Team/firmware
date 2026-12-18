@@ -71,7 +71,10 @@ fn all_garbage_drains() {
 fn zero_length_complete_is_treated_as_invalid() {
     let mut d = StreamDeframer::<64>::new();
     d.push(&[1, 2]).unwrap();
-    assert_eq!(d.next_frame(|_| FrameCheck::Complete(0), |f| f.to_vec()), None);
+    assert_eq!(
+        d.next_frame(|_| FrameCheck::Complete(0), |f| f.to_vec()),
+        None
+    );
     assert!(d.is_empty());
 }
 

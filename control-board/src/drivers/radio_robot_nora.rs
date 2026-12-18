@@ -68,8 +68,7 @@ fn tm_frame_check(buf: &[u8]) -> FrameCheck {
         return FrameCheck::NeedMore;
     }
 
-    let data_length =
-        u16::from_le_bytes([buf[DATA_LEN_OFFSET], buf[DATA_LEN_OFFSET + 1]]) as usize;
+    let data_length = u16::from_le_bytes([buf[DATA_LEN_OFFSET], buf[DATA_LEN_OFFSET + 1]]) as usize;
     if data_length != payload_size {
         return FrameCheck::Invalid;
     }
@@ -459,7 +458,9 @@ impl<
                 .enter_transparent_mode(TransparentLinkType::Udp, socket.socket_id)
                 .await;
             if res.is_err() {
-                defmt::warn!("AT+UTM with UDP link type rejected, retrying with generic socket type");
+                defmt::warn!(
+                    "AT+UTM with UDP link type rejected, retrying with generic socket type"
+                );
                 res = self
                     .nora_driver
                     .enter_transparent_mode(TransparentLinkType::Socket, socket.socket_id)

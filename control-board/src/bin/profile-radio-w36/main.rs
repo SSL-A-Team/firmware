@@ -32,11 +32,12 @@ use ateam_lib_stm32::{
     idle_buffered_uart_read_task, idle_buffered_uart_write_task, static_idle_buffered_uart,
 };
 use embassy_executor::InterruptExecutor;
+use embassy_futures::select::{select, Either};
 use embassy_stm32::{
-    interrupt, pac::Interrupt,
+    interrupt,
+    pac::Interrupt,
     usart::{DataBits, Parity, StopBits, Uart},
 };
-use embassy_futures::select::{select, Either};
 use embassy_time::{Duration, Instant, Timer};
 
 #[cfg(not(feature = "no-private-credentials"))]
@@ -132,8 +133,10 @@ async fn main(_main_spawner: embassy_executor::Spawner) {
     let (radio_uart_tx, radio_uart_rx) = Uart::split(radio_uart);
 
     RADIO_NORA_PROF_IDLE_BUFFERED_UART.init();
-    uart_queue_spawner.spawn(idle_buffered_uart_read_task!(RADIO_NORA_PROF, radio_uart_rx).unwrap());
-    uart_queue_spawner.spawn(idle_buffered_uart_write_task!(RADIO_NORA_PROF, radio_uart_tx).unwrap());
+    uart_queue_spawner
+        .spawn(idle_buffered_uart_read_task!(RADIO_NORA_PROF, radio_uart_rx).unwrap());
+    uart_queue_spawner
+        .spawn(idle_buffered_uart_write_task!(RADIO_NORA_PROF, radio_uart_tx).unwrap());
 
     let mut radio = RobotRadioNora::new(
         &RADIO_NORA_PROF_IDLE_BUFFERED_UART,
@@ -207,7 +210,11 @@ async fn main(_main_spawner: embassy_executor::Spawner) {
             };
             defmt::info!(
                 "hello from {}.{}.{}.{}:{}",
-                hello.ipv4[0], hello.ipv4[1], hello.ipv4[2], hello.ipv4[3], hello.port
+                hello.ipv4[0],
+                hello.ipv4[1],
+                hello.ipv4[2],
+                hello.ipv4[3],
+                hello.port
             );
 
             // --- Switch to unicast ---
