@@ -1,6 +1,6 @@
-use crate::motion::accel_trajectory::{AccelFrame, AccelTrajectory};
-use crate::motion::control_context::{ControlContext, ManeuverSetpoints, TrackedTrajectory};
-use crate::motion::maneuvers::MotionManeuver;
+use crate::accel_trajectory::{AccelFrame, AccelTrajectory};
+use crate::control_context::{ControlContext, ManeuverSetpoints, TrackedTrajectory};
+use crate::maneuvers::MotionManeuver;
 use ateam_common_packets::bindings::ExtendedGlobalAccelerationTelemetry;
 use ateam_common_packets::radio::{ManeuverCommand, ManeuverExtendedTelemetry};
 use ateam_controls::ControlsError;

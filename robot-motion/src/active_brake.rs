@@ -1,7 +1,5 @@
-use crate::motion::params::controller_params::{
-    BRAKE_ANTI_JITTER_RADS, BRAKE_KP, BRAKE_MAX_CURRENT_A,
-};
-use crate::motion::pid::PidController;
+use crate::params::controller_params::{BRAKE_ANTI_JITTER_RADS, BRAKE_KP, BRAKE_MAX_CURRENT_A};
+use crate::pid::PidController;
 use ateam_controls::Vector4f;
 use nalgebra::SMatrix;
 

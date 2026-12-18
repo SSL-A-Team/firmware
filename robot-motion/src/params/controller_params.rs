@@ -168,6 +168,9 @@ pub const COMMAND_TIMEOUT_S: f32 = 0.5;
 /// -3 dB cutoff of the firmware low-pass filter on the X and Y accelerations (imu_task),
 /// rejecting motor and wheel vibration before the state estimator uses them.
 pub const IMU_ACCEL_LPF_CUTOFF_HZ: f32 = 40.0;
+/// Sample rate (Hz) of the firmware accel low-pass filter: the IMU output data
+/// rate (the control board checks its IMU configuration against it).
+pub const IMU_ACCEL_SAMPLE_RATE_HZ: f32 = 1600.0;
 
 /// Controller parameters settable at runtime over the radio (robot_parameters.h). The
 /// defaults are the compiled constants above.

@@ -18,7 +18,7 @@ use ateam_lib_stm32::filter::{Filter, IirFilter};
 
 use crate::create_error_telemetry_from_string;
 use crate::imu_calibration::{erase_calibration, load_calibration_to_chip, run_calibration};
-use crate::motion::params::controller_params::IMU_ACCEL_LPF_CUTOFF_HZ;
+use crate::motion::params::controller_params::{IMU_ACCEL_LPF_CUTOFF_HZ, IMU_ACCEL_SAMPLE_RATE_HZ};
 use crate::pins::*;
 use crate::robot_state::SharedRobotState;
 use crate::tasks::dotstar_task::{ControlBoardLedCommand, ImuStatusLedCommand};
@@ -33,6 +33,8 @@ const IMU_ODR: OutputDataRate = OutputDataRate::Odr1600p0;
 /// The accelerometer is sampled on the gyro data-ready interrupt, so the effective sample
 /// rate of the firmware accel filter is the shared IMU ODR.
 pub const ACCEL_FILTER_SAMPLE_RATE_HZ: f32 = IMU_ODR.to_hz();
+// The controller validates the IMU_ACCEL parameter against its copy of this rate.
+const _: () = assert!(ACCEL_FILTER_SAMPLE_RATE_HZ == IMU_ACCEL_SAMPLE_RATE_HZ);
 
 /// -3 dB cutoff (Hz, f32 bits) of the firmware low-pass filter applied to the X and Y
 /// accelerations to reject motor/wheel vibration before the data is consumed by the

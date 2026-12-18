@@ -1,6 +1,6 @@
-use crate::motion::accel_trajectory::AccelTrajectory;
-use crate::motion::params::controller_params::ControlParams;
-use crate::motion::velocity_ramp::{VelocityFrame, VelocityRamp};
+use crate::accel_trajectory::AccelTrajectory;
+use crate::params::controller_params::ControlParams;
+use crate::velocity_ramp::{VelocityFrame, VelocityRamp};
 use ateam_common_packets::bindings::{ParameterCommand, ParameterDataFormat, ParameterName};
 use ateam_common_packets::radio::ManeuverCommand;
 use ateam_controls::bangbang_trajectory::BangBangTraj3D;
@@ -20,7 +20,6 @@ use ateam_controls::{
     sqrtf, z_rotation_mat, ControlsError, Vector2f, Vector3f, Vector4f, Vector6f,
 };
 use core::f32::consts::PI;
-use embassy_time::Instant;
 use libm::{cosf, fabsf, hypotf, remainderf, sinf};
 use nalgebra::{SMatrix, SVector};
 
@@ -194,7 +193,7 @@ pub struct ControlContext {
 
 impl ControlContext {
     pub fn new(dt: f32) -> Self {
-        use crate::motion::params::controller_params;
+        use crate::params::controller_params;
 
         Self {
             robot_model: RobotModel::new(RobotPhysicalParams::default())
@@ -265,6 +264,7 @@ impl ControlContext {
     /// velocity in the robot's local frame.
     pub fn update_state_estimate(
         &mut self,
+        t_us: u64,
         vision_pos_meas: Vector3f,
         vision_t_capture_host_us: u64,
         vision_update: bool,
@@ -289,7 +289,7 @@ impl ControlContext {
         let encoder_vel = self.robot_model.wheel_to_local_vel(&wheel_vel_meas);
 
         self.state_estimator
-            .tick(Instant::now().as_micros(), &imu, &encoder_vel, vision)
+            .tick(t_us, &imu, &encoder_vel, vision)
             .map_err(|_| ControlsError::SingularMatrix)?;
 
         let mut state_prediction = SVector::<f32, 6>::zeros();
@@ -339,7 +339,7 @@ impl ControlContext {
                 {
                     self.tracking_divergence_state = TrackingDivergenceState::Recovering;
                     self.tracking_recovery_at_rest_ticks = 0;
-                    defmt::warn!("tracking diverged (possible collision), braking");
+                    log_warn!("tracking diverged (possible collision), braking");
                     true
                 } else {
                     false
@@ -361,7 +361,7 @@ impl ControlContext {
                     self.reset_trajectory();
                     self.tracking_divergence_state = TrackingDivergenceState::Normal;
                     self.tracking_recovery_at_rest_ticks = 0;
-                    defmt::warn!("recovery complete, trajectory reset");
+                    log_warn!("recovery complete, trajectory reset");
                     false
                 } else {
                     true
@@ -1035,7 +1035,8 @@ impl ControlContext {
             }
             ParameterName::IMU_ACCEL => {
                 let v = unsafe { cmd.data.vec3_f32 };
-                if positive(&v) && v[0] < 0.5 * crate::tasks::imu_task::ACCEL_FILTER_SAMPLE_RATE_HZ
+                if positive(&v)
+                    && v[0] < 0.5 * crate::params::controller_params::IMU_ACCEL_SAMPLE_RATE_HZ
                 {
                     self.params.imu_accel_lpf_cutoff_hz = v[0];
                     self.state_estimator.params.accel_bias_max_gyro_radps = v[1];
@@ -1157,7 +1158,7 @@ impl ControlContext {
                 let v = unsafe { cmd.data.f32_ };
                 if (0.0..=255.0).contains(&v) {
                     self.stage_bypass = v as u32;
-                    defmt::warn!("STAGE TEST: bypass mask {=u32:#x}", self.stage_bypass);
+                    log_warn!("STAGE TEST: bypass mask {=u32:#x}", self.stage_bypass);
                 }
             }
             _ => {}
@@ -1181,7 +1182,7 @@ impl ControlContext {
             && ekf.corr_coef > 0.0
             && ekf.ekf_delay_us as u64 >= vision.max_age_acceptance_us;
         if !valid {
-            defmt::warn!("rejected an inconsistent state estimator configuration");
+            log_warn!("rejected an inconsistent state estimator configuration");
             return;
         }
         let estimator_params = self.state_estimator.params;

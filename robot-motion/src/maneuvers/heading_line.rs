@@ -1,26 +1,26 @@
-use crate::motion::control_context::{ControlContext, ManeuverSetpoints, TrackedTrajectory};
-use crate::motion::maneuvers::build_linear_params;
-use crate::motion::maneuvers::MotionManeuver;
-use ateam_common_packets::bindings::ExtendedPointLineTelemetry;
+use crate::control_context::{ControlContext, ManeuverSetpoints, TrackedTrajectory};
+use crate::maneuvers::build_linear_params;
+use crate::maneuvers::MotionManeuver;
+use ateam_common_packets::bindings::ExtendedHeadingLineTelemetry;
 use ateam_common_packets::radio::{ManeuverCommand, ManeuverExtendedTelemetry};
 use ateam_controls::linear_trajectory::LinearTrajectory;
 use ateam_controls::{ControlsError, Vector2f};
 
-pub struct PointLineManeuver;
+pub struct HeadingLineManeuver;
 
-impl PointLineManeuver {
+impl HeadingLineManeuver {
     pub fn new() -> Self {
         Self
     }
 }
 
-impl Default for PointLineManeuver {
+impl Default for HeadingLineManeuver {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl MotionManeuver for PointLineManeuver {
+impl MotionManeuver for HeadingLineManeuver {
     const REQUIRES_VISION: bool = true;
 
     fn entry(&mut self, _cmd: ManeuverCommand, _ctx: &mut ControlContext) {}
@@ -30,7 +30,7 @@ impl MotionManeuver for PointLineManeuver {
         cmd: ManeuverCommand,
         ctx: &mut ControlContext,
     ) -> Result<(ManeuverSetpoints, ManeuverExtendedTelemetry), ControlsError> {
-        let ManeuverCommand::PointLine(c) = cmd else {
+        let ManeuverCommand::HeadingLine(c) = cmd else {
             return Ok((ManeuverSetpoints::zero(), ManeuverExtendedTelemetry::Off));
         };
 
@@ -47,10 +47,9 @@ impl MotionManeuver for PointLineManeuver {
         let line_dir = Vector2f::new(c.dir_x, c.dir_y);
 
         let setpoints = ctx.run_traj_track(cmd, params.max_accel_angular, |seed| {
-            let traj = LinearTrajectory::from_point(
+            let traj = LinearTrajectory::from_line(
                 seed,
-                c.target_x,
-                c.target_y,
+                c.global_theta,
                 start_point,
                 line_dir,
                 c.line_velocity,
@@ -60,7 +59,7 @@ impl MotionManeuver for PointLineManeuver {
         })?;
 
         let telem =
-            ManeuverExtendedTelemetry::PointLine(ExtendedPointLineTelemetry { cmd_echo: c });
+            ManeuverExtendedTelemetry::HeadingLine(ExtendedHeadingLineTelemetry { cmd_echo: c });
         Ok((setpoints, telem))
     }
 

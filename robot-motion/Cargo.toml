@@ -1,0 +1,22 @@
+[package]
+name = "ateam-robot-motion"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Robot body motion control (body controller, control context, maneuvers). no_std; builds for the control board and the desktop (simulation, tests)."
+repository = "https://github.com/SSL-A-Team/firmware"
+
+[dependencies]
+ateam-controls = { path = "../controls/ateam-controls" }
+# The `embedded` feature (ARM bindgen sysroot) is enabled by the control board only.
+ateam-common-packets = { path = "../software-communication/ateam-common-packets/rust-lib", default-features = false }
+nalgebra = { version = "0.34.0", default-features = false, features = ["libm", "macros"] }
+libm = "0.2.15"
+defmt = { version = "1.0.1", optional = true }
+
+[features]
+default = []
+defmt = ["dep:defmt", "ateam-controls/defmt"]
+# Stage isolation tests: radio parameter id 10 (FF_WHEEL_SLIP_COMP) sets a stage
+# bypass mask (control_context.rs stage_bypass). Never for matches.
+stage-test = []
