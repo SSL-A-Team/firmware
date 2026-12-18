@@ -141,7 +141,11 @@ the yass config, or pass it to the replay as `--config`.
   (`/robot_motion_commands/robot<R>`) with `ros2 bag play` through the running
   radio bridge to the robot in yass (teleported to the capture's start pose
   through yass's control port) and records its extended telemetry in the
-  replay output format. Nothing else may command the robot (no kenobi).
+  replay output format. Nothing else may command the robot (no kenobi). It
+  moves the ball off the replay area and puts the game controller in
+  FORCE_START for the replay (`--gc`, `--gc-command`; STOP afterwards): the
+  bridge forwards STOP to the robot, which caps its speed at the stop-state
+  limit (1.25 m/s), and the captures ran in play.
 - `tools/score_runs.py` scores many runs: rms sim - real of pose, heading,
   speed and tracking error, and per-move metrics by experiment, direction and
   acceleration (sim time aligned on the firmware trajectory).

@@ -71,6 +71,34 @@ def teleport_packet(robots) -> bytes:
     return _msg(1, tps)
 
 
+def teleport_ball_packet(x: float, y: float) -> bytes:
+    """SimulatorCommand{control{teleport_ball{x, y, z=0, v=0}}}."""
+    tb = b"".join(_field(n, 5, struct.pack("<f", v)) for n, v in ((1, x), (2, y), (3, 0.0), (4, 0.0), (5, 0.0), (6, 0.0)))
+    return _msg(1, _msg(1, tb))
+
+
+def gc_command(addr: str, command: str) -> bool:
+    """Send a referee command to the game controller's websocket API; False if it failed."""
+    import asyncio
+    import json
+
+    try:
+        import websockets
+    except ImportError:
+        return False
+
+    async def send():
+        async with websockets.connect(f"ws://{addr}/api/control", open_timeout=3) as ws:
+            await ws.send(json.dumps({"change": {"origin": "UI", "revertible": True, "new_command_change": {
+                "command": {"type": command, "for_team": "UNKNOWN"}}}}))
+
+    try:
+        asyncio.run(send())
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def set_path(msg, path: list[str], value: float):
     obj = msg
     for p in path[:-1]:
@@ -155,6 +183,12 @@ def main():
     ap.add_argument("--yass-control", default="127.0.0.1:10300")
     ap.add_argument("--settle", type=float, default=2.0, help="s between the teleport and the first command")
     ap.add_argument("--park", default="0,1,3,4,5", help="other robot ids moved off the replay area")
+    ap.add_argument("--ball", default="3.5,2.5", help="where to put the ball, away from the replay area")
+    ap.add_argument("--gc", default="172.17.0.2:8081",
+                    help="game controller websocket (host:port); empty to leave the game state alone")
+    ap.add_argument("--gc-command", default="FORCE_START",
+                    help="game state for the replay (the captures ran in play: STOP would cap the "
+                         "robot's speed at the stop-state limit and HALT brakes it); STOP is restored after")
     args = ap.parse_args()
 
     d = np.load(args.npz)
@@ -170,6 +204,13 @@ def main():
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.sendto(teleport_packet([(args.robot, *init)] + [(r, -3.0 + 0.4 * k, -2.5, 0.0) for k, r in enumerate(park)]),
                 (host, int(port)))
+    bx, by = (float(v) for v in args.ball.split(","))
+    sock.sendto(teleport_ball_packet(bx, by), (host, int(port)))
+    if args.gc:
+        # the radio bridge forwards STOP/HALT to the robot, so leave them for the replay
+        ok = gc_command(args.gc, "STOP") and gc_command(args.gc, args.gc_command)
+        if not ok:
+            print(f"warning: could not set the game state to {args.gc_command} at {args.gc}")
 
     rclpy.init()
     node = Recorder(args.robot)
@@ -206,6 +247,8 @@ def main():
         n_sent = n_total = len(msgs)
     with node.lock:
         rows = [r for r in node.rows if r["t_host"] >= t0 - 0.05]
+    if args.gc:
+        gc_command(args.gc, "STOP")
     node.destroy_node()
     rclpy.shutdown()
 
