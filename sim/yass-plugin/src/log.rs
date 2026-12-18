@@ -33,7 +33,8 @@ ref_x,ref_y,ref_th,ref_vx,ref_vy,ref_vw,ref_ax,ref_ay,ref_aw,\
 vu_x,vu_y,vu_w,au_x,au_y,au_w,\
 wset0,wset1,wset2,wset3,iff0,iff1,iff2,iff3,\
 wmeas0,wmeas1,wmeas2,wmeas3,iapp0,iapp1,iapp2,iapp3,\
-vision_active,vision_update,torque_limited";
+vision_active,vision_update,torque_limited,\
+sim_ax_local,sim_ay_local,sim_aw,plant_ax_local,plant_ay_local,plant_aw";
 
 impl RobotLog {
     pub fn new(dir: &Path, id: u8, blue: bool) -> std::io::Result<Self> {
@@ -75,6 +76,9 @@ impl RobotLog {
         row.push((ctx.vision_active() as u8).to_string());
         row.push(debug.vision_update().to_string());
         row.push((motors.iter().any(|m| m.torque_limited()) as u8).to_string());
+        // Acceleration the simulator reports for the body (this tick's input) and the
+        // acceleration the plant asks the simulator to apply (this tick's output).
+        row.extend(body.accel_local.iter().chain(out.accel_local.iter()).map(|v| format!("{v:.6}")));
         let _ = writeln!(self.csv, "{}", row.join(","));
 
         if out.drive != DriveMode::Track {
