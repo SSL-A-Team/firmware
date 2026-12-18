@@ -87,11 +87,11 @@ impl MotionManeuver for GlobalPositionManeuver {
 
         let default_params = TrajectoryParams::default();
         let traj_params = TrajectoryParams {
-            max_vel_linear: if c.max_linear_vel != 0.0 {
+            max_vel_linear: ctx.cap_linear_speed(if c.max_linear_vel != 0.0 {
                 c.max_linear_vel
             } else {
                 default_params.max_vel_linear
-            },
+            }),
             max_vel_angular: if c.max_angular_vel != 0.0 {
                 c.max_angular_vel
             } else {

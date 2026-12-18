@@ -189,9 +189,20 @@ pub struct ControlContext {
     pub stage_bypass: u32,
     /// Controller parameters settable over the radio.
     pub params: ControlParams,
+    /// Linear speed cap for this tick's trajectories and velocity ramps (m/s), e.g. the SSL stop
+    /// state limit. Planning within it keeps the reference from outrunning the output clamp.
+    pub linear_speed_cap: Option<f32>,
 }
 
 impl ControlContext {
+    /// `v` limited to this tick's linear speed cap, if any.
+    pub fn cap_linear_speed(&self, v: f32) -> f32 {
+        match self.linear_speed_cap {
+            Some(cap) => v.min(cap),
+            None => v,
+        }
+    }
+
     pub fn new(dt: f32) -> Self {
         use crate::params::controller_params;
 
@@ -218,6 +229,7 @@ impl ControlContext {
             tracking_debug: TrackingDebug::default(),
             stage_bypass: 0,
             params: ControlParams::default(),
+            linear_speed_cap: None,
         }
     }
 

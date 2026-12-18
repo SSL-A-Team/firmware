@@ -175,6 +175,14 @@ impl BodyController {
             || last_command.body_control_mode == BCM_ESTOP_BRAKE;
 
         self.control_context.tracking_debug = TrackingDebug::default();
+        // SSL stop state: plan within the speed limit, not just clamp the output to it. A
+        // reference planned faster than the clamp runs ahead of the robot, trips the trajectory
+        // restart again and again and saturates the drive (heading wanders on long sideways moves).
+        self.control_context.linear_speed_cap = if last_command.game_state_in_stop() != 0 {
+            Some(self.control_context.params.stop_state_linear_speed_limit)
+        } else {
+            None
+        };
         let (setpoints, maneuver_telem) = if hold_maneuvers {
             self.maneuver_manager.reset();
             self.control_context.reset_trajectory();

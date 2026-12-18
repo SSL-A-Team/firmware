@@ -49,7 +49,7 @@ impl MotionManeuver for GlobalVelocityManeuver {
             cmd,
             VelocityFrame::Global,
             c.as_vec3f(),
-            p.max_vel_linear,
+            ctx.cap_linear_speed(p.max_vel_linear),
             p.max_vel_angular,
             max_accel_linear,
             max_accel_angular,

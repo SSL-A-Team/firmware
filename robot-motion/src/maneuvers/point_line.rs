@@ -34,7 +34,7 @@ impl MotionManeuver for PointLineManeuver {
             return Ok((ManeuverSetpoints::zero(), ManeuverExtendedTelemetry::Off));
         };
 
-        let params = build_linear_params(
+        let mut params = build_linear_params(
             c.max_vel_colinear,
             c.max_vel_perp,
             c.max_vel_angular,
@@ -43,6 +43,9 @@ impl MotionManeuver for PointLineManeuver {
             c.max_accel_angular,
             c.colinear_start_thresh,
         );
+        params.max_vel_colinear = ctx.cap_linear_speed(params.max_vel_colinear);
+        params.max_vel_perp = ctx.cap_linear_speed(params.max_vel_perp);
+        let line_velocity = ctx.cap_linear_speed(c.line_velocity);
         let start_point = Vector2f::new(c.start_x, c.start_y);
         let line_dir = Vector2f::new(c.dir_x, c.dir_y);
 
@@ -53,7 +56,7 @@ impl MotionManeuver for PointLineManeuver {
                 c.target_y,
                 start_point,
                 line_dir,
-                c.line_velocity,
+                line_velocity,
                 params,
             )?;
             Ok(TrackedTrajectory::Linear(traj))
