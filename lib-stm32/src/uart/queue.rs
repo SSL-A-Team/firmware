@@ -2,7 +2,7 @@
 
 use core::{
     future::Future,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use embassy_stm32::{
@@ -457,13 +457,29 @@ impl<
 
 pub struct UartReadQueue<const LENGTH: usize, const DEPTH: usize, const DEBUG: bool> {
     queue_rx: Queue<LENGTH, DEPTH>,
+    /// Unread buffers overwritten because the queue was full.
+    rx_evictions: AtomicU32,
+    /// Reads discarded due to UART errors (overrun, framing, noise, parity).
+    rx_errors: AtomicU32,
 }
 
 impl<const LENGTH: usize, const DEPTH: usize, const DEBUG: bool>
     UartReadQueue<LENGTH, DEPTH, DEBUG>
 {
     pub const fn new(queue: Queue<LENGTH, DEPTH>) -> Self {
-        Self { queue_rx: queue }
+        Self {
+            queue_rx: queue,
+            rx_evictions: AtomicU32::new(0),
+            rx_errors: AtomicU32::new(0),
+        }
+    }
+
+    /// Returns (evicted buffers, errored reads) since boot.
+    pub fn rx_drop_counts(&self) -> (u32, u32) {
+        (
+            self.rx_evictions.load(Ordering::Relaxed),
+            self.rx_errors.load(Ordering::Relaxed),
+        )
     }
 
     #[define_opaque(ReadTaskFuture)]
@@ -514,6 +530,13 @@ impl<const LENGTH: usize, const DEPTH: usize, const DEBUG: bool>
                 // }
 
                 let mut buf = self.queue_rx.try_enqueue_override().expect("multiple threads concurrently attempted to bind an internal queue buffer to dma");
+                if buf.evicted() {
+                    // Single writer (read task); load/store avoids RMW atomics on thumbv6m.
+                    self.rx_evictions.store(
+                        self.rx_evictions.load(Ordering::Relaxed).wrapping_add(1),
+                        Ordering::Relaxed,
+                    );
+                }
                 match select(
                     rx.read_until_idle(buf.data()),
                     uart_config_command_subscriber.next_message(),
@@ -532,6 +555,10 @@ impl<const LENGTH: usize, const DEPTH: usize, const DEBUG: bool>
                         } else {
                             // Framing and Parity Error occur here
                             //defmt::warn!("uart rx error: {}", len);
+                            self.rx_errors.store(
+                                self.rx_errors.load(Ordering::Relaxed).wrapping_add(1),
+                                Ordering::Relaxed,
+                            );
                             buf.cancel();
                         }
                     }
