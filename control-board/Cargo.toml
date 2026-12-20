@@ -148,6 +148,11 @@ test = false
 harness = false
 
 [[bin]]
+name = "bench-wheel-torque"
+test = false
+harness = false
+
+[[bin]]
 name = "hwtest-torque"
 test = false
 harness = false
