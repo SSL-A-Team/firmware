@@ -35,6 +35,7 @@ pub mod pins;
 pub mod robot_state;
 pub mod songs;
 pub mod telemetry;
+pub mod usb_cdc_acm;
 pub mod usb_link;
 
 pub mod drivers;

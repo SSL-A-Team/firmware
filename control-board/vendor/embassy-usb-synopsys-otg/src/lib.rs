@@ -267,6 +267,9 @@ impl PhyType {
 /// Indicates that [State::ep_out_buffers] is empty.
 const EP_OUT_BUFFER_EMPTY: u16 = u16::MAX;
 
+// A-TEAM PATCH: TX FIFO for each bulk IN endpoint: 16 full-speed packets.
+const BULK_IN_FIFO_MAX_WORDS: u16 = 256;
+
 struct EpState {
     in_waker: AtomicWaker,
     out_waker: AtomicWaker,
@@ -425,6 +428,13 @@ impl<'d, const MAX_EP_COUNT: usize> Driver<'d, MAX_EP_COUNT> {
 
         let fifo_size_words = match D::dir() {
             Direction::Out => (max_packet_size + 3) / 4,
+            // A-TEAM PATCH: a bulk IN FIFO holds several packets, up to BULK_IN_FIFO_MAX_WORDS,
+            // so that `write_transfer` keeps the core supplied between refills. The TXFE
+            // interrupt that wakes the refill fires at half empty.
+            Direction::In if ep_type == EndpointType::Bulk => {
+                let packet_words = (max_packet_size + 3) / 4;
+                u16::max(u16::min(packet_words * 16, BULK_IN_FIFO_MAX_WORDS), u16::max(packet_words, 16))
+            }
             // INEPTXFD requires minimum size of 16 words
             Direction::In => u16::max((max_packet_size + 3) / 4, 16),
         };
@@ -1418,6 +1428,208 @@ impl<'d> embassy_usb_driver::EndpointIn for Endpoint<'d, In> {
 
         Ok(())
     }
+
+    // A-TEAM PATCH: multi-packet IN transfers, ported from embassy-usb-synopsys-otg 0.5.0.
+    //
+    // The trait's default sends `buf` one `write()` at a time, and `write()` waits for the
+    // previous packet's transfer to complete before it loads the next one. Between packets the
+    // endpoint is idle, the host is NAKed, and bulk throughput falls to a few packets per
+    // frame. This programs the whole of `buf` as one transfer and keeps copying packets into the
+    // FIFO while earlier ones go out, so the endpoint has data whenever the host polls it.
+    //
+    // Isochronous endpoints and EP0 keep the per-packet default.
+    async fn write_transfer(&mut self, buf: &[u8], needs_zlp: bool) -> Result<(), EndpointError> {
+        let max_packet_size = self.info.max_packet_size as usize;
+        if self.info.ep_type == EndpointType::Isochronous || self.info.addr.index() == 0 || buf.is_empty() {
+            for chunk in buf.chunks(max_packet_size) {
+                self.write(chunk).await?;
+            }
+            if buf.is_empty() || (needs_zlp && buf.len() % max_packet_size == 0) {
+                self.write(&[]).await?;
+            }
+            return Ok(());
+        }
+
+        for transfer in buf.chunks(self.max_transfer_len()) {
+            trace!("write_transfer ep={:?} len={}", self.info.addr, transfer.len());
+            self.wait_in_idle().await?;
+            critical_section::with(|_| self.start_in_transfer(transfer.len()));
+
+            // The endpoint is now enabled for every packet of `transfer`. If this future is
+            // dropped before those packets are all in the FIFO, the core would wait for them
+            // forever with EPENA set; the guard stops the endpoint and flushes its FIFO instead.
+            let mut guard = InXferGuard {
+                regs: self.regs,
+                index: self.info.addr.index(),
+                in_waker: &self.state.in_waker,
+                active: true,
+            };
+            for packet in transfer.chunks(max_packet_size) {
+                self.wait_fifo_space(packet.len()).await?;
+                // ERRATA: see `write`. The FIFO copy must not be interrupted by register access.
+                critical_section::with(|_| self.write_fifo(packet));
+            }
+            // The core sends what is in the FIFO and clears EPENA on its own.
+            guard.active = false;
+        }
+
+        if needs_zlp && buf.len() % max_packet_size == 0 {
+            self.write(&[]).await?;
+        }
+        Ok(())
+    }
+}
+
+// A-TEAM PATCH: helpers for `write_transfer`, ported from embassy-usb-synopsys-otg 0.5.0.
+impl<'d> Endpoint<'d, In> {
+    /// The largest transfer, in whole max-size packets, that the core can do at once.
+    fn max_transfer_len(&self) -> usize {
+        let max_packet_size = self.info.max_packet_size as usize;
+        // GHWCFG3 gives the width of the transfer size counter, minus 11, and of the packet
+        // counter, minus 4.
+        let hwcfg3 = self.regs.hwcfg3().read();
+        let max_len = (1usize << ((hwcfg3 & 0xf) + 11)) - 1;
+        let max_packets = (1usize << (((hwcfg3 >> 4) & 0x7) + 4)) - 1;
+        usize::min(max_len / max_packet_size, max_packets) * max_packet_size
+    }
+
+    /// Waits for the previous transfer to complete.
+    async fn wait_in_idle(&mut self) -> Result<(), EndpointError> {
+        let index = self.info.addr.index();
+        poll_fn(|cx| {
+            self.state.in_waker.register(cx.waker());
+
+            let diepctl = self.regs.diepctl(index).read();
+            if !diepctl.usbaep() {
+                Poll::Ready(Err(EndpointError::Disabled))
+            } else if !diepctl.epena() {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
+    /// Waits for space for `len` bytes in the transmit FIFO.
+    async fn wait_fifo_space(&mut self, len: usize) -> Result<(), EndpointError> {
+        let index = self.info.addr.index();
+        poll_fn(|cx| {
+            self.state.in_waker.register(cx.waker());
+
+            if !self.regs.diepctl(index).read().usbaep() {
+                return Poll::Ready(Err(EndpointError::Disabled));
+            }
+
+            let size_words = (len + 3) / 4;
+            let fifo_space = self.regs.dtxfsts(index).read().ineptfsav() as usize;
+            if size_words > fifo_space {
+                // Not enough space in fifo, enable tx fifo empty interrupt
+                critical_section::with(|_| {
+                    self.regs.diepempmsk().modify(|w| {
+                        w.set_ineptxfem(w.ineptxfem() | (1 << index));
+                    });
+                });
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        })
+        .await
+    }
+
+    /// Sets up a transfer of `len` bytes and enables the endpoint.
+    ///
+    /// Call inside a critical section.
+    fn start_in_transfer(&self, len: usize) {
+        let index = self.info.addr.index();
+        let packets = len.div_ceil(self.info.max_packet_size as usize).max(1);
+        self.regs.dieptsiz(index).write(|w| {
+            w.set_mcnt(1);
+            w.set_pktcnt(packets as u16);
+            w.set_xfrsiz(len as _);
+        });
+        self.regs.diepctl(index).modify(|w| {
+            w.set_cnak(true);
+            w.set_epena(true);
+        });
+    }
+
+    /// Writes one packet to the transmit FIFO.
+    ///
+    /// Call inside a critical section.
+    fn write_fifo(&self, packet: &[u8]) {
+        let fifo = self.regs.fifo(self.info.addr.index());
+        let mut chunks = packet.chunks_exact(4);
+        for chunk in &mut chunks {
+            let val = u32::from_ne_bytes(chunk.try_into().unwrap());
+            fifo.write_value(regs::Fifo(val));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tmp = [0u8; 4];
+            tmp[0..rem.len()].copy_from_slice(rem);
+            fifo.write_value(regs::Fifo(u32::from_ne_bytes(tmp)));
+        }
+    }
+}
+
+// A-TEAM PATCH: from embassy-usb-synopsys-otg 0.5.0.
+//
+/// Aborts an IN transfer that `write_transfer` programmed but did not finish copying into the
+/// transmit FIFO.
+struct InXferGuard<'d> {
+    regs: Otg,
+    index: usize,
+    in_waker: &'d AtomicWaker,
+    /// Cleared once every packet of the programmed transfer is in the FIFO.
+    active: bool,
+}
+
+impl Drop for InXferGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+
+        let ctl = self.regs.diepctl(self.index);
+        let int = self.regs.diepint(self.index);
+        let tx_fifo = ctl.read().txfnum();
+        if ctl.read().epena() {
+            // The NAK must be effective before EPDIS, or EPENA stays set.
+            ctl.modify(|w| w.set_snak(true));
+            if !spin_until(|| int.read().inepne()) {
+                warn!("timeout waiting for inepne on in ep={}", self.index);
+            }
+            ctl.modify(|w| {
+                w.set_snak(true);
+                w.set_epdis(true);
+            });
+            if !spin_until(|| int.read().epdisd()) {
+                warn!("timeout waiting for epdisd on in ep={}", self.index);
+            }
+            int.write(|w| w.set_epdisd(true));
+        }
+        // The FIFO still holds the part of the transfer that was copied before the cancel.
+        self.regs.grstctl().write(|w| {
+            w.set_txfflsh(true);
+            w.set_txfnum(tx_fifo);
+        });
+        if !spin_until(|| !self.regs.grstctl().read().txfflsh()) {
+            warn!("timeout flushing tx fifo {}", tx_fifo);
+        }
+        self.in_waker.wake();
+    }
+}
+
+/// Spins until `f` returns true, for a bounded number of polls. Returns false on timeout.
+fn spin_until(mut f: impl FnMut() -> bool) -> bool {
+    for _ in 0..100_000 {
+        if f() {
+            return true;
+        }
+    }
+    false
 }
 
 /// USB control pipe.
