@@ -6,8 +6,6 @@
 // motor_config.h is provided per-binary and defines:
 //   MOTOR_POLE_PAIRS         - rotor pole pair count (compile-time constant for velocity calc)
 //   INVERT_MOTOR_DIRECTION   - flip commutation sense (bool)
-//   MOTOR_KE_MV_PER_DRAD_Q8  - back-EMF constant, mV per deci-rad/s, UQ8.8
-//   MOTOR_R_LOOP_MOHM        - drive loop resistance (windings + 2 FETs + shunt), milliohms
 #include "motor_config.h"
 #include "pid.h"
 // per-binary config. Provides F_SYS_CLK_HZ, which NUM_RAW_DC_STEPS below needs,
@@ -86,29 +84,18 @@ _Static_assert(SCALING_FACTOR == 7U,
 
 // The shunt is a single device in the DC return path below all three low-side
 // FETs, so it only conducts during the active vector. Its time-average is
-// D * I_phase (i.e. bus current), not phase current. See
-// CURRENT_SENSING_INVESTIGATION.md for the full derivation.
+// D * I_phase (i.e. bus current), not phase current.
 //
-// The firmware publishes four concurrent estimates of the same quantity so they
-// can be compared at the control board:
+// The firmware publishes both taps:
 //   filt           - ADC CH4 / PA4, post external RC LPF. Reads D * I_phase.
 //   unfilt         - ADC CH3 / PA3, pre-filter, sampled at the ADC trigger.
 //                    Real phase current only under CS_SYNC_SAMPLING.
-//   duty corrected - filt * ARR / D_arr           (investigation Phase 0)
-//   model          - (D * Vbus - Ke * w) / R_loop (investigation Phase 3)
 //
-// CS_SYNC_SAMPLING (investigation Phase 1) changes where in the PWM period the
+// CS_SYNC_SAMPLING changes where in the PWM period the
 // ADC fires, so it cannot run concurrently with the default configuration and is
 // a compile-time gate defined per-binary in system.h. When it is on, the
 // pre-filter tap lands inside the on-window and the control loop runs on it
 // instead of the filtered tap.
-
-// Below this effective on-time (in ARR counts) the duty correction divides by a
-// number small enough that quantization dominates, so the result is flagged
-// invalid rather than reported as a real measurement.
-#ifndef CS_DUTY_CORRECTION_MIN_ARR
-#define CS_DUTY_CORRECTION_MIN_ARR 10U
-#endif
 
 #ifdef CS_SYNC_SAMPLING
 // Sample point within the on-window, as a fraction of the up-ramp on-segment.
@@ -154,27 +141,11 @@ uint32_t pwm6step_get_pwm_period_count();
 bool pwm6step_hall_rps_estimate_valid();
 int16_t pwm6step_hall_get_rps_estimate();
 
-// external velocity estimate
-//
-// Publishes a velocity estimate produced outside this module (the quadrature
-// encoder) so the model-based current observer can use it instead of the hall
-// estimate. Units are deci-rad/s at the motor shaft, matching
-// pwm6step_hall_get_rps_estimate(). Only the magnitude is consumed - rotation
-// direction always comes from the hall sensors, which are the authority on
-// commutation state.
-void pwm6step_set_external_vel_est(int16_t vel_drads, bool valid);
-// selects which estimate feeds the model observer. false (default) = hall.
-void pwm6step_set_vel_est_source_external(bool use_external);
-bool pwm6step_get_vel_est_source_external();
-
-// current sense estimator outputs, all refreshed once per 1ms telemetry frame
+// current sense diagnostics, all refreshed once per 1ms telemetry frame
 // filtered tap (ADC CH4 / PA4): bus current, D * I_phase
 const uint16_t pwm6step_get_current_est_filt_ma();
 // pre-filter tap (ADC CH3 / PA3): phase current, only meaningful under CS_SYNC_SAMPLING
 const uint16_t pwm6step_get_current_est_unfilt_ma();
-const uint16_t pwm6step_get_current_est_duty_corrected_ma();
-const int16_t pwm6step_get_current_est_model_ma();
-const int16_t pwm6step_get_vel_est_used_drads();
 // mean effective on-time over the frame, in ARR counts (duty = value / ARR_VALUE)
 const uint16_t pwm6step_get_mean_duty_arr();
 // CCM_CS_FLAG_* bits from ateam-common-packets/include/stspin_current.h

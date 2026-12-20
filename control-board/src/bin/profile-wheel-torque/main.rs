@@ -8,7 +8,7 @@
 //! Companion to profile-wheel-torque-level, which validates torque against a
 //! physical lever-and-scale fixture. This bench needs no fixture at all - it
 //! runs the wheel at a commanded current setpoint (stalled or free-spinning,
-//! either is fine) and compares three concurrent readings of the same current
+//! either is fine) and compares two concurrent readings of the same current
 //! against each other and against the setpoint:
 //!
 //!   - bus power:      V_bus * I_filt, where I_filt is the filtered current
@@ -16,21 +16,15 @@
 //!                      `D * I_phase`, not phase current, so treating it as
 //!                      torque-producing current is the "naive"/uncorrected
 //!                      read - it undershoots by roughly a factor of duty.
-//!   - bus power corrected to torque: the duty-corrected estimate, which
-//!                      divides the duty weighting back out of the bus current
-//!                      to recover phase current. Check corr_valid; at very
-//!                      low duty (below D_arr ~10) the correction has no
-//!                      resolution and passes the uncorrected value through.
 //!   - sync sampling:   the pre-filter tap sampled inside the PWM on-window.
 //!                      Real phase current only when the firmware was built
 //!                      with synchronous shunt sampling (see the `sync` flag
 //!                      in each row); otherwise this channel is noise.
 //!
-//! All three are converted to torque and to an equivalent tangential force at
+//! Both are converted to torque and to an equivalent tangential force at
 //! the wheel's rolling radius, assuming WHEEL_DIAMETER_MM below. When sync
 //! sampling is enabled, its reading is the closest thing to ground truth
-//! here, so each row also reports how far the duty-corrected estimate sits
-//! from it.
+//! here.
 //!
 //! Two control modes, toggled from the board:
 //!
@@ -234,7 +228,6 @@ struct TorqueSample {
     setpoint_ma: i16,
     setpoint_mv: i16,
     bus_current_ma: u16,
-    corrected_current_ma: u16,
     sync_current_ma: u16,
     duty_arr: u16,
     wheel_vel_drads: i16,
@@ -270,15 +263,6 @@ fn err_pct(estimate_ma: f32, setpoint_ma: f32) -> f32 {
         return 0.0;
     }
     (estimate_ma - setpoint_ma.abs()) / setpoint_ma.abs() * 100.0
-}
-
-/// a relative to b, in percent. Returns 0 when b is ~zero rather than an
-/// infinity, since that ratio carries no information at zero current.
-fn pct_diff(a_ma: f32, b_ma: f32) -> f32 {
-    if b_ma.abs() < 1.0 {
-        return 0.0;
-    }
-    (a_ma - b_ma) / b_ma.abs() * 100.0
 }
 
 #[embassy_executor::main]
@@ -684,7 +668,6 @@ async fn main(main_spawner: embassy_executor::Spawner) {
                 setpoint_ma,
                 setpoint_mv,
                 bus_current_ma: m.read_current_filt_ma(),
-                corrected_current_ma: m.read_current_duty_corrected_ma(),
                 sync_current_ma: m.read_current_unfilt_ma(),
                 duty_arr: m.read_cs_duty_arr(),
                 wheel_vel_drads: (m.read_rads() * 10.0) as i16,
@@ -758,9 +741,8 @@ fn button_step(pressed: bool, held_ticks: &mut u32) -> bool {
     (prev - BTN_REPEAT_DELAY).is_multiple_of(BTN_REPEAT_PERIOD)
 }
 
-/// Bus power, duty-corrected, and sync-sampled current side by side, each
-/// converted to torque and to force at the wheel radius, plus how far the
-/// duty-corrected estimate sits from the sync-sampled ground truth.
+/// Bus power and sync-sampled current side by side, each converted to torque
+/// and to force at the wheel radius.
 fn log_row(
     m: &TorqueTestMotor,
     wheel: usize,
@@ -780,14 +762,13 @@ fn log_row(
 
     let vbus = m.read_vbus_voltage();
     let bus_current = m.read_current_filt_ma() as f32;
-    let corrected_current = m.read_current_duty_corrected_ma() as f32;
     let sync_current = m.read_current_unfilt_ma() as f32;
     let sync_valid = m.read_cs_sync_sampling_enabled();
 
     let bus_power_mw = vbus * bus_current;
 
     defmt::info!(
-        "== {} {} {} sp {}mA / {}mV (ref {}mA)  duty {}% (D_arr {}, corr_valid {})  vbus {}V  vel {}rad/s  sync {}",
+        "== {} {} {} sp {}mA / {}mV (ref {}mA)  duty {}% (D_arr {})  vbus {}V  vel {}rad/s  sync {}",
         WHEEL_NAMES[wheel],
         mode.name(),
         if armed { "ARMED" } else { "idle" },
@@ -796,7 +777,6 @@ fn log_row(
         sp,
         m.read_cs_duty() * 100.0,
         m.read_cs_duty_arr(),
-        m.read_cs_duty_correction_valid(),
         vbus,
         m.read_rads(),
         sync_valid
@@ -812,27 +792,12 @@ fn log_row(
     );
 
     defmt::info!(
-        "   corrected     I {}mA  torque {}mNm  force {}N  err_sp {}%",
-        corrected_current,
-        current_ma_to_torque_mnm(corrected_current),
-        current_ma_to_wheel_force_n(corrected_current),
-        err_pct(corrected_current, sp)
-    );
-
-    defmt::info!(
         "   sync sample   I {}mA  torque {}mNm  force {}N  err_sp {}%",
         sync_current,
         current_ma_to_torque_mnm(sync_current),
         current_ma_to_wheel_force_n(sync_current),
         err_pct(sync_current, sp)
     );
-
-    if sync_valid {
-        defmt::info!(
-            "   corrected vs sync  {}%  (duty-corrected relative to sync-sampled ground truth)",
-            pct_diff(corrected_current, sync_current)
-        );
-    }
 }
 
 #[embassy_executor::task]

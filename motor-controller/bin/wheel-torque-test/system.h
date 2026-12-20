@@ -44,7 +44,7 @@
 //  CURRENT SENSE SAMPLING MODE   //
 ////////////////////////////////////
 
-// Investigation Phase 1 (see CURRENT_SENSING_INVESTIGATION.md). Uncomment to
+// Synchronous current sampling. Uncomment to
 // move the ADC trigger inside the PWM on-window so the shunt is sampled while
 // it is actually conducting, instead of reading the analog filter's time
 // average (which is bus current, D * I_phase).

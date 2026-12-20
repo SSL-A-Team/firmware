@@ -265,10 +265,7 @@ impl<
         }
     }
 
-    /// Current sense investigation instrumentation for the dribbler.
-    /// See CURRENT_SENSING_INVESTIGATION.md. Note the dribbler motor's observer
-    /// constants are uncharacterized placeholders, so `current_model_ma` here is
-    /// not calibrated.
+    /// Current sense diagnostics for the dribbler.
     pub fn get_latest_current_sense_state(&self) -> CcmCurrentSenseTelemetry {
         self.current_sense_state
     }

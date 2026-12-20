@@ -12,8 +12,8 @@
 //! therefore stalled. The
 //! board commands a current setpoint, the motor develops torque against the
 //! lever, and the scale reads the reaction force. The operator reads grams off
-//! the scale and compares against what each of the firmware's four concurrent
-//! current estimates predicts.
+//! the scale and compares against what each of the firmware's current
+//! readings predicts.
 //!
 //! Set LEVER_ARM_MM below to the distance from the shaft centreline to the
 //! contact point on the scale before flashing.
@@ -203,10 +203,8 @@ struct TorqueSample {
     setpoint_ma: i16,
     current_filt_ma: u16,
     current_unfilt_ma: u16,
-    current_duty_corrected_ma: u16,
-    current_model_ma: i16,
     duty_arr: u16,
-    vel_est_used_drads: i16,
+    hall_vel_est_drads: i16,
     wheel_vel_drads: i16,
     bus_voltage_mv: u16,
     motor_voltage_cmd_mv: u16,
@@ -559,7 +557,7 @@ async fn main(main_spawner: embassy_executor::Spawner) {
                     pulse_max_rads = 0.0;
                     pulse_max_applied_ma = 0;
                     pulse_max_vmot_mv = 0;
-                    defmt::info!("PULSE_ROW t_us sp_applied_ma est_ma model_ma vel_rads vmot_mv vbus_v torque_limited");
+                    defmt::info!("PULSE_ROW t_us sp_applied_ma est_ma vel_rads vmot_mv vbus_v torque_limited");
                 }
             } else {
                 armed = !armed;
@@ -668,10 +666,8 @@ async fn main(main_spawner: embassy_executor::Spawner) {
                 setpoint_ma,
                 current_filt_ma: m.read_current_filt_ma(),
                 current_unfilt_ma: m.read_current_unfilt_ma(),
-                current_duty_corrected_ma: m.read_current_duty_corrected_ma(),
-                current_model_ma: m.read_current_model_ma(),
                 duty_arr: m.read_cs_duty_arr(),
-                vel_est_used_drads: m.read_cs_vel_est_used_drads(),
+                hall_vel_est_drads: m.read_hall_vel_est_drads(),
                 wheel_vel_drads: (m.read_rads() * 10.0) as i16,
                 bus_voltage_mv: (m.read_vbus_voltage() * 1000.0) as u16,
                 motor_voltage_cmd_mv: m.read_vmotor_voltage_mv(),
@@ -685,11 +681,10 @@ async fn main(main_spawner: embassy_executor::Spawner) {
                 pulse_max_applied_ma = pulse_max_applied_ma.max(m.read_current_setpoint_ma().abs());
                 pulse_max_vmot_mv = pulse_max_vmot_mv.max(m.read_vmotor_voltage_mv());
                 defmt::info!(
-                    "PULSE_ROW {} {} {} {} {} {} {} {}",
+                    "PULSE_ROW {} {} {} {} {} {} {}",
                     (Instant::now() - armed_at).as_micros(),
                     m.read_current_setpoint_ma(),
                     m.read_current_estimate_ma(),
-                    m.read_current_model_ma(),
                     rads,
                     m.read_vmotor_voltage_mv(),
                     m.read_vbus_voltage(),
@@ -763,7 +758,7 @@ fn button_step(pressed: bool, held_ticks: &mut u32) -> bool {
     (prev - BTN_REPEAT_DELAY).is_multiple_of(BTN_REPEAT_PERIOD)
 }
 
-/// Full comparison row: every current estimate, what torque and scale reading it
+/// Full comparison row: both shunt taps, what torque and scale reading each
 /// implies, and how far each one sits from the commanded setpoint.
 fn log_row(m: &TorqueTestMotor, wheel: usize, setpoint_ma: i16, armed: bool) {
     let sp = setpoint_ma as f32;
@@ -771,44 +766,31 @@ fn log_row(m: &TorqueTestMotor, wheel: usize, setpoint_ma: i16, armed: bool) {
 
     let filt = m.read_current_filt_ma() as f32;
     let unfilt = m.read_current_unfilt_ma() as f32;
-    let duty_corr = m.read_current_duty_corrected_ma() as f32;
-    let model = m.read_current_model_ma() as f32;
 
     let duty = m.read_cs_duty();
 
     defmt::info!(
-        "== {} {} sp {}mA  duty {}% (D_arr {}, corr_valid {})  vbus {}V  vel {}rad/s  sync {}",
+        "== {} {} sp {}mA  duty {}% (D_arr {})  vbus {}V  vel {}rad/s  sync {}",
         WHEEL_NAMES[wheel],
         if armed { "ARMED" } else { "idle" },
         setpoint_ma,
         duty * 100.0,
         m.read_cs_duty_arr(),
-        m.read_cs_duty_correction_valid(),
         m.read_vbus_voltage(),
         m.read_rads(),
         m.read_cs_sync_sampling_enabled()
     );
 
-    defmt::info!(
-        "   current mA   filt {} | unfilt {} | duty_corr {} | model {} (valid {})",
-        filt,
-        unfilt,
-        duty_corr,
-        model,
-        m.read_cs_model_valid()
-    );
+    defmt::info!("   current mA   filt {} | unfilt {}", filt, unfilt);
 
     defmt::info!(
-        "   err vs sp %  filt {} | unfilt {} | duty_corr {} | model {}",
+        "   err vs sp %  filt {} | unfilt {}",
         err_pct(filt, sp),
-        err_pct(unfilt, sp),
-        err_pct(duty_corr, sp),
-        err_pct(model, sp)
+        err_pct(unfilt, sp)
     );
 
-    // The investigation predicts filt/setpoint ~= duty, because the filtered tap
-    // reads D * I_phase. If that ratio tracks duty, the duty weighting is the
-    // whole story.
+    // The filtered tap reads D * I_phase, so filt/setpoint ~= duty when the
+    // duty weighting is the whole story.
     if sp_abs >= 1.0 {
         defmt::info!(
             "   filt/sp {} vs duty {}  (equal => filtered tap is reading bus current)",
@@ -818,21 +800,17 @@ fn log_row(m: &TorqueTestMotor, wheel: usize, setpoint_ma: i16, armed: bool) {
     }
 
     defmt::info!(
-        "   scale g      cmd {} | filt {} | unfilt {} | duty_corr {} | model {}",
+        "   scale g      cmd {} | filt {} | unfilt {}",
         current_ma_to_scale_grams(sp),
         current_ma_to_scale_grams(filt),
-        current_ma_to_scale_grams(unfilt),
-        current_ma_to_scale_grams(duty_corr),
-        current_ma_to_scale_grams(model)
+        current_ma_to_scale_grams(unfilt)
     );
 
     defmt::info!(
-        "   torque mNm   cmd {} | filt {} | unfilt {} | duty_corr {} | model {}",
+        "   torque mNm   cmd {} | filt {} | unfilt {}",
         current_ma_to_torque_mnm(sp),
         current_ma_to_torque_mnm(filt),
-        current_ma_to_torque_mnm(unfilt),
-        current_ma_to_torque_mnm(duty_corr),
-        current_ma_to_torque_mnm(model)
+        current_ma_to_torque_mnm(unfilt)
     );
 }
 

@@ -316,28 +316,21 @@ async fn main(main_spawner: embassy_executor::Spawner) {
             torque_data_pub.publish_immediate(motors[active_wheel].get_latest_state());
             last_seq_num = cur_seq;
 
-            // Side-by-side dump of the three concurrent current estimates. See
-            // CURRENT_SENSING_INVESTIGATION.md - the raw shunt reading is bus
-            // current unless the motor image was built with CS_SYNC_SAMPLING,
-            // so raw and duty-corrected should differ by roughly 1/duty.
+            // Side-by-side dump of both shunt taps. The filtered tap reads bus
+            // current, D * I_phase; the unfiltered tap is phase current only
+            // when the motor image was built with CS_SYNC_SAMPLING.
             cs_log_ctr += 1;
             if cs_log_ctr >= CS_LOG_DIVISOR {
                 cs_log_ctr = 0;
 
                 let m = &motors[active_wheel];
                 defmt::info!(
-                    "{} cs: filt {}mA, unfilt {}mA, duty_corr {}mA (valid {}), model {}mA (valid {}), duty {}, vel {}rad/s (src {}, valid {}), sync {}",
+                    "{} cs: filt {}mA, unfilt {}mA, duty {}, hall vel {}rad/s, sync {}",
                     WHEEL_NAMES[active_wheel],
                     m.read_current_filt_ma(),
                     m.read_current_unfilt_ma(),
-                    m.read_current_duty_corrected_ma(),
-                    m.read_cs_duty_correction_valid(),
-                    m.read_current_model_ma(),
-                    m.read_cs_model_valid(),
                     m.read_cs_duty(),
-                    m.read_cs_vel_est_used_drads() as f32 / 10.0,
-                    if m.read_cs_vel_source_is_encoder() { "enc" } else { "hall" },
-                    m.read_cs_vel_est_valid(),
+                    m.read_hall_vel_est_drads() as f32 / 10.0,
                     m.read_cs_sync_sampling_enabled()
                 );
             }
