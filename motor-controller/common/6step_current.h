@@ -125,7 +125,26 @@ _Static_assert(SCALING_FACTOR == 7U,
 //  PUBLIC FUNCTIONS  //
 ////////////////////////
 
-void pwm6step_setup(const FixedPointS12F4_PiConstants_t *current_pi_constants);
+// Hard bounds on runtime current PI updates (pwm6step_set_current_pi_constants).
+// They keep the S12F4 PI arithmetic far from int32 overflow and the gains within
+// a few times the shipped values. Physical meaning, with 1 current count =
+// 9000/4096 mA and 1 output count = 25200/4096 mV:
+//   kP (S07F10):  Kp = kP / 1024 * 2.8 V/A, so CURRENT_PI_KP_MAX is 5.6 V/A
+//   kI (S05F13):  Ki = kI / 8192 * 40 kHz * 2.8 V/(A s), so 28 kV/(A s)
+//   anti_jitter_thresh (S12F0 current counts): 455 counts is 1 A
+#define CURRENT_PI_KP_MAX 2048
+#define CURRENT_PI_KI_MAX 2048
+#define CURRENT_PI_ANTI_JITTER_MAX 455
+
+void pwm6step_setup(const FixedPointS12F4_PiConstants_t *initial_current_pi_constants);
+// True if every constant is within the CURRENT_PI_* bounds and the S12F0 range.
+bool pwm6step_current_pi_constants_valid(const FixedPointS12F4_PiConstants_t *c);
+// Replaces the current PI constants and resets the PI state. Refused (false),
+// leaving the constants unchanged, while the motor output is enabled or if a
+// constant is out of bounds. anti_jitter_thresh_inv is derived from
+// anti_jitter_thresh; the caller's value is ignored.
+bool pwm6step_set_current_pi_constants(const FixedPointS12F4_PiConstants_t *c);
+void pwm6step_get_current_pi_constants(FixedPointS12F4_PiConstants_t *out);
 void pwm6step_set_duty_cycle(int16_t duty_cycle);
 void pwm6step_set_duty_cycle_f(float duty_cycle_pct);
 void pwm6step_set_voltage(int16_t voltage_mv);

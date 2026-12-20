@@ -63,6 +63,10 @@ static uint32_t tx_frames_skipped = 0;
 static uart_logging_status_rx_t uart_logging_status_receive;
 static uart_logging_status_tx_t uart_logging_status_send;
 static bool params_return_packet_requested = false;
+// current PI parameter replies still to send, one bit per CcmParameter
+// (CCM_PARAM_CURRENT_PI_CONTROLLER_GAIN_P .. _ANTIJITTER)
+static uint8_t current_pi_reply_pending = 0;
+static CcmParameterOperation current_pi_reply_op[4];
 
 // encoder filter
 
@@ -163,6 +167,9 @@ static void do_vel_cur_control();
 static int16_t clamp_motion_current(float current_ma);
 
 static void update_errors();
+static bool is_current_pi_param(CcmParameter p);
+static void write_current_pi_param(CcmParameter p, int32_t v);
+static int32_t read_current_pi_param(CcmParameter p);
 static void read_packets();
 static void prof_stage_end(CcmProfSlot slot, uint32_t *stage_start);
 static void prof_publish();
@@ -516,12 +523,78 @@ static void handle_command(const CcmCommand *cmd) {
             if (changed) {
                 vel_velcur_controller.eI = 0.0f;
             }
-        } else {
-            // reads just send the firmware hash back for now
+        } else if (!is_current_pi_param(param.parameter)) {
+            // other reads send the firmware hash back
             params_return_packet_requested = true;
+        }
+
+        if (is_current_pi_param(param.parameter)) {
+            if (param.parameter_operation == CCM_PARAMOP_WRITE) {
+                write_current_pi_param(param.parameter, param.value.val_i32);
+            }
+            // writes and reads both reply with the value now in effect, so a
+            // refused write reads back unchanged
+            current_pi_reply_pending |= (uint8_t) (1U << param.parameter);
+            current_pi_reply_op[param.parameter] = param.parameter_operation;
         }
     }
 }
+
+static bool is_current_pi_param(CcmParameter p) {
+    return p == CCM_PARAM_CURRENT_PI_CONTROLLER_GAIN_P
+        || p == CCM_PARAM_CURRENT_PI_CONTROLLER_GAIN_I
+        || p == CCM_PARAM_CURRENT_PI_CONTROLLER_ERR_ILIM
+        || p == CCM_PARAM_CURRENT_PI_CONTROLLER_ANTIJITTER;
+}
+
+// Values are raw fixed point (kP S07F10, kI S05F13, integrator limit and
+// anti-jitter S12F0); the host does the conversion from physical units. The
+// integrator limit is applied symmetrically. Only accepted with the motor off.
+static void write_current_pi_param(CcmParameter p, int32_t v) {
+    if (motor_command_packet.motion_control_type != CCM_MCT_MOTOR_OFF) {
+        return;
+    }
+
+    FixedPointS12F4_PiConstants_t c;
+    pwm6step_get_current_pi_constants(&c);
+    switch (p) {
+        case CCM_PARAM_CURRENT_PI_CONTROLLER_GAIN_P:
+            c.kP = v;
+            break;
+        case CCM_PARAM_CURRENT_PI_CONTROLLER_GAIN_I:
+            c.kI = v;
+            break;
+        case CCM_PARAM_CURRENT_PI_CONTROLLER_ERR_ILIM:
+            c.kI_max = v;
+            c.kI_min = -v;
+            break;
+        case CCM_PARAM_CURRENT_PI_CONTROLLER_ANTIJITTER:
+            c.anti_jitter_thresh = v;
+            break;
+        default:
+            return;
+    }
+    // refused, leaving the constants unchanged, if out of bounds or the output is on
+    pwm6step_set_current_pi_constants(&c);
+}
+
+static int32_t read_current_pi_param(CcmParameter p) {
+    FixedPointS12F4_PiConstants_t c;
+    pwm6step_get_current_pi_constants(&c);
+    switch (p) {
+        case CCM_PARAM_CURRENT_PI_CONTROLLER_GAIN_P:
+            return c.kP;
+        case CCM_PARAM_CURRENT_PI_CONTROLLER_GAIN_I:
+            return c.kI;
+        case CCM_PARAM_CURRENT_PI_CONTROLLER_ERR_ILIM:
+            return c.kI_max;
+        case CCM_PARAM_CURRENT_PI_CONTROLLER_ANTIJITTER:
+            return c.anti_jitter_thresh;
+        default:
+            return 0;
+    }
+}
+
 
 static void read_packets() {
     // process all available packets
@@ -790,7 +863,24 @@ static void send_packets() {
 
     // Send only one packet per frame to avoid back-to-back transmissions
     // that merge into a single UART idle-line frame on the receiver.
-    if (params_return_packet_requested) {
+    if (current_pi_reply_pending != 0) {
+        // lowest pending parameter first, one per frame
+        CcmParameter p = CCM_PARAM_CURRENT_PI_CONTROLLER_GAIN_P;
+        while ((current_pi_reply_pending & (1U << p)) == 0) {
+            p++;
+        }
+        current_pi_reply_pending &= (uint8_t) ~(1U << p);
+
+        response_pkt.type = CCM_RESP_PARAMS;
+        response_pkt.timestamp = pwm6step_get_pwm_period_count();
+        response_pkt.seq_num = params_seq_ctr;  // intentionally overflow
+        params_seq_ctr++;
+
+        response_pkt.data.params.parameter = p;
+        response_pkt.data.params.parameter_operation = current_pi_reply_op[p];
+        response_pkt.data.params.parameter_direction = CCM_PARAMDIR_REPLY;
+        response_pkt.data.params.value.val_i32 = read_current_pi_param(p);
+    } else if (params_return_packet_requested) {
         params_return_packet_requested = false;
 
         response_pkt.type = CCM_RESP_PARAMS;

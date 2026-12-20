@@ -60,6 +60,9 @@ static int hall_transition_error_count = 0;
 const Uint16FixedPoint_t S0F16_4096_OVER_9000 = 29826;
 
 static FixedPointS12F4_PiController_t current_controller;
+// owned here rather than pointing at the caller's constants, so the gains can
+// be updated at runtime (pwm6step_set_current_pi_constants)
+static FixedPointS12F4_PiConstants_t current_pi_constants;
 
 static volatile uint16_t measured_current = 0;
 static volatile uint16_t measured_vbus_voltage = 0;
@@ -1016,9 +1019,10 @@ void TIM1_CC_IRQHandler() {
  * @brief sets up the pins and timer peripherials associated with the pins 
  * 
  */
-void pwm6step_setup(const FixedPointS12F4_PiConstants_t *current_pi_constants) {
+void pwm6step_setup(const FixedPointS12F4_PiConstants_t *initial_current_pi_constants) {
     // setup current PI controller
-    fxptpi_initialize(&current_controller, (FixedPointS12F4_PiConstants_t *) current_pi_constants);
+    current_pi_constants = *initial_current_pi_constants;
+    fxptpi_initialize(&current_controller, &current_pi_constants);
 
     pwm6step_setup_commutation_timer();
     pwm6step_setup_hall_timer();
@@ -1219,6 +1223,42 @@ void pwm6step_set_current(int16_t current_ma) {
     set_current(abs_current_ma);
 
     refresh_commutation_if_needed(was_enabled, prev_direction);
+}
+
+bool pwm6step_current_pi_constants_valid(const FixedPointS12F4_PiConstants_t *c) {
+    return c->kP >= 0 && c->kP <= CURRENT_PI_KP_MAX
+        && c->kI >= 0 && c->kI <= CURRENT_PI_KI_MAX
+        && c->kI_max >= 0 && c->kI_max <= FixedPointS12_MAX
+        && c->kI_min <= 0 && c->kI_min >= FixedPointS12_MIN
+        && c->anti_jitter_thresh >= 0 && c->anti_jitter_thresh <= CURRENT_PI_ANTI_JITTER_MAX;
+}
+
+bool pwm6step_set_current_pi_constants(const FixedPointS12F4_PiConstants_t *c) {
+    // only with the output off, so a gain change never lands on a running loop
+    if (motor_output_enabled || !pwm6step_current_pi_constants_valid(c)) {
+        return false;
+    }
+
+    FixedPointS12F4_PiConstants_t next = *c;
+    // anti_jitter_thresh_inv is derived here so the pair can never disagree.
+    // S0F12: 4096 / thresh, and thresh >= 1 keeps it <= 4096.
+    next.anti_jitter_thresh_inv = next.anti_jitter_thresh > 0 ? (4096 / next.anti_jitter_thresh) : 0;
+
+    // the current loop interrupt reads the constants and the controller state
+    __disable_irq();
+    current_pi_constants = next;
+    current_controller.eI = 0;
+    current_controller.output = 0;
+    current_controller.overload = false;
+    __enable_irq();
+
+    return true;
+}
+
+void pwm6step_get_current_pi_constants(FixedPointS12F4_PiConstants_t *out) {
+    __disable_irq();
+    *out = current_pi_constants;
+    __enable_irq();
 }
 
 uint32_t pwm6step_get_pwm_period_count() {
