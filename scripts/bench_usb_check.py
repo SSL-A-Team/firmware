@@ -146,6 +146,10 @@ def main():
     rx_bytes = 0
 
     buf = bytearray()
+    # The port can open in the middle of a frame (a transfer left over from the
+    # last reader). Bytes before the first delimiter are not a whole frame.
+    synced = False
+    skipped_bytes = 0
     start = time.monotonic()
     next_report = start + 1.0
     sec_counts = Counter()
@@ -161,6 +165,10 @@ def main():
                 break
             frame = bytes(buf[:end])
             del buf[: end + 1]
+            if not synced:
+                synced = True
+                skipped_bytes = len(frame)
+                continue
             if not frame:
                 continue
             pkt = cobs_decode(frame)
@@ -227,6 +235,7 @@ def main():
     for c, n in sorted(counts.items()):
         print(f"  {CC_NAMES.get(c, c):>9}: {n} ({n / elapsed:.1f}/s)")
     print(f"crc errors {crc_errors}, framing errors {framing_errors}, size errors {size_errors}")
+    print(f"skipped {skipped_bytes} bytes before the first delimiter")
     print(f"extended gaps > {args.gap_us} us: {gaps}, largest step {max_step_us} us")
     print(f"bench packets without a matching extended timestamp: {bench_unpaired}")
     print("torque_limited frames: " + ", ".join(f"{w} {n}" for w, n in zip(WHEELS, tlim)))

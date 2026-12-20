@@ -32,14 +32,16 @@ use embassy_stm32::{
 };
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel};
 use embassy_time::{Duration, Ticker};
-use embassy_usb::{
-    class::cdc_acm::{CdcAcmClass, Receiver, Sender, State},
-    driver::EndpointError,
-    UsbDevice,
-};
+use embassy_futures::select::{select, Either};
+use embassy_usb::UsbDevice;
 use static_cell::StaticCell;
 
-use crate::{cobs, crc::crc32, git_version};
+use crate::{
+    cobs,
+    crc::crc32,
+    git_version,
+    usb_cdc_acm::{CdcAcmClass, ControlChanged, Receiver, Sender, State},
+};
 
 /// Full speed bulk endpoint size.
 pub const USB_PACKET_SIZE: usize = 64;
@@ -54,6 +56,11 @@ const MAX_FRAME_SIZE: usize = cobs::max_encoded_len(MAX_PACKET_SIZE) + 1;
 /// packet shows up on the host as a gap in the telemetry timestamps.
 const TX_QUEUE_DEPTH: usize = 16;
 const RX_PARAM_QUEUE_DEPTH: usize = 8;
+
+/// Largest single USB transfer the writer makes: several frames when the
+/// queue has backed up.
+const TX_BATCH_SIZE: usize = 2048;
+const _: () = assert!(TX_BATCH_SIZE >= MAX_FRAME_SIZE);
 
 const HELLO_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -72,6 +79,7 @@ static CONNECTED: AtomicBool = AtomicBool::new(false);
 
 static TX_PACKETS: AtomicU32 = AtomicU32::new(0);
 static TX_BYTES: AtomicU32 = AtomicU32::new(0);
+static TX_TRANSFERS: AtomicU32 = AtomicU32::new(0);
 static TX_DROPPED: AtomicU32 = AtomicU32::new(0);
 static TX_QUEUE_HIGH_WATER: AtomicU32 = AtomicU32::new(0);
 static RX_PACKETS: AtomicU32 = AtomicU32::new(0);
@@ -86,6 +94,8 @@ pub struct UsbLinkStats {
     pub tx_packets: u32,
     /// bytes written to USB, after framing
     pub tx_bytes: u32,
+    /// USB transfers, each carrying one or more frames
+    pub tx_transfers: u32,
     /// packets dropped because the queue was full
     pub tx_dropped: u32,
     /// most packets ever waiting in the queue
@@ -103,6 +113,7 @@ pub fn stats() -> UsbLinkStats {
     UsbLinkStats {
         tx_packets: TX_PACKETS.load(Ordering::Relaxed),
         tx_bytes: TX_BYTES.load(Ordering::Relaxed),
+        tx_transfers: TX_TRANSFERS.load(Ordering::Relaxed),
         tx_dropped: TX_DROPPED.load(Ordering::Relaxed),
         tx_queue_high_water: TX_QUEUE_HIGH_WATER.load(Ordering::Relaxed),
         rx_packets: RX_PACKETS.load(Ordering::Relaxed),
@@ -112,7 +123,7 @@ pub fn stats() -> UsbLinkStats {
     }
 }
 
-/// True while a host has the CDC port open.
+/// True while a host has the CDC port open (DTR set).
 pub fn is_connected() -> bool {
     CONNECTED.load(Ordering::Relaxed)
 }
@@ -220,12 +231,12 @@ pub fn start(
     );
     let cdc = CdcAcmClass::new(&mut builder, CDC_STATE.init(State::new()), USB_PACKET_SIZE as u16);
     let device = builder.build();
-    let (sender, receiver) = cdc.split();
+    let (sender, receiver, control) = cdc.split_with_control();
 
     defmt::info!("usb_link: serial number {}", embassy_stm32::uid::uid_hex());
 
     spawner.spawn(usb_device_task(device).expect("usb_link: device task"));
-    spawner.spawn(usb_writer_task(sender).expect("usb_link: writer task"));
+    spawner.spawn(usb_writer_task(sender, control).expect("usb_link: writer task"));
     spawner.spawn(usb_reader_task(receiver).expect("usb_link: reader task"));
     spawner.spawn(usb_hello_task(robot_id_rotary, team_color_dip).expect("usb_link: hello task"));
 }
@@ -236,55 +247,85 @@ async fn usb_device_task(mut device: UsbDevice<'static, Driver<'static, USB_OTG_
 }
 
 #[embassy_executor::task]
-async fn usb_writer_task(mut sender: Sender<'static, Driver<'static, USB_OTG_HS>>) {
-    let mut frame = [0u8; MAX_FRAME_SIZE];
+async fn usb_writer_task(
+    mut sender: Sender<'static, Driver<'static, USB_OTG_HS>>,
+    control: ControlChanged<'static>,
+) {
+    let mut batch = [0u8; TX_BATCH_SIZE];
 
     loop {
         sender.wait_connection().await;
-        defmt::info!("usb_link: host connected");
-        // anything queued before the host connected is stale
+        // Enumeration alone is not a reader: wait for a program to open the port,
+        // which sets DTR. Until then `send` drops packets instead of queueing them.
+        while !control.dtr() {
+            control.control_changed().await;
+        }
+        defmt::info!("usb_link: host opened the port");
+        // anything queued before the port was opened is stale
         TX_QUEUE.clear();
         CONNECTED.store(true, Ordering::Relaxed);
 
         loop {
-            let mut pkt = TX_QUEUE.receive().await;
-            let len = pkt.len as usize;
+            let pkt = match select(TX_QUEUE.receive(), control.control_changed()).await {
+                Either::First(pkt) => pkt,
+                Either::Second(()) if control.dtr() => continue,
+                Either::Second(()) => break,
+            };
 
-            // crc32 covers everything after the crc field, as on radio
-            let crc = crc32(&pkt.bytes[4..len]);
-            pkt.bytes[0..4].copy_from_slice(&crc.to_le_bytes());
-
-            // MAX_FRAME_SIZE covers the worst case, so encode cannot fail
-            let enc_len = cobs::encode(&pkt.bytes[..len], &mut frame).unwrap_or(0);
-            frame[enc_len] = 0;
-            let frame_len = enc_len + 1;
-
-            if write_frame(&mut sender, &frame[..frame_len]).await.is_err() {
-                break;
+            // Frames are self-delimiting, so everything queued goes out as one
+            // transfer: the driver keeps the endpoint's FIFO loaded across packets.
+            let mut len = encode_frame(pkt, &mut batch);
+            let mut frames = 1u32;
+            while len + MAX_FRAME_SIZE <= batch.len() {
+                match TX_QUEUE.try_receive() {
+                    Ok(pkt) => {
+                        len += encode_frame(pkt, &mut batch[len..]);
+                        frames += 1;
+                    }
+                    Err(_) => break,
+                }
             }
-            TX_PACKETS.fetch_add(1, Ordering::Relaxed);
-            TX_BYTES.fetch_add(frame_len as u32, Ordering::Relaxed);
+
+            // A transfer ends on a short packet; the zero length packet ends one
+            // that is a whole number of packets, so it is not held by the host
+            // until the next transfer. If the port closes while the host is not
+            // reading, drop the write: the driver stops the endpoint.
+            let write = sender.write_transfer(&batch[..len], true);
+            let closed = async {
+                loop {
+                    control.control_changed().await;
+                    if !control.dtr() {
+                        break;
+                    }
+                }
+            };
+            match select(write, closed).await {
+                Either::First(Ok(())) => {}
+                Either::First(Err(_)) | Either::Second(()) => break,
+            }
+            TX_PACKETS.fetch_add(frames, Ordering::Relaxed);
+            TX_BYTES.fetch_add(len as u32, Ordering::Relaxed);
+            TX_TRANSFERS.fetch_add(1, Ordering::Relaxed);
         }
 
         CONNECTED.store(false, Ordering::Relaxed);
-        defmt::warn!("usb_link: host disconnected");
+        defmt::warn!("usb_link: host closed the port or disconnected");
     }
 }
 
-async fn write_frame(
-    sender: &mut Sender<'static, Driver<'static, USB_OTG_HS>>,
-    frame: &[u8],
-) -> Result<(), EndpointError> {
-    for chunk in frame.chunks(USB_PACKET_SIZE) {
-        sender.write_packet(chunk).await?;
-    }
-    // a transfer ends on a short packet; without this zero length packet a frame
-    // that is a whole number of USB packets would sit in the host's buffer until
-    // the next frame arrives
-    if frame.len() % USB_PACKET_SIZE == 0 {
-        sender.write_packet(&[]).await?;
-    }
-    Ok(())
+/// Fills in the CRC, COBS-encodes `pkt` and appends the 0x00 delimiter.
+/// `out` must hold MAX_FRAME_SIZE bytes. Returns the frame length.
+fn encode_frame(mut pkt: TxPacket, out: &mut [u8]) -> usize {
+    let len = pkt.len as usize;
+
+    // crc32 covers everything after the crc field, as on radio
+    let crc = crc32(&pkt.bytes[4..len]);
+    pkt.bytes[0..4].copy_from_slice(&crc.to_le_bytes());
+
+    // MAX_FRAME_SIZE covers the worst case, so encode cannot fail
+    let enc_len = cobs::encode(&pkt.bytes[..len], out).unwrap_or(0);
+    out[enc_len] = 0;
+    enc_len + 1
 }
 
 #[embassy_executor::task]
