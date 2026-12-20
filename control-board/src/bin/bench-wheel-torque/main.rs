@@ -571,6 +571,8 @@ async fn main(main_spawner: embassy_executor::Spawner) {
     defmt::info!("Wheel torque bench ready. Waiting for a host, or use the board buttons.");
 
     let mut ticker = Ticker::every(Duration::from_micros(TICK_US));
+    // longest single loop pass since the last stats line, in us
+    let mut loop_busy_max_us: u64 = 0;
     loop {
         let now = Instant::now();
 
@@ -730,6 +732,8 @@ async fn main(main_spawner: embassy_executor::Spawner) {
                 let s = usb_link::stats();
                 let bytes_per_s = s.tx_bytes.wrapping_sub(last_stats.tx_bytes) as f32
                     * (1000.0 / LINK_STATS_INTERVAL_MS as f32);
+                defmt::info!("bench: longest loop pass {} us", loop_busy_max_us);
+                loop_busy_max_us = 0;
                 defmt::info!(
                     "usb_link: {} B/s ({}% of full speed bulk), {} pkt/s, dropped {} (+{}), queue high water {}, rx {} crc_err {} framing_err {} unhandled {}",
                     bytes_per_s,
@@ -748,6 +752,7 @@ async fn main(main_spawner: embassy_executor::Spawner) {
         }
 
         ctr = ctr.wrapping_add(1);
+        loop_busy_max_us = loop_busy_max_us.max((Instant::now() - now).as_micros());
         ticker.next().await;
     }
 }
