@@ -23,6 +23,7 @@ use embassy_stm32::{
 };
 use embassy_time::Instant;
 
+pub mod cobs;
 pub mod crc;
 pub mod git_version;
 pub mod image_hash;
@@ -33,6 +34,8 @@ pub mod parameter_interface;
 pub mod pins;
 pub mod robot_state;
 pub mod songs;
+pub mod telemetry;
+pub mod usb_link;
 
 pub mod drivers;
 pub mod motion;

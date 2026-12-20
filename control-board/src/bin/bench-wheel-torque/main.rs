@@ -1,0 +1,787 @@
+#![no_std]
+#![no_main]
+#![feature(impl_trait_in_assoc_type)]
+#![feature(sync_unsafe_cell)]
+
+//! Wheel torque bench, driven over USB.
+//!
+//! Merges hwtest-torque and profile-wheel-torque. Streams the packets the
+//! control image sends over radio, through `usb_link`, so the radio bridge
+//! publishes them on the normal telemetry topics:
+//!
+//!   ExtendedTelemetry  1 kHz: all four wheels' CcmTelemetry (20 kHz current
+//!                      samples) and current-sense estimates
+//!   BenchTelemetry     1 kHz, same timestamp: test state and applied setpoints
+//!   BasicTelemetry     100 Hz: motor error flags
+//!   HelloRequest       on connect and every 1 s: robot id from the ID rotary
+//!
+//! The host drives the bench with parameter commands:
+//!
+//!   BENCH_WHEEL_TORQUE   wheel mask, mode, arm, and a setpoint per wheel
+//!   BENCH_WHEEL_PROFILE  profile, period, cycles, and armed timeout
+//!
+//! Profiles run here at 1 kHz on top of each wheel's setpoint, which is the
+//! profile amplitude: HOLD (constant), STEP_TRAIN (0 / A each half period),
+//! SQUARE (+A / -A), RAMP (0 to A over each period).
+//!
+//! Safety limits, as in the earlier benches:
+//!   - setpoints clamp to MAX_SETPOINT_MA / MAX_SETPOINT_MV
+//!   - armed time is capped at the profile timeout, at most ARMED_TIMEOUT_MAX_MS
+//!   - any error on a wheel under test disarms
+//!   - a host that armed the bench and then disconnects disarms it
+//!   - a profile with a cycle count disarms when it completes
+//!
+//! The board buttons remain a fallback with no host attached:
+//!   LEFT / RIGHT  select a single wheel (counter-clockwise / clockwise), disarms
+//!   UP / DOWN     setpoint +/- one step on the selected wheels, hold to repeat
+//!   CENTER        tap arms / disarms; hold BTN_LONG_PRESS to switch current and
+//!                 voltage mode (and disarm)
+
+use ateam_common_packets::bindings::{
+    BasicTelemetry, BenchMode, BenchProfile, BenchTelemetry, CcmMotionControlType, CommandCode,
+    ParameterCommand, ParameterCommandCode, ParameterDataFormat, ParameterName, PowerTelemetry,
+    BENCH_STATE_ARMED, BENCH_STATE_DISARMED_ON_ERROR, BENCH_STATE_PROFILE_RUNNING,
+    BENCH_STATE_TIMED_OUT,
+};
+use ateam_lib_stm32::{
+    drivers::{
+        boot::stm32_interface,
+        switches::{dip::DipSwitch, rotary_encoder::RotaryEncoder},
+    },
+    idle_buffered_uart_spawn_tasks, static_idle_buffered_uart,
+};
+use embassy_executor::InterruptExecutor;
+use embassy_stm32::{
+    bind_interrupts,
+    gpio::{AnyPin, Input, Pull},
+    interrupt,
+    pac::Interrupt,
+    peripherals,
+    usart::Uart,
+    Peri,
+};
+
+use defmt_rtt as _;
+
+use ateam_control_board::{
+    get_system_config, include_external_cpp_bin, motor::CurrentControlledMotor,
+    telemetry::extended_telemetry_from_wheels, usb_link, SystemIrqs,
+};
+
+use embassy_time::{Duration, Instant, Ticker, Timer};
+use panic_probe as _;
+
+static UART_QUEUE_EXECUTOR: InterruptExecutor = InterruptExecutor::new();
+
+include_external_cpp_bin! {CURRENT_CONTROLLED_WHEEL_IMAGE, "wheel-torque.bin"}
+
+const MAX_TX_PACKET_SIZE: usize = 80;
+const TX_BUF_DEPTH: usize = 5;
+const MAX_RX_PACKET_SIZE: usize =
+    core::mem::size_of::<ateam_common_packets::bindings::CcmResponse>();
+const RX_BUF_DEPTH: usize = 5;
+
+static_idle_buffered_uart!(FRONT_LEFT,  MAX_RX_PACKET_SIZE, RX_BUF_DEPTH, MAX_TX_PACKET_SIZE, TX_BUF_DEPTH, false, #[link_section = ".axisram.buffers"]);
+static_idle_buffered_uart!(FRONT_RIGHT, MAX_RX_PACKET_SIZE, RX_BUF_DEPTH, MAX_TX_PACKET_SIZE, TX_BUF_DEPTH, false, #[link_section = ".axisram.buffers"]);
+static_idle_buffered_uart!(BACK_RIGHT,  MAX_RX_PACKET_SIZE, RX_BUF_DEPTH, MAX_TX_PACKET_SIZE, TX_BUF_DEPTH, false, #[link_section = ".axisram.buffers"]);
+static_idle_buffered_uart!(BACK_LEFT,   MAX_RX_PACKET_SIZE, RX_BUF_DEPTH, MAX_TX_PACKET_SIZE, TX_BUF_DEPTH, false, #[link_section = ".axisram.buffers"]);
+
+bind_interrupts!(struct UsbIrqs {
+    OTG_HS => embassy_stm32::usb::InterruptHandler<peripherals::USB_OTG_HS>;
+});
+
+#[allow(non_snake_case)]
+#[interrupt]
+unsafe fn CEC() {
+    UART_QUEUE_EXECUTOR.on_interrupt();
+}
+
+////////////////////
+//  bench config  //
+////////////////////
+
+/// Setpoint ceilings. The motor firmware separately clamps stall current to
+/// MAX_CURR_WHEEL_BOOST; staying below it keeps commanded and applied equal.
+const MAX_SETPOINT_MA: i16 = 2000;
+/// About MAX_SETPOINT_MA at stall through the 0.88 ohm loop.
+const MAX_SETPOINT_MV: i16 = 1800;
+const CURRENT_STEP_MA: i16 = 50;
+const VOLTAGE_STEP_MV: i16 = 50;
+
+/// Armed time ceiling, whatever the host asks for.
+const ARMED_TIMEOUT_MAX_MS: u32 = 60_000;
+const PROFILE_PERIOD_MIN_MS: u32 = 2;
+const PROFILE_PERIOD_MAX_MS: u32 = 60_000;
+
+const BASIC_TELEM_INTERVAL_MS: u32 = 10;
+const LINK_STATS_INTERVAL_MS: u32 = 1000;
+/// Full speed bulk moves at most 19 x 64 B packets per 1 ms frame.
+const USB_FS_BULK_BYTES_PER_S: f32 = 19.0 * 64.0 * 1000.0;
+
+// FL=0, BL=1, BR=2, FR=3; clockwise physical order FL -> FR -> BR -> BL
+const WHEEL_NAMES: [&str; 4] = ["FL", "BL", "BR", "FR"];
+const CW_NEXT: [usize; 4] = [3, 0, 1, 2];
+const CCW_NEXT: [usize; 4] = [1, 2, 3, 0];
+
+// 500 us loop tick; motor commands and telemetry go out every other tick (1 kHz)
+const TICK_US: u64 = 500;
+const BTN_COOLDOWN: u32 = 200;
+const BTN_REPEAT_DELAY: u32 = 600;
+const BTN_REPEAT_PERIOD: u32 = 100;
+const BTN_LONG_PRESS: u32 = 2000;
+
+type BenchMotor = CurrentControlledMotor<
+    'static,
+    MAX_RX_PACKET_SIZE,
+    MAX_TX_PACKET_SIZE,
+    RX_BUF_DEPTH,
+    TX_BUF_DEPTH,
+    false,
+>;
+
+/////////////////
+//  bench state //
+/////////////////
+
+struct Bench {
+    mode: BenchMode::Type,
+    wheel_mask: u8,
+    /// per-wheel setpoint, mA or mV by mode; the profile amplitude
+    setpoints: [i16; 4],
+
+    profile: BenchProfile::Type,
+    period_ms: u32,
+    cycles: u32,
+    timeout_ms: u32,
+
+    armed: bool,
+    armed_by_host: bool,
+    armed_at: Instant,
+    timed_out: bool,
+    disarmed_on_error: bool,
+}
+
+impl Bench {
+    fn new() -> Self {
+        Self {
+            mode: BenchMode::BENCH_MODE_CURRENT,
+            wheel_mask: 1,
+            setpoints: [0; 4],
+            profile: BenchProfile::BENCH_PROFILE_HOLD,
+            period_ms: 1000,
+            cycles: 0,
+            timeout_ms: ARMED_TIMEOUT_MAX_MS,
+            armed: false,
+            armed_by_host: false,
+            armed_at: Instant::now(),
+            timed_out: false,
+            disarmed_on_error: false,
+        }
+    }
+
+    fn ceiling(&self) -> i16 {
+        match self.mode {
+            BenchMode::BENCH_MODE_VOLTAGE_OPEN_LOOP => MAX_SETPOINT_MV,
+            _ => MAX_SETPOINT_MA,
+        }
+    }
+
+    fn arm(&mut self, by_host: bool) {
+        if self.mode == BenchMode::BENCH_MODE_OFF || self.wheel_mask == 0 {
+            defmt::warn!("bench: not arming, mode off or no wheels selected");
+            return;
+        }
+        if !self.armed {
+            self.armed_at = Instant::now();
+        }
+        self.armed = true;
+        self.armed_by_host = by_host;
+        self.timed_out = false;
+        self.disarmed_on_error = false;
+        defmt::info!(
+            "bench: ARMED mode {} mask {:04b} setpoints {} profile {} period {}ms cycles {} timeout {}ms",
+            self.mode,
+            self.wheel_mask,
+            self.setpoints,
+            self.profile,
+            self.period_ms,
+            self.cycles,
+            self.timeout_ms
+        );
+    }
+
+    fn disarm(&mut self, why: &str) {
+        if self.armed {
+            defmt::info!("bench: DISARMED ({})", why);
+        }
+        self.armed = false;
+        self.armed_by_host = false;
+    }
+
+    fn elapsed_ms(&self, now: Instant) -> u32 {
+        (now - self.armed_at).as_millis() as u32
+    }
+
+    fn profile_running(&self) -> bool {
+        self.armed && self.profile != BenchProfile::BENCH_PROFILE_HOLD
+    }
+
+    /// Profile output at `t_ms` after arming, as a fraction of the setpoint.
+    fn profile_factor(&self, t_ms: u32) -> f32 {
+        let phase = (t_ms % self.period_ms) as f32 / self.period_ms as f32;
+        match self.profile {
+            BenchProfile::BENCH_PROFILE_STEP_TRAIN => {
+                if phase < 0.5 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            BenchProfile::BENCH_PROFILE_SQUARE => {
+                if phase < 0.5 {
+                    1.0
+                } else {
+                    -1.0
+                }
+            }
+            BenchProfile::BENCH_PROFILE_RAMP => phase,
+            _ => 1.0,
+        }
+    }
+
+    /// Setpoint each wheel gets this tick.
+    fn applied_setpoints(&self, now: Instant) -> [i16; 4] {
+        let mut out = [0i16; 4];
+        if !self.armed {
+            return out;
+        }
+        let factor = self.profile_factor(self.elapsed_ms(now));
+        for (i, sp) in out.iter_mut().enumerate() {
+            if self.wheel_mask & (1 << i) != 0 {
+                *sp = (self.setpoints[i] as f32 * factor) as i16;
+            }
+        }
+        out
+    }
+
+    fn safety_checks(&mut self, now: Instant, motors: &[BenchMotor; 4]) {
+        if !self.armed {
+            return;
+        }
+
+        for (i, m) in motors.iter().enumerate() {
+            if self.wheel_mask & (1 << i) != 0 && m.read_is_error() {
+                defmt::error!("bench: {} reported an error", WHEEL_NAMES[i]);
+                self.disarm("motor error");
+                self.disarmed_on_error = true;
+                return;
+            }
+        }
+
+        let t_ms = self.elapsed_ms(now);
+        if t_ms >= self.timeout_ms {
+            self.disarm("armed timeout");
+            self.timed_out = true;
+            return;
+        }
+
+        if self.profile_running()
+            && self.cycles > 0
+            && t_ms >= self.cycles.saturating_mul(self.period_ms)
+        {
+            self.disarm("profile complete");
+            return;
+        }
+
+        if self.armed_by_host && !usb_link::is_connected() {
+            self.disarm("host disconnected");
+        }
+    }
+
+    fn state_bits(&self) -> u8 {
+        let mut bits = 0u32;
+        if self.armed {
+            bits |= BENCH_STATE_ARMED;
+        }
+        if self.profile_running() {
+            bits |= BENCH_STATE_PROFILE_RUNNING;
+        }
+        if self.timed_out {
+            bits |= BENCH_STATE_TIMED_OUT;
+        }
+        if self.disarmed_on_error {
+            bits |= BENCH_STATE_DISARMED_ON_ERROR;
+        }
+        bits as u8
+    }
+
+    ////////////////////////////
+    //  parameter interface   //
+    ////////////////////////////
+
+    fn handle_parameter(&mut self, cmd: &ParameterCommand) -> ParameterCommand {
+        let mut resp = *cmd;
+        let is_write = match cmd.command_code {
+            ParameterCommandCode::PCC_WRITE => true,
+            ParameterCommandCode::PCC_READ => false,
+            _ => {
+                resp.command_code = ParameterCommandCode::PCC_NACK_INVALID_TYPE_FOR_NAME;
+                return resp;
+            }
+        };
+
+        let result = match cmd.parameter_name {
+            ParameterName::BENCH_WHEEL_TORQUE => {
+                if cmd.data_format != ParameterDataFormat::VEC7_F32 {
+                    Err(ParameterCommandCode::PCC_NACK_INVALID_TYPE_FOR_NAME)
+                } else {
+                    // SAFETY: format checked
+                    let v = unsafe { cmd.data.vec7_f32 };
+                    let res = if is_write { self.write_torque(&v) } else { Ok(()) };
+                    resp.data.vec7_f32 = self.read_torque();
+                    res
+                }
+            }
+            ParameterName::BENCH_WHEEL_PROFILE => {
+                if cmd.data_format != ParameterDataFormat::VEC4_F32 {
+                    Err(ParameterCommandCode::PCC_NACK_INVALID_TYPE_FOR_NAME)
+                } else {
+                    // SAFETY: format checked
+                    let v = unsafe { cmd.data.vec4_f32 };
+                    let res = if is_write { self.write_profile(&v) } else { Ok(()) };
+                    resp.data.vec4_f32 = self.read_profile();
+                    res
+                }
+            }
+            // MOTOR_CURRENT_PI needs current PI writes in the motor firmware first
+            _ => Err(ParameterCommandCode::PCC_NACK_INVALID_NAME),
+        };
+
+        resp.command_code = match result {
+            Ok(()) => ParameterCommandCode::PCC_ACK,
+            Err(code) => code,
+        };
+        resp
+    }
+
+    fn read_torque(&self) -> [f32; 7] {
+        [
+            self.wheel_mask as f32,
+            self.mode as f32,
+            if self.armed { 1.0 } else { 0.0 },
+            self.setpoints[0] as f32,
+            self.setpoints[1] as f32,
+            self.setpoints[2] as f32,
+            self.setpoints[3] as f32,
+        ]
+    }
+
+    fn write_torque(&mut self, v: &[f32; 7]) -> Result<(), ParameterCommandCode::Type> {
+        if v.iter().any(|x| !x.is_finite()) {
+            return Err(ParameterCommandCode::PCC_NACK_INVALID_TYPE_FOR_NAME);
+        }
+        let mask = v[0] as i32;
+        let mode = v[1] as i32;
+        if !(0..=15).contains(&mask)
+            || !(BenchMode::BENCH_MODE_OFF as i32..=BenchMode::BENCH_MODE_VOLTAGE_OPEN_LOOP as i32)
+                .contains(&mode)
+        {
+            return Err(ParameterCommandCode::PCC_NACK_INVALID_TYPE_FOR_NAME);
+        }
+
+        // a mode change disarms first, so a setpoint is never reinterpreted
+        // in the other unit while live
+        if mode as u8 != self.mode {
+            self.disarm("mode change");
+        }
+        self.mode = mode as u8;
+        self.wheel_mask = mask as u8;
+
+        let ceiling = self.ceiling() as f32;
+        for i in 0..4 {
+            self.setpoints[i] = v[3 + i].clamp(-ceiling, ceiling) as i16;
+        }
+
+        if v[2] != 0.0 {
+            self.arm(true);
+        } else {
+            self.disarm("host");
+        }
+        Ok(())
+    }
+
+    fn read_profile(&self) -> [f32; 4] {
+        [
+            self.profile as f32,
+            self.period_ms as f32,
+            self.cycles as f32,
+            self.timeout_ms as f32,
+        ]
+    }
+
+    fn write_profile(&mut self, v: &[f32; 4]) -> Result<(), ParameterCommandCode::Type> {
+        if v.iter().any(|x| !x.is_finite()) {
+            return Err(ParameterCommandCode::PCC_NACK_INVALID_TYPE_FOR_NAME);
+        }
+        let profile = v[0] as i32;
+        if !(BenchProfile::BENCH_PROFILE_HOLD as i32..=BenchProfile::BENCH_PROFILE_RAMP as i32)
+            .contains(&profile)
+        {
+            return Err(ParameterCommandCode::PCC_NACK_INVALID_TYPE_FOR_NAME);
+        }
+
+        self.profile = profile as u8;
+        self.period_ms = (v[1] as u32).clamp(PROFILE_PERIOD_MIN_MS, PROFILE_PERIOD_MAX_MS);
+        self.cycles = v[2].max(0.0) as u32;
+        self.timeout_ms = (v[3] as u32).clamp(1, ARMED_TIMEOUT_MAX_MS);
+        // restart the profile (and the armed timer) from its start
+        self.armed_at = Instant::now();
+        Ok(())
+    }
+}
+
+#[embassy_executor::main]
+async fn main(main_spawner: embassy_executor::Spawner) {
+    let sys_config = get_system_config();
+    let p = embassy_stm32::init(sys_config);
+
+    defmt::info!("embassy HAL configured.");
+
+    interrupt::InterruptExt::set_priority(
+        embassy_stm32::interrupt::CEC,
+        embassy_stm32::interrupt::Priority::P7,
+    );
+    let uart_queue_spawner = UART_QUEUE_EXECUTOR.start(Interrupt::CEC);
+
+    // Buttons: active low with internal pull-up
+    let btn_enter = Input::new(p.PE11, Pull::Up);
+    let btn_left = Input::new(p.PE12, Pull::Up);
+    let btn_right = Input::new(p.PE13, Pull::Up);
+    let btn_up = Input::new(p.PE14, Pull::Up);
+    let btn_down = Input::new(p.PE15, Pull::Up);
+
+    // Robot id and team switches, read as in the control image's user_io_task
+    let robot_id_pins: [Peri<'static, AnyPin>; 4] =
+        [p.PD0.into(), p.PD1.into(), p.PG10.into(), p.PG11.into()];
+    let robot_id_rotary = RotaryEncoder::new_from_pins(robot_id_pins, Pull::None, None);
+    let team_color_pins: [Peri<'static, AnyPin>; 2] = [p.PB11.into(), p.PB10.into()];
+    let team_color_dip = DipSwitch::new_from_pins(team_color_pins, Pull::None, Some([false, true]));
+
+    usb_link::start(
+        main_spawner,
+        p.USB_OTG_HS,
+        UsbIrqs,
+        p.PA12,
+        p.PA11,
+        robot_id_rotary,
+        team_color_dip,
+    );
+
+    let initial_uart_config = stm32_interface::get_bootloader_uart_config();
+
+    let fl_uart = Uart::new(p.UART7, p.PF6, p.PF7, p.DMA1_CH0, p.DMA1_CH1, SystemIrqs, initial_uart_config).unwrap();
+    let fr_uart = Uart::new(p.USART3, p.PD9, p.PD8, p.DMA1_CH6, p.DMA1_CH7, SystemIrqs, initial_uart_config).unwrap();
+    let br_uart = Uart::new(p.USART6, p.PC7, p.PC6, p.DMA1_CH4, p.DMA1_CH5, SystemIrqs, initial_uart_config).unwrap();
+    let bl_uart = Uart::new(p.USART10, p.PE2, p.PE3, p.DMA1_CH2, p.DMA1_CH3, SystemIrqs, initial_uart_config).unwrap();
+
+    FRONT_LEFT_IDLE_BUFFERED_UART.init();
+    FRONT_RIGHT_IDLE_BUFFERED_UART.init();
+    BACK_RIGHT_IDLE_BUFFERED_UART.init();
+    BACK_LEFT_IDLE_BUFFERED_UART.init();
+
+    idle_buffered_uart_spawn_tasks!(uart_queue_spawner, FRONT_LEFT, fl_uart);
+    idle_buffered_uart_spawn_tasks!(uart_queue_spawner, FRONT_RIGHT, fr_uart);
+    idle_buffered_uart_spawn_tasks!(uart_queue_spawner, BACK_RIGHT, br_uart);
+    idle_buffered_uart_spawn_tasks!(uart_queue_spawner, BACK_LEFT, bl_uart);
+
+    // FL=0, BL=1, BR=2, FR=3
+    let mut motors: [BenchMotor; 4] = [
+        BenchMotor::new_from_pins(
+            &FRONT_LEFT_IDLE_BUFFERED_UART,
+            FRONT_LEFT_IDLE_BUFFERED_UART.get_uart_read_queue(),
+            FRONT_LEFT_IDLE_BUFFERED_UART.get_uart_write_queue(),
+            p.PF5.into(),
+            p.PF4.into(),
+            CURRENT_CONTROLLED_WHEEL_IMAGE,
+        ),
+        BenchMotor::new_from_pins(
+            &BACK_LEFT_IDLE_BUFFERED_UART,
+            BACK_LEFT_IDLE_BUFFERED_UART.get_uart_read_queue(),
+            BACK_LEFT_IDLE_BUFFERED_UART.get_uart_write_queue(),
+            p.PE5.into(),
+            p.PE4.into(),
+            CURRENT_CONTROLLED_WHEEL_IMAGE,
+        ),
+        BenchMotor::new_from_pins(
+            &BACK_RIGHT_IDLE_BUFFERED_UART,
+            BACK_RIGHT_IDLE_BUFFERED_UART.get_uart_read_queue(),
+            BACK_RIGHT_IDLE_BUFFERED_UART.get_uart_write_queue(),
+            p.PG7.into(),
+            p.PG8.into(),
+            CURRENT_CONTROLLED_WHEEL_IMAGE,
+        ),
+        BenchMotor::new_from_pins(
+            &FRONT_RIGHT_IDLE_BUFFERED_UART,
+            FRONT_RIGHT_IDLE_BUFFERED_UART.get_uart_read_queue(),
+            FRONT_RIGHT_IDLE_BUFFERED_UART.get_uart_write_queue(),
+            p.PB12.into(),
+            p.PB13.into(),
+            CURRENT_CONTROLLED_WHEEL_IMAGE,
+        ),
+    ];
+
+    defmt::info!("Flashing motors...");
+    for (i, motor) in motors.iter_mut().enumerate() {
+        if motor.init_default_firmware_image(true).await.is_ok() {
+            defmt::info!("motor {} ({}) flashed.", i, WHEEL_NAMES[i]);
+        } else {
+            defmt::error!("motor {} ({}) failed to flash!", i, WHEEL_NAMES[i]);
+        }
+    }
+
+    for motor in motors.iter_mut() {
+        motor.set_motion_type(CcmMotionControlType::CCM_MCT_MOTOR_OFF);
+        motor.set_current_setpoint(0);
+        motor.set_setpoint(0.0);
+        motor.set_telemetry_enabled(true);
+        motor.set_motion_enabled(true);
+    }
+    for motor in motors.iter_mut() {
+        motor.reset().await;
+    }
+    Timer::after_millis(100).await;
+
+    let mut bench = Bench::new();
+    let mut selected_wheel: usize = 0;
+
+    let mut ctr: u32 = 0;
+    let mut basic_seq: u8 = 0;
+    let mut last_stats = usb_link::stats();
+
+    // button state
+    let mut prev_left = false;
+    let mut prev_right = false;
+    let mut cd_left: u32 = 0;
+    let mut cd_right: u32 = 0;
+    let mut held_enter: u32 = 0;
+    let mut enter_consumed = false;
+    let mut held_up: u32 = 0;
+    let mut held_down: u32 = 0;
+
+    defmt::info!("Wheel torque bench ready. Waiting for a host, or use the board buttons.");
+
+    let mut ticker = Ticker::every(Duration::from_micros(TICK_US));
+    loop {
+        let now = Instant::now();
+
+        for motor in motors.iter_mut() {
+            motor.process_packets();
+        }
+
+        //////////////////////////
+        //  host parameters     //
+        //////////////////////////
+
+        while let Some(cmd) = usb_link::try_recv_parameter() {
+            let resp = bench.handle_parameter(&cmd);
+            usb_link::send_parameter_response(&resp);
+        }
+
+        bench.safety_checks(now, &motors);
+
+        //////////////////////////
+        //  buttons (fallback)  //
+        //////////////////////////
+
+        cd_left = cd_left.saturating_sub(1);
+        cd_right = cd_right.saturating_sub(1);
+
+        let now_enter = btn_enter.is_low();
+        let now_left = btn_left.is_low();
+        let now_right = btn_right.is_low();
+
+        if now_enter {
+            held_enter += 1;
+            if held_enter == BTN_LONG_PRESS && !enter_consumed {
+                enter_consumed = true;
+                bench.disarm("mode switch");
+                bench.mode = if bench.mode == BenchMode::BENCH_MODE_CURRENT {
+                    BenchMode::BENCH_MODE_VOLTAGE_OPEN_LOOP
+                } else {
+                    BenchMode::BENCH_MODE_CURRENT
+                };
+                bench.setpoints = [0; 4];
+                defmt::info!("bench: mode {}, setpoints zeroed", bench.mode);
+            }
+        } else {
+            if held_enter > 0 && !enter_consumed {
+                if bench.armed {
+                    bench.disarm("button");
+                } else {
+                    bench.arm(false);
+                }
+            }
+            held_enter = 0;
+            enter_consumed = false;
+        }
+
+        let mut new_wheel = None;
+        if now_right && !prev_right && cd_right == 0 {
+            cd_right = BTN_COOLDOWN;
+            new_wheel = Some(CW_NEXT[selected_wheel]);
+        }
+        if now_left && !prev_left && cd_left == 0 {
+            cd_left = BTN_COOLDOWN;
+            new_wheel = Some(CCW_NEXT[selected_wheel]);
+        }
+        if let Some(w) = new_wheel {
+            selected_wheel = w;
+            bench.disarm("wheel change");
+            bench.wheel_mask = 1 << w;
+            bench.setpoints = [0; 4];
+            defmt::info!("bench: wheel {}", WHEEL_NAMES[w]);
+        }
+        prev_left = now_left;
+        prev_right = now_right;
+
+        let step_up = button_step(btn_up.is_low(), &mut held_up);
+        let step_down = button_step(btn_down.is_low(), &mut held_down);
+        if step_up || step_down {
+            let step = if bench.mode == BenchMode::BENCH_MODE_VOLTAGE_OPEN_LOOP {
+                VOLTAGE_STEP_MV
+            } else {
+                CURRENT_STEP_MA
+            };
+            let ceiling = bench.ceiling();
+            for i in 0..4 {
+                if bench.wheel_mask & (1 << i) != 0 {
+                    let cur = bench.setpoints[i];
+                    bench.setpoints[i] = if step_up {
+                        cur.saturating_add(step)
+                    } else {
+                        cur.saturating_sub(step)
+                    }
+                    .clamp(-ceiling, ceiling);
+                }
+            }
+            defmt::info!("bench: setpoints {}", bench.setpoints);
+        }
+
+        //////////////////////////
+        //  motor commands      //
+        //////////////////////////
+
+        let applied = bench.applied_setpoints(now);
+        for (i, motor) in motors.iter_mut().enumerate() {
+            match bench.mode {
+                BenchMode::BENCH_MODE_CURRENT => {
+                    motor.set_motion_type(CcmMotionControlType::CCM_MCT_CURRENT);
+                    motor.set_current_setpoint(applied[i]);
+                    motor.set_setpoint(0.0);
+                }
+                BenchMode::BENCH_MODE_VOLTAGE_OPEN_LOOP => {
+                    motor.set_motion_type(CcmMotionControlType::CCM_MCT_VOLTAGE_OPENLOOP);
+                    motor.set_setpoint(applied[i] as f32);
+                    motor.set_current_setpoint(0);
+                }
+                _ => {
+                    motor.set_motion_type(CcmMotionControlType::CCM_MCT_MOTOR_OFF);
+                    motor.set_setpoint(0.0);
+                    motor.set_current_setpoint(0);
+                }
+            }
+        }
+
+        if ctr.is_multiple_of(2) {
+            for motor in motors.iter_mut() {
+                motor.send_motion_command();
+            }
+
+            //////////////////////
+            //  telemetry       //
+            //////////////////////
+
+            let ms = ctr / 2;
+            let timestamp_us = now.as_micros();
+            let ext = extended_telemetry_from_wheels(
+                timestamp_us,
+                PowerTelemetry::default(),
+                motors.each_ref(),
+            );
+            let bench_telem = BenchTelemetry {
+                timestamp_us_lo: ext.timestamp_us_lo,
+                timestamp_us_hi: ext.timestamp_us_hi,
+                mode: bench.mode,
+                state: bench.state_bits(),
+                wheel_mask: bench.wheel_mask,
+                profile: bench.profile,
+                motor_seq: motors.each_ref().map(|m| m.get_latest_state_seqnum()),
+                applied_setpoint: applied,
+            };
+            usb_link::send(CommandCode::CC_CONTROL_DEBUG_TELEMETRY, &ext);
+            usb_link::send(CommandCode::CC_BENCH_TELEMETRY, &bench_telem);
+
+            if ms.is_multiple_of(BASIC_TELEM_INTERVAL_MS) {
+                usb_link::send(CommandCode::CC_TELEMETRY, &basic_telemetry(basic_seq, &motors));
+                basic_seq = basic_seq.wrapping_add(1);
+            }
+
+            if ms.is_multiple_of(LINK_STATS_INTERVAL_MS) {
+                let s = usb_link::stats();
+                let bytes_per_s = s.tx_bytes.wrapping_sub(last_stats.tx_bytes) as f32
+                    * (1000.0 / LINK_STATS_INTERVAL_MS as f32);
+                defmt::info!(
+                    "usb_link: {} B/s ({}% of full speed bulk), {} pkt/s, dropped {} (+{}), queue high water {}, rx {} crc_err {} framing_err {} unhandled {}",
+                    bytes_per_s,
+                    bytes_per_s / USB_FS_BULK_BYTES_PER_S * 100.0,
+                    s.tx_packets.wrapping_sub(last_stats.tx_packets),
+                    s.tx_dropped,
+                    s.tx_dropped.wrapping_sub(last_stats.tx_dropped),
+                    s.tx_queue_high_water,
+                    s.rx_packets,
+                    s.rx_crc_errors,
+                    s.rx_framing_errors,
+                    s.rx_unhandled
+                );
+                last_stats = s;
+            }
+        }
+
+        ctr = ctr.wrapping_add(1);
+        ticker.next().await;
+    }
+}
+
+/// Motor error flags only; the bench runs no state estimate or power board.
+fn basic_telemetry(seq: u8, motors: &[BenchMotor; 4]) -> BasicTelemetry {
+    let mut t = BasicTelemetry {
+        transmission_sequence_number: seq,
+        ..Default::default()
+    };
+    t.set_motor_fl_general_error(motors[0].read_is_error() as u32);
+    t.set_motor_fl_hall_error(motors[0].check_hall_error() as u32);
+    t.set_motor_bl_general_error(motors[1].read_is_error() as u32);
+    t.set_motor_bl_hall_error(motors[1].check_hall_error() as u32);
+    t.set_motor_br_general_error(motors[2].read_is_error() as u32);
+    t.set_motor_br_hall_error(motors[2].check_hall_error() as u32);
+    t.set_motor_fr_general_error(motors[3].read_is_error() as u32);
+    t.set_motor_fr_hall_error(motors[3].check_hall_error() as u32);
+    t
+}
+
+/// Edge-plus-hold-repeat for a single button.
+fn button_step(pressed: bool, held_ticks: &mut u32) -> bool {
+    if !pressed {
+        *held_ticks = 0;
+        return false;
+    }
+    let prev = *held_ticks;
+    *held_ticks = prev + 1;
+    if prev == 0 {
+        return true;
+    }
+    if prev < BTN_REPEAT_DELAY {
+        return false;
+    }
+    (prev - BTN_REPEAT_DELAY).is_multiple_of(BTN_REPEAT_PERIOD)
+}
