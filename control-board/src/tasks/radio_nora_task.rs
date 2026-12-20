@@ -594,6 +594,12 @@ impl<
         }
     }
 
+    /// Exchange packets with software.
+    ///
+    /// This task shares the thread-mode executor with the 1 kHz control loop, and
+    /// none of the reads or (fire-and-forget) writes below actually suspend. To keep
+    /// a burst of packets from delaying the control tick, every radio read or write
+    /// is followed by a `yield_now()`, which bounds each blocking segment to one packet.
     async fn process_packets(&mut self, _tx_ctr: i32) -> Result<(), ()> {
         // read any packets
         loop {
@@ -617,6 +623,7 @@ impl<
                             defmt::warn!("RadioNoraTask - failed to send error telemetry packet");
                         }
                     }
+                    embassy_futures::yield_now().await;
                 } else {
                     break;
                 }
@@ -655,6 +662,7 @@ impl<
                         }
                     }
                 }
+                embassy_futures::yield_now().await;
             } else {
                 break;
             }
@@ -669,6 +677,7 @@ impl<
             {
                 defmt::warn!("RadioNoraTask - failed to send control debug telemetry packet");
             }
+            embassy_futures::yield_now().await;
         }
 
         // always send the latest telemetry
