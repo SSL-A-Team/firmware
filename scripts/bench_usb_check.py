@@ -93,7 +93,9 @@ def cobs_decode(data: bytes):
 def build_packet(command_code: int, payload: bytes) -> bytes:
     body = struct.pack("<BBH", command_code, 0, len(payload)) + payload
     crc = zlib.crc32(body) & 0xFFFFFFFF
-    return cobs_encode(struct.pack("<I", crc) + body) + b"\x00"
+    # The leading delimiter ends anything already in the board's receive buffer
+    # (for example a ModemManager probe), so this frame decodes on its own.
+    return b"\x00" + cobs_encode(struct.pack("<I", crc) + body) + b"\x00"
 
 
 def parameter_command(code: int, fmt: int, name: int, values) -> bytes:
