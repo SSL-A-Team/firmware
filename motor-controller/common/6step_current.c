@@ -732,10 +732,24 @@ void DMA1_Channel1_IRQHandler() {
     Uint32FixedPoint_t qtz_current = (avg_current * S0F16_4096_OVER_9000) >> 16;
 
     // update PID, maps current to voltage
-    fxptpi_calculate(&current_controller, qtz_current, 0);
-    Int32FixedPoint_t voltage_sp = fxptpi_get_output(&current_controller);
-    if (voltage_sp < 0) {
-        voltage_sp = 0;
+    //
+    // Only while the loop is driving the motor. With the output off (or in duty
+    // or voltage mode) the measured current is ~0, so any setpoint left in the
+    // controller is a standing error, and integrating it winds eI up to kI_max
+    // (full scale) within tens of ms. The next enable then starts at full bus
+    // voltage until eI unwinds: on the bench, 9 A for ~3 ms against a 380 mA
+    // setpoint. Holding the controller at rest makes every enable start from 0.
+    Int32FixedPoint_t voltage_sp = 0;
+    if (motor_control_mode == CURRENT && motor_output_enabled) {
+        fxptpi_calculate(&current_controller, qtz_current, 0);
+        voltage_sp = fxptpi_get_output(&current_controller);
+        if (voltage_sp < 0) {
+            voltage_sp = 0;
+        }
+    } else {
+        current_controller.eI = 0;
+        current_controller.output = 0;
+        current_controller.overload = false;
     }
 
     // TODO scale voltage_sp back up to 25200mV
@@ -1141,6 +1155,8 @@ void pwm6step_set_duty_cycle(int16_t duty_cycle) {
 
     // public function was called, set control mode to duty direct
     motor_control_mode = DUTY;
+    // leaving current mode: drop the current setpoint so it can't come back stale
+    fxptpi_setpoint(&current_controller, 0);
 
     uint16_t duty_cycle_abs = abs(duty_cycle);
     bool was_enabled = motor_output_enabled;
@@ -1192,6 +1208,8 @@ void pwm6step_set_voltage(int16_t voltage_mv) {
 
     // public function was called, set control mode to voltage
     motor_control_mode = VOLTAGE;
+    // leaving current mode: drop the current setpoint so it can't come back stale
+    fxptpi_setpoint(&current_controller, 0);
 
     uint16_t abs_voltage_mv = (uint16_t) abs((int) voltage_mv);
     bool was_enabled = motor_output_enabled;
