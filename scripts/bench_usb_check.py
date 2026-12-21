@@ -27,6 +27,8 @@ from collections import Counter
 
 import serial
 
+import current_pi
+
 HEADER = struct.Struct("<IBBH")  # crc32, command code, reserved, data length
 HEADER_SIZE = HEADER.size
 
@@ -51,9 +53,10 @@ TORQUE_LIMITED_BIT = 9  # bit in CcmTelemetry's first uint16 bitfield word
 WHEELS = ["FL", "BL", "BR", "FR"]
 
 PCC_READ, PCC_WRITE, PCC_ACK = 0, 1, 2
-PCC_NAMES = {0: "READ", 1: "WRITE", 2: "ACK", 3: "NACK_INVALID_NAME", 4: "NACK_INVALID_TYPE_FOR_NAME"}
-VEC4_F32, VEC7_F32 = 3, 6
-BENCH_WHEEL_TORQUE, BENCH_WHEEL_PROFILE = 32, 33
+PCC_NAMES = {0: "READ", 1: "WRITE", 2: "ACK", 3: "NACK_INVALID_NAME", 4: "NACK_INVALID_TYPE_FOR_NAME",
+             5: "NACK_INVALID_VALUE", 6: "NACK_NOT_ALLOWED", 7: "NACK_NO_RESPONSE"}
+VEC4_F32, VEC5_F32, VEC7_F32 = 3, 4, 6
+BENCH_WHEEL_TORQUE, BENCH_WHEEL_PROFILE, MOTOR_CURRENT_PI = 32, 33, 34
 
 
 def cobs_encode(data: bytes) -> bytes:
@@ -120,6 +123,9 @@ def main():
     ap.add_argument("--write-torque", type=float, nargs=7,
                     metavar=("MASK", "MODE", "ARM", "SP_FL", "SP_BL", "SP_BR", "SP_FR"),
                     help="CAN ARM THE WHEELS. mode 0 off, 1 current (mA), 2 voltage (mV)")
+    ap.add_argument("--read-current-pi", type=int, metavar="MOTOR", help="read a motor's current PI (0 FL .. 3 FR)")
+    ap.add_argument("--write-current-pi", type=int, nargs=5, metavar=("MOTOR", "KP", "KI", "ILIM", "ANTIJITTER"),
+                    help="raw fixed point (see scripts/current_pi.py); bench must be off and disarmed")
     args = ap.parse_args()
 
     port = args.port or find_port()
@@ -134,6 +140,12 @@ def main():
         to_send.append(parameter_command(PCC_WRITE, VEC4_F32, BENCH_WHEEL_PROFILE, args.write_profile))
     if args.write_torque:
         to_send.append(parameter_command(PCC_WRITE, VEC7_F32, BENCH_WHEEL_TORQUE, args.write_torque))
+    if args.read_current_pi is not None:
+        to_send.append(parameter_command(PCC_READ, VEC5_F32, MOTOR_CURRENT_PI, [float(args.read_current_pi)]))
+    if args.write_current_pi:
+        motor, *raw = args.write_current_pi
+        current_pi.describe(f"writing motor {motor}", current_pi.RawPi(*raw).check())
+        to_send.append(parameter_command(PCC_WRITE, VEC5_F32, MOTOR_CURRENT_PI, [float(motor)] + [float(v) for v in raw]))
     for p in to_send:
         ser.write(build_packet(CC_ROBOT_PARAMETER_COMMAND, p))
 
@@ -219,8 +231,10 @@ def main():
             elif code == CC_ROBOT_PARAMETER_COMMAND:
                 cc, fmt, name = struct.unpack_from("<BBB", data)
                 vals = struct.unpack_from("<7f", data, 4)
-                n = {VEC4_F32: 4, VEC7_F32: 7}.get(fmt, 7)
+                n = {VEC4_F32: 4, VEC5_F32: 5, VEC7_F32: 7}.get(fmt, 7)
                 print(f"param {name}: {PCC_NAMES.get(cc, cc)} {[round(v, 3) for v in vals[:n]]}")
+                if name == MOTOR_CURRENT_PI and cc == PCC_ACK:
+                    current_pi.describe(f"motor {int(vals[0])} reports", current_pi.RawPi(*(int(v) for v in vals[1:5])))
 
         now = time.monotonic()
         if now >= next_report:

@@ -19,13 +19,17 @@
 //!
 //!   BENCH_WHEEL_TORQUE   wheel mask, mode, arm, and a setpoint per wheel
 //!   BENCH_WHEEL_PROFILE  profile, period, cycles, and armed timeout
+//!   MOTOR_CURRENT_PI     one motor's current PI constants, raw fixed point; only
+//!                        with the bench off and disarmed. The response waits for
+//!                        the motor's read-back.
 //!
 //! Profiles run here at 1 kHz on top of each wheel's setpoint, which is the
 //! profile amplitude: HOLD (constant), STEP_TRAIN (0 / A each half period),
 //! SQUARE (+A / -A), RAMP (0 to A over each period).
 //!
-//! Safety limits, as in the earlier benches:
-//!   - setpoints clamp to MAX_SETPOINT_MA / MAX_SETPOINT_MV
+//! Safety limits:
+//!   - setpoints clamp to MAX_SETPOINT_MA (400 mA, for unloaded wheels) and
+//!     MAX_SETPOINT_MV
 //!   - armed time is capped at the profile timeout, at most ARMED_TIMEOUT_MAX_MS
 //!   - any error on a wheel under test disarms
 //!   - a host that armed the bench and then disconnects disarms it
@@ -38,7 +42,8 @@
 //!                 voltage mode (and disarm)
 
 use ateam_common_packets::bindings::{
-    BasicTelemetry, BenchMode, BenchProfile, BenchTelemetry, CcmMotionControlType, CommandCode,
+    BasicTelemetry, BenchMode, BenchProfile, BenchTelemetry, CcmMotionControlType, CcmParameter,
+    CommandCode,
     ParameterCommand, ParameterCommandCode, ParameterDataFormat, ParameterName, PowerTelemetry,
     BENCH_STATE_ARMED, BENCH_STATE_DISARMED_ON_ERROR, BENCH_STATE_PROFILE_RUNNING,
     BENCH_STATE_TIMED_OUT,
@@ -100,11 +105,19 @@ unsafe fn CEC() {
 //  bench config  //
 ////////////////////
 
-/// Setpoint ceilings. The motor firmware separately clamps stall current to
-/// MAX_CURR_WHEEL_BOOST; staying below it keeps commanded and applied equal.
-const MAX_SETPOINT_MA: i16 = 2000;
-/// About MAX_SETPOINT_MA at stall through the 0.88 ohm loop.
+/// Current ceiling. Unloaded wheels on the stand barely load the motor, so keep
+/// free-spinning tests near 400 mA. A stalled-wheel test at higher current
+/// needs a test build with this raised (the motor clamps stall current at
+/// MAX_CURR_WHEEL_BOOST on its own).
+const MAX_SETPOINT_MA: i16 = 400;
+/// About 2 A at stall through the 0.88 ohm loop; free spinning it is roughly
+/// 50 rad/s at Ke = 0.0335 V/(rad/s).
 const MAX_SETPOINT_MV: i16 = 1800;
+/// Test builds only: lower each motor's motion current limit
+/// (CCM_PARAM_MOTION_CURRENT_LIMIT) to this at startup, so a setpoint above it
+/// is clamped on the motor and reports torque_limited. None leaves the motor's
+/// default (MAX_CURR_WHEEL_TURNING).
+const TLIM_TEST_MOTION_CURRENT_LIMIT_MA: Option<f32> = None;
 const CURRENT_STEP_MA: i16 = 50;
 const VOLTAGE_STEP_MV: i16 = 50;
 
@@ -112,6 +125,24 @@ const VOLTAGE_STEP_MV: i16 = 50;
 const ARMED_TIMEOUT_MAX_MS: u32 = 60_000;
 const PROFILE_PERIOD_MIN_MS: u32 = 2;
 const PROFILE_PERIOD_MAX_MS: u32 = 60_000;
+
+/// Current PI bounds, matching the motor's CURRENT_PI_* limits in 6step_current.h.
+const PI_KP_MAX: i32 = 2048;
+const PI_KI_MAX: i32 = 2048;
+const PI_ILIM_MAX: i32 = 4095;
+const PI_ANTI_JITTER_MAX: i32 = 455;
+/// The bench must have held every motor off this long before a PI write, so the
+/// motors have seen MOTOR_OFF and turned their output off.
+const PI_WRITE_OFF_SETTLE_MS: u64 = 20;
+/// The four reads or writes go out one per ms; this covers them and the replies.
+const PI_REQUEST_TIMEOUT_MS: u64 = 100;
+/// CcmParameter for each MOTOR_CURRENT_PI value after the motor index.
+const PI_PARAMS: [CcmParameter::Type; 4] = [
+    CcmParameter::CCM_PARAM_CURRENT_PI_CONTROLLER_GAIN_P,
+    CcmParameter::CCM_PARAM_CURRENT_PI_CONTROLLER_GAIN_I,
+    CcmParameter::CCM_PARAM_CURRENT_PI_CONTROLLER_ERR_ILIM,
+    CcmParameter::CCM_PARAM_CURRENT_PI_CONTROLLER_ANTIJITTER,
+];
 
 const BASIC_TELEM_INTERVAL_MS: u32 = 10;
 const LINK_STATS_INTERVAL_MS: u32 = 1000;
@@ -143,6 +174,17 @@ type BenchMotor = CurrentControlledMotor<
 //  bench state //
 /////////////////
 
+/// A MOTOR_CURRENT_PI read or write waiting on the motor.
+struct PiRequest {
+    cmd: ParameterCommand,
+    motor: usize,
+    /// values to write, or None for a read
+    write: Option<[i32; 4]>,
+    /// next of the four parameters to send to the motor
+    next_send: usize,
+    deadline: Instant,
+}
+
 struct Bench {
     mode: BenchMode::Type,
     wheel_mask: u8,
@@ -159,6 +201,10 @@ struct Bench {
     armed_at: Instant,
     timed_out: bool,
     disarmed_on_error: bool,
+
+    /// when the bench last had a motor on (any mode but off, or armed)
+    last_active: Instant,
+    pi_request: Option<PiRequest>,
 }
 
 impl Bench {
@@ -176,6 +222,8 @@ impl Bench {
             armed_at: Instant::now(),
             timed_out: false,
             disarmed_on_error: false,
+            last_active: Instant::now(),
+            pi_request: None,
         }
     }
 
@@ -189,6 +237,10 @@ impl Bench {
     fn arm(&mut self, by_host: bool) {
         if self.mode == BenchMode::BENCH_MODE_OFF || self.wheel_mask == 0 {
             defmt::warn!("bench: not arming, mode off or no wheels selected");
+            return;
+        }
+        if self.pi_request.is_some() {
+            defmt::warn!("bench: not arming, a current PI request is in progress");
             return;
         }
         if !self.armed {
@@ -320,14 +372,20 @@ impl Bench {
     //  parameter interface   //
     ////////////////////////////
 
-    fn handle_parameter(&mut self, cmd: &ParameterCommand) -> ParameterCommand {
+    /// Response for the host, or None when the response is deferred until the
+    /// motor answers (MOTOR_CURRENT_PI; see `service_pi_request`).
+    fn handle_parameter(&mut self, cmd: &ParameterCommand, now: Instant) -> Option<ParameterCommand> {
+        if cmd.parameter_name == ParameterName::MOTOR_CURRENT_PI {
+            return self.start_pi_request(cmd, now);
+        }
+
         let mut resp = *cmd;
         let is_write = match cmd.command_code {
             ParameterCommandCode::PCC_WRITE => true,
             ParameterCommandCode::PCC_READ => false,
             _ => {
                 resp.command_code = ParameterCommandCode::PCC_NACK_INVALID_TYPE_FOR_NAME;
-                return resp;
+                return Some(resp);
             }
         };
 
@@ -354,7 +412,6 @@ impl Bench {
                     res
                 }
             }
-            // MOTOR_CURRENT_PI needs current PI writes in the motor firmware first
             _ => Err(ParameterCommandCode::PCC_NACK_INVALID_NAME),
         };
 
@@ -362,7 +419,124 @@ impl Bench {
             Ok(()) => ParameterCommandCode::PCC_ACK,
             Err(code) => code,
         };
-        resp
+        Some(resp)
+    }
+
+    fn start_pi_request(&mut self, cmd: &ParameterCommand, now: Instant) -> Option<ParameterCommand> {
+        let mut resp = *cmd;
+        let mut nack = |code| {
+            resp.command_code = code;
+            Some(resp)
+        };
+
+        if cmd.data_format != ParameterDataFormat::VEC5_F32 {
+            return nack(ParameterCommandCode::PCC_NACK_INVALID_TYPE_FOR_NAME);
+        }
+        let is_write = match cmd.command_code {
+            ParameterCommandCode::PCC_WRITE => true,
+            ParameterCommandCode::PCC_READ => false,
+            _ => return nack(ParameterCommandCode::PCC_NACK_INVALID_TYPE_FOR_NAME),
+        };
+        if self.pi_request.is_some() {
+            return nack(ParameterCommandCode::PCC_NACK_NOT_ALLOWED);
+        }
+
+        // SAFETY: format checked
+        let v = unsafe { cmd.data.vec5_f32 };
+        let Some(motor) = exact_int(v[0]).filter(|i| (0..4).contains(i)) else {
+            return nack(ParameterCommandCode::PCC_NACK_INVALID_VALUE);
+        };
+
+        let write = if is_write {
+            let bounds = [PI_KP_MAX, PI_KI_MAX, PI_ILIM_MAX, PI_ANTI_JITTER_MAX];
+            let mut values = [0i32; 4];
+            for i in 0..4 {
+                match exact_int(v[1 + i]) {
+                    Some(x) if (0..=bounds[i]).contains(&x) => values[i] = x,
+                    _ => return nack(ParameterCommandCode::PCC_NACK_INVALID_VALUE),
+                }
+            }
+            // the motors must already be off, and have been for a moment
+            if self.armed
+                || self.mode != BenchMode::BENCH_MODE_OFF
+                || now.saturating_duration_since(self.last_active).as_millis() < PI_WRITE_OFF_SETTLE_MS
+            {
+                return nack(ParameterCommandCode::PCC_NACK_NOT_ALLOWED);
+            }
+            Some(values)
+        } else {
+            None
+        };
+
+        defmt::info!(
+            "bench: current PI {} for {}: {}",
+            if is_write { "write" } else { "read" },
+            WHEEL_NAMES[motor as usize],
+            write
+        );
+        self.pi_request = Some(PiRequest {
+            cmd: *cmd,
+            motor: motor as usize,
+            write,
+            next_send: 0,
+            deadline: now + Duration::from_millis(PI_REQUEST_TIMEOUT_MS),
+        });
+        None
+    }
+
+    /// Called once per motor command tick (1 kHz): sends the next parameter to
+    /// the motor, then answers the host once the motor has reported all four.
+    fn service_pi_request(
+        &mut self,
+        now: Instant,
+        motors: &mut [BenchMotor; 4],
+    ) -> Option<ParameterCommand> {
+        let req = self.pi_request.as_mut()?;
+        let motor = &mut motors[req.motor];
+
+        if req.next_send < PI_PARAMS.len() {
+            if req.next_send == 0 {
+                motor.clear_current_pi_readback();
+            }
+            let param = PI_PARAMS[req.next_send];
+            match req.write {
+                Some(values) => motor.send_param_write_i32(param, values[req.next_send]),
+                None => motor.send_param_read(param),
+            }
+            req.next_send += 1;
+            return None;
+        }
+
+        let readback = motor.read_current_pi_readback();
+        let complete = readback.iter().all(|r| r.is_some());
+        if !complete && now < req.deadline {
+            return None;
+        }
+
+        let mut resp = req.cmd;
+        let values = readback.map(|r| r.unwrap_or(-1));
+        resp.data.vec5_f32 = [
+            req.motor as f32,
+            values[0] as f32,
+            values[1] as f32,
+            values[2] as f32,
+            values[3] as f32,
+        ];
+        resp.command_code = if !complete {
+            ParameterCommandCode::PCC_NACK_NO_RESPONSE
+        } else if req.write.is_some_and(|w| w != values) {
+            ParameterCommandCode::PCC_NACK_INVALID_VALUE
+        } else {
+            ParameterCommandCode::PCC_ACK
+        };
+        defmt::info!(
+            "bench: current PI {} reports {} ({})",
+            WHEEL_NAMES[req.motor],
+            values,
+            resp.command_code
+        );
+        self.pi_request = None;
+        Some(resp)
     }
 
     fn read_torque(&self) -> [f32; 7] {
@@ -552,6 +726,14 @@ async fn main(main_spawner: embassy_executor::Spawner) {
     }
     Timer::after_millis(100).await;
 
+    if let Some(limit_ma) = TLIM_TEST_MOTION_CURRENT_LIMIT_MA {
+        defmt::warn!("TEST BUILD: motor motion current limit set to {} mA", limit_ma);
+        for motor in motors.iter_mut() {
+            motor.send_param_write_f32(CcmParameter::CCM_PARAM_MOTION_CURRENT_LIMIT, limit_ma);
+            Timer::after_millis(2).await;
+        }
+    }
+
     let mut bench = Bench::new();
     let mut selected_wheel: usize = 0;
 
@@ -586,11 +768,15 @@ async fn main(main_spawner: embassy_executor::Spawner) {
         //////////////////////////
 
         while let Some(cmd) = usb_link::try_recv_parameter() {
-            let resp = bench.handle_parameter(&cmd);
-            usb_link::send_parameter_response(&resp);
+            if let Some(resp) = bench.handle_parameter(&cmd, now) {
+                usb_link::send_parameter_response(&resp);
+            }
         }
 
         bench.safety_checks(now, &motors);
+        if bench.armed || bench.mode != BenchMode::BENCH_MODE_OFF {
+            bench.last_active = now;
+        }
 
         //////////////////////////
         //  buttons (fallback)  //
@@ -699,6 +885,9 @@ async fn main(main_spawner: embassy_executor::Spawner) {
             for motor in motors.iter_mut() {
                 motor.send_motion_command();
             }
+            if let Some(resp) = bench.service_pi_request(now, &mut motors) {
+                usb_link::send_parameter_response(&resp);
+            }
 
             //////////////////////
             //  telemetry       //
@@ -773,6 +962,15 @@ fn basic_telemetry(seq: u8, motors: &[BenchMotor; 4]) -> BasicTelemetry {
     t.set_motor_fr_general_error(motors[3].read_is_error() as u32);
     t.set_motor_fr_hall_error(motors[3].check_hall_error() as u32);
     t
+}
+
+/// The integer a parameter value carries, if it is one.
+fn exact_int(v: f32) -> Option<i32> {
+    if v.is_finite() && v == (v as i32) as f32 {
+        Some(v as i32)
+    } else {
+        None
+    }
 }
 
 /// Edge-plus-hold-repeat for a single button.

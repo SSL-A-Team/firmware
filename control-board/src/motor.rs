@@ -39,6 +39,9 @@ pub struct CurrentControlledMotor<
     current_state: CcmTelemetry,
     current_sense_state: CcmCurrentSenseTelemetry,
     current_params_state: CcmParameterPacket,
+    /// last value the motor reported for each current PI parameter
+    /// (CCM_PARAM_CURRENT_PI_CONTROLLER_GAIN_P .. _ANTIJITTER), raw fixed point
+    current_pi_readback: [Option<i32>; 4],
     current_state_seq_num: u8,
     #[allow(dead_code)]
     torque_limit: f32,
@@ -83,6 +86,7 @@ impl<
             current_state: start_state,
             current_sense_state: Default::default(),
             current_params_state: Default::default(),
+            current_pi_readback: [None; 4],
             current_state_seq_num: 0,
             torque_limit: 0.0,
 
@@ -126,6 +130,7 @@ impl<
             current_state: start_state,
             current_sense_state: Default::default(),
             current_params_state: Default::default(),
+            current_pi_readback: [None; 4],
             current_state_seq_num: 0,
             torque_limit: 0.0,
 
@@ -366,6 +371,10 @@ impl<
                     trace!("Received parameter response packet");
                     debug!("Parameter response data: {:?}", buf);
                     self.current_params_state = mrp.data.params;
+                    let param = mrp.data.params.parameter as usize;
+                    if param < self.current_pi_readback.len() {
+                        self.current_pi_readback[param] = Some(mrp.data.params.value.val_i32);
+                    }
                 }
             }
         }
@@ -427,6 +436,53 @@ impl<
 
             self.stm32_uart_interface.send_or_discard_data(struct_bytes);
         }
+    }
+
+    fn send_param_i32(
+        &mut self,
+        parameter: CcmParameter::Type,
+        operation: CcmParameterOperation::Type,
+        value: i32,
+    ) {
+        unsafe {
+            let mut cmd: CcmCommand = { MaybeUninit::zeroed().assume_init() };
+
+            cmd.type_ = CCM_CMD_PARAMS;
+            cmd.crc32 = 0;
+            cmd.data.param.parameter = parameter;
+            cmd.data.param.parameter_operation = operation;
+            cmd.data.param.parameter_direction = CcmParameterDirection::CCM_PARAMDIR_COMMAND;
+            cmd.data.param.value.val_i32 = value;
+
+            let struct_bytes = core::slice::from_raw_parts(
+                (&cmd as *const CcmCommand) as *const u8,
+                core::mem::size_of::<CcmCommand>(),
+            );
+
+            self.stm32_uart_interface.send_or_discard_data(struct_bytes);
+        }
+    }
+
+    /// Write an integer (raw fixed point) parameter on the motor controller. The
+    /// motor replies with the value in effect; see `read_current_pi_readback`.
+    pub fn send_param_write_i32(&mut self, parameter: CcmParameter::Type, value: i32) {
+        self.send_param_i32(parameter, CcmParameterOperation::CCM_PARAMOP_WRITE, value);
+    }
+
+    /// Ask the motor controller for a parameter's value.
+    pub fn send_param_read(&mut self, parameter: CcmParameter::Type) {
+        self.send_param_i32(parameter, CcmParameterOperation::CCM_PARAMOP_READ, 0);
+    }
+
+    /// Last current PI parameter values the motor reported, raw fixed point,
+    /// indexed by CcmParameter (GAIN_P, GAIN_I, ERR_ILIM, ANTIJITTER).
+    pub fn read_current_pi_readback(&self) -> [Option<i32>; 4] {
+        self.current_pi_readback
+    }
+
+    /// Forget reported current PI values, so the next replies can be told apart.
+    pub fn clear_current_pi_readback(&mut self) {
+        self.current_pi_readback = [None; 4];
     }
 
     pub fn send_motion_command(&mut self) {
