@@ -370,6 +370,9 @@ int main() {
 
         response_packet.motion_control_type = motor_command_packet.motion_control_type;
 
+        // set by clamp_motion_current() / apply_current_limits() in the current
+        // modes; any other mode is never limited
+        current_limited = false;
         switch (motor_command_packet.motion_control_type) {
             case CCM_MCT_MOTOR_OFF:
                 pwm6step_set_duty_cycle(0);
@@ -449,34 +452,23 @@ static bool allow_motor_to_run() {
 }
 
 static int16_t apply_current_limits(int16_t desired_current) {
-    int16_t applied_current = desired_current;
-
     // enforce hard current limits based on wheel velocity (MAX_CURR_WHEEL_BOOST while
     // nearly stalled, MAX_CURR_WHEEL_TURNING otherwise)
-    if (fabsf(response_packet.velocity_telemetry.wheel_vel_rads) < WHEEL_TURNING_VEL_THRESH_RADS) {
-        if (desired_current > MAX_CURR_WHEEL_BOOST) {
-            applied_current = (int16_t) MAX_CURR_WHEEL_BOOST;
-            current_limited = true;
-        }
+    const int16_t limit = (fabsf(response_packet.velocity_telemetry.wheel_vel_rads) < WHEEL_TURNING_VEL_THRESH_RADS)
+            ? (int16_t) MAX_CURR_WHEEL_BOOST
+            : (int16_t) MAX_CURR_WHEEL_TURNING;
 
-        if (desired_current < -MAX_CURR_WHEEL_BOOST) {
-            applied_current = (int16_t) -MAX_CURR_WHEEL_BOOST;
-            current_limited = true;
-        }
+    int16_t applied_current = desired_current;
+    if (applied_current > limit) {
+        applied_current = limit;
+    } else if (applied_current < -limit) {
+        applied_current = -limit;
+    }
 
-        current_limited = false;
-    } else {
-        if (desired_current > MAX_CURR_WHEEL_TURNING) {
-            applied_current = (int16_t) MAX_CURR_WHEEL_TURNING;
-            current_limited = true;
-        }
-
-        if (desired_current < -MAX_CURR_WHEEL_TURNING) {
-            applied_current = (int16_t) -MAX_CURR_WHEEL_TURNING;
-            current_limited = true;
-        }
-
-        current_limited = false;
+    // reported as torque_limited by update_errors(); clamp_motion_current() may
+    // already have set it this pass
+    if (applied_current != desired_current) {
+        current_limited = true;
     }
 
     return applied_current;
@@ -685,8 +677,10 @@ static void update_current_sense_telemetry() {
 static int16_t clamp_motion_current(float current_ma) {
     if (current_ma > motion_current_limit_ma) {
         current_ma = motion_current_limit_ma;
+        current_limited = true;
     } else if (current_ma < -motion_current_limit_ma) {
         current_ma = -motion_current_limit_ma;
+        current_limited = true;
     }
     return (int16_t) current_ma;
 }
@@ -759,8 +753,9 @@ static void update_errors() {
     response_packet.undervoltage_error = false;
     response_packet.overvoltage_error = false;
 
-    // torque limiting
-    response_packet.torque_limited = false;
+    // torque limiting: this pass's current command was clamped by the motion
+    // current limit or the hardware limits
+    response_packet.torque_limited = current_limited;
 
     // loop time
     response_packet.control_loop_time_error = slipped_control_frame_count > 10;

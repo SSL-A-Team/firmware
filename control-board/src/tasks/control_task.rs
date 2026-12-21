@@ -1,7 +1,7 @@
 use ateam_common_packets::{
     bindings::{
         BasicControl, BasicTelemetry, BodyControlCommand, BodyControlMode, CcmMotionControlType,
-        ExtendedTelemetry, KickerTelemetry, PowerTelemetry,
+        KickerTelemetry, PowerTelemetry,
     },
     radio::TelemetryPacket,
 };
@@ -9,6 +9,7 @@ use ateam_controls::defaults::DEFAULT_CONTROL_DT_US;
 use ateam_controls::{Vector3f, Vector4f};
 
 use crate::create_error_telemetry_from_string;
+use crate::telemetry::extended_telemetry_from_wheels;
 use crate::motion::params::controller_params::WHEEL_FF_CURRENT_LIMIT_A;
 use ateam_lib_stm32::{
     drivers::boot::stm32_interface, idle_buffered_uart_spawn_tasks, static_idle_buffered_uart,
@@ -311,23 +312,13 @@ impl<
             self.ticks_since_basic_telem = 0;
         }
 
-        let debug_telem = ExtendedTelemetry {
-            timestamp_us_lo: (timestamp_us & 0xFFFFFFFF) as u32,
-            timestamp_us_hi: ((timestamp_us >> 32) & 0xFFFFFFFF) as u32,
-            power_status: self.last_power_telemetry,
-            front_left_motor: self.motor_fl.get_latest_state(),
-            back_left_motor: self.motor_bl.get_latest_state(),
-            back_right_motor: self.motor_br.get_latest_state(),
-            front_right_motor: self.motor_fr.get_latest_state(),
-            wheel_current_sense: [
-                self.motor_fl.get_latest_current_sense_state(),
-                self.motor_bl.get_latest_current_sense_state(),
-                self.motor_br.get_latest_current_sense_state(),
-                self.motor_fr.get_latest_current_sense_state(),
-            ],
-            body_control_telemetry: robot_controller.get_control_debug_telem(),
-            kicker_status: self.last_kicker_telemetry,
-        };
+        let mut debug_telem = extended_telemetry_from_wheels(
+            timestamp_us,
+            self.last_power_telemetry,
+            [&self.motor_fl, &self.motor_bl, &self.motor_br, &self.motor_fr],
+        );
+        debug_telem.body_control_telemetry = robot_controller.get_control_debug_telem();
+        debug_telem.kicker_status = self.last_kicker_telemetry;
 
         // Send extended telemetry when the buffered EKF saw a vision
         // measurement at its horizon this tick -- whether it was applied

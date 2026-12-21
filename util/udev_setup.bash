@@ -30,7 +30,7 @@ UDEV_RULE_FILES_LOCATION=/etc/udev/rules.d
 any_rules_file_installed=false
 for udev_rule_file in $SCRIPT_DIR/udev/*.rules; do
     udev_rule_file_basename=$(basename $udev_rule_file)
-    echo "Found candidate STLink rules file: $udev_rule_file_basename"
+    echo "Found candidate udev rules file: $udev_rule_file_basename"
 
     perform_install=false
     rulefile_install_path=$UDEV_RULE_FILES_LOCATION/$udev_rule_file_basename

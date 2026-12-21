@@ -61,16 +61,22 @@ experimental-features = nix-command flakes
 
 Run these steps if you are using a manual install and you are on the Ubuntu or WSL2 platforms.
 
+`50-ateam-control-board.rules` gives the logged-in user access to the control board's USB serial port (bench test
+images using `usb_link`) and links it at `/dev/ateam_bench`.
+
 ```
 cp ./util/udev/49-stlinkv2-1.rules /etc/udev/rules.d/49-stlinkv2-1.rules
 cp ./util/udev/49-stlinkv2.rules /etc/udev/rules.d/49-stlinkv2.rules
 cp ./util/udev/49-stlinkv3.rules /etc/udev/rules.d/49-stlinkv3.rules
+cp ./util/udev/50-ateam-control-board.rules /etc/udev/rules.d/50-ateam-control-board.rules
 chown root:root /etc/udev/rules.d/49-stlinkv2-1.rules
 chown root:root /etc/udev/rules.d/49-stlinkv2.rules
 chown root:root /etc/udev/rules.d/49-stlinkv3.rules
+chown root:root /etc/udev/rules.d/50-ateam-control-board.rules
 chmod 644 /etc/udev/rules.d/49-stlinkv2-1.rules
 chmod 644 /etc/udev/rules.d/49-stlinkv2.rules
 chmod 644 /etc/udev/rules.d/49-stlinkv3.rules
+chmod 644 /etc/udev/rules.d/50-ateam-control-board.rules
 udevadm control --reload
 udevadm trigger
 ```
