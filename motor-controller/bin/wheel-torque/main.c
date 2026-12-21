@@ -32,6 +32,13 @@
 #include "uart.h"
 #include "image_hash.h"
 
+// current filter taps the PI constants in main() are tuned for
+#define WHEEL_TORQUE_CURRENT_FILTER_LEN 8
+_Static_assert(WHEEL_TORQUE_CURRENT_FILTER_LEN >= CCM_CURRENT_FILTER_LEN_MIN
+               && WHEEL_TORQUE_CURRENT_FILTER_LEN <= CCM_CURRENT_FILTER_LEN_MAX
+               && (WHEEL_TORQUE_CURRENT_FILTER_LEN & (WHEEL_TORQUE_CURRENT_FILTER_LEN - 1)) == 0,
+               "wheel-torque current filter length");
+
 // CcmResponse::timestamp is pwm6step_get_pwm_period_count(); keep the shared
 // conversion factor in step with the PWM frequency.
 _Static_assert(1000000UL / PWM_FREQ_HZ == CCM_RESP_TIMESTAMP_US_PER_COUNT,
@@ -286,9 +293,18 @@ int main() {
         // CS_SYNC_SAMPLING makes sensor gain unity and hands all of that back at
         // once. Combined with the 32 tap moving average the PI is fed
         // (~388us of group delay, 180 deg near 1.3kHz), *5 limit cycles in the
-        // audible band. *1 was sluggish; *3 is the bench compromise.
-        .kP = 338 * 3,     // S07F10, 6283 * 0.00033 H = 2.07339 => 2123
-        .kI = 145 * 3,     // S05F13, 6283 * (0.7ohm coil + 0.007 ohm wire) * (1 / 40000) = 0.11105 => 910
+        // audible band. *1 was sluggish; *3 (1014/435, 2.77 V/A) was the bench
+        // compromise, though the loop model puts it far past unstable at N=32.
+        //
+        // Swept on the bench (all four wheels, commutation locked, steps on a
+        // 1.4 A base, ateam_calibration wheel_tuning): with the filter at 8
+        // taps, these are the model's 65 deg phase margin constants, Kp
+        // 1.15 V/A with the PI zero on the coil's R/L pole (425 Hz), model
+        // closed loop bandwidth ~1.1 kHz. Measured: overshoot 5-7%, settled
+        // to 5% in 0.4-0.75 ms. At 16 taps the same constants are the 45 deg
+        // point (overshoot ~25%), at the same bandwidth.
+        .kP = 421,         // S07F10, 1.15 V/A
+        .kI = 225,         // S05F13, zero at 425 Hz
         // Integrator authority was full scale, and the only anti-windup in the
         // path is the output clamp in the ADC callback. That is what turns an
         // overshoot into a latch-up, so keep a bounded budget - half scale still
@@ -301,6 +317,10 @@ int main() {
         // .anti_jitter_thresh_inv = 135, // S0F12
     };
     pwm6step_setup(&motor_current_pi_constants);
+    // the constants above are tuned for an 8 tap current filter (the shared
+    // default stays 32 for the other images); the output is still off here
+    // (accepted: a power of two in range, checked below, and the output is off)
+    (void) pwm6step_set_current_filter_len(WHEEL_TORQUE_CURRENT_FILTER_LEN);
     pwm6step_set_duty_cycle_f(0.0f);
 
     // enable ADC hardware trigger (tied to 6step timer)
