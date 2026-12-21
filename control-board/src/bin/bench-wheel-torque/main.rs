@@ -19,9 +19,9 @@
 //!
 //!   BENCH_WHEEL_TORQUE   wheel mask, mode, arm, and a setpoint per wheel
 //!   BENCH_WHEEL_PROFILE  profile, period, cycles, and armed timeout
-//!   MOTOR_CURRENT_PI     one motor's current PI constants, raw fixed point; only
-//!                        with the bench off and disarmed. The response waits for
-//!                        the motor's read-back.
+//!   MOTOR_CURRENT_PI     one motor's current PI constants, raw fixed point, and
+//!                        its current filter length; only with the bench off and
+//!                        disarmed. The response waits for the motor's read-back.
 //!
 //! Profiles run here at 1 kHz on top of each wheel's setpoint, which is the
 //! profile amplitude: HOLD (constant), STEP_TRAIN (0 / A each half period),
@@ -47,6 +47,7 @@ use ateam_common_packets::bindings::{
     ParameterCommand, ParameterCommandCode, ParameterDataFormat, ParameterName, PowerTelemetry,
     BENCH_STATE_ARMED, BENCH_STATE_COMMUTATION_LOCK, BENCH_STATE_DISARMED_ON_ERROR,
     BENCH_STATE_PROFILE_RUNNING, BENCH_STATE_TIMED_OUT, CCM_COMMUTATION_LOCK_MAX_CURRENT_MA,
+    CCM_CURRENT_FILTER_LEN_MAX, CCM_CURRENT_FILTER_LEN_MIN,
 };
 use ateam_lib_stm32::{
     drivers::{
@@ -69,7 +70,8 @@ use embassy_stm32::{
 use defmt_rtt as _;
 
 use ateam_control_board::{
-    get_system_config, include_external_cpp_bin, motor::CurrentControlledMotor,
+    get_system_config, include_external_cpp_bin,
+    motor::{CurrentControlledMotor, CURRENT_LOOP_PARAMS},
     telemetry::extended_telemetry_from_wheels, usb_link, SystemIrqs,
 };
 
@@ -141,18 +143,15 @@ const PI_KP_MAX: i32 = 2048;
 const PI_KI_MAX: i32 = 2048;
 const PI_ILIM_MAX: i32 = 4095;
 const PI_ANTI_JITTER_MAX: i32 = 455;
+const FILTER_LEN_MIN: i32 = CCM_CURRENT_FILTER_LEN_MIN as i32;
+const FILTER_LEN_MAX: i32 = CCM_CURRENT_FILTER_LEN_MAX as i32;
 /// The bench must have held every motor off this long before a PI write, so the
 /// motors have seen MOTOR_OFF and turned their output off.
 const PI_WRITE_OFF_SETTLE_MS: u64 = 20;
-/// The four reads or writes go out one per ms; this covers them and the replies.
+/// The five reads or writes go out one per ms; this covers them and the replies.
 const PI_REQUEST_TIMEOUT_MS: u64 = 100;
 /// CcmParameter for each MOTOR_CURRENT_PI value after the motor index.
-const PI_PARAMS: [CcmParameter::Type; 4] = [
-    CcmParameter::CCM_PARAM_CURRENT_PI_CONTROLLER_GAIN_P,
-    CcmParameter::CCM_PARAM_CURRENT_PI_CONTROLLER_GAIN_I,
-    CcmParameter::CCM_PARAM_CURRENT_PI_CONTROLLER_ERR_ILIM,
-    CcmParameter::CCM_PARAM_CURRENT_PI_CONTROLLER_ANTIJITTER,
-];
+const PI_PARAMS: [CcmParameter::Type; 5] = CURRENT_LOOP_PARAMS;
 
 const BASIC_TELEM_INTERVAL_MS: u32 = 10;
 const LINK_STATS_INTERVAL_MS: u32 = 1000;
@@ -189,8 +188,8 @@ struct PiRequest {
     cmd: ParameterCommand,
     motor: usize,
     /// values to write, or None for a read
-    write: Option<[i32; 4]>,
-    /// next of the four parameters to send to the motor
+    write: Option<[i32; PI_PARAMS.len()]>,
+    /// next of the five parameters to send to the motor
     next_send: usize,
     deadline: Instant,
 }
@@ -491,7 +490,7 @@ impl Bench {
             Some(resp)
         };
 
-        if cmd.data_format != ParameterDataFormat::VEC5_F32 {
+        if cmd.data_format != ParameterDataFormat::VEC6_F32 {
             return nack(ParameterCommandCode::PCC_NACK_INVALID_TYPE_FOR_NAME);
         }
         let is_write = match cmd.command_code {
@@ -504,19 +503,25 @@ impl Bench {
         }
 
         // SAFETY: format checked
-        let v = unsafe { cmd.data.vec5_f32 };
+        let v = unsafe { cmd.data.vec6_f32 };
         let Some(motor) = exact_int(v[0]).filter(|i| (0..4).contains(i)) else {
             return nack(ParameterCommandCode::PCC_NACK_INVALID_VALUE);
         };
 
         let write = if is_write {
             let bounds = [PI_KP_MAX, PI_KI_MAX, PI_ILIM_MAX, PI_ANTI_JITTER_MAX];
-            let mut values = [0i32; 4];
-            for i in 0..4 {
+            let mut values = [0i32; PI_PARAMS.len()];
+            for i in 0..bounds.len() {
                 match exact_int(v[1 + i]) {
                     Some(x) if (0..=bounds[i]).contains(&x) => values[i] = x,
                     _ => return nack(ParameterCommandCode::PCC_NACK_INVALID_VALUE),
                 }
+            }
+            match exact_int(v[5]) {
+                Some(n) if (FILTER_LEN_MIN..=FILTER_LEN_MAX).contains(&n) && (n as u32).is_power_of_two() => {
+                    values[4] = n
+                }
+                _ => return nack(ParameterCommandCode::PCC_NACK_INVALID_VALUE),
             }
             // the motors must already be off, and have been for a moment
             if self.armed
@@ -577,12 +582,13 @@ impl Bench {
 
         let mut resp = req.cmd;
         let values = readback.map(|r| r.unwrap_or(-1));
-        resp.data.vec5_f32 = [
+        resp.data.vec6_f32 = [
             req.motor as f32,
             values[0] as f32,
             values[1] as f32,
             values[2] as f32,
             values[3] as f32,
+            values[4] as f32,
         ];
         resp.command_code = if !complete {
             ParameterCommandCode::PCC_NACK_NO_RESPONSE

@@ -65,9 +65,9 @@ static uart_logging_status_tx_t uart_logging_status_send;
 static bool params_return_packet_requested = false;
 // integer parameter replies still to send, one bit per CcmParameter: the
 // current PI constants (CCM_PARAM_CURRENT_PI_CONTROLLER_GAIN_P .. _ANTIJITTER)
-// and CCM_PARAM_COMMUTATION_LOCK
+// CCM_PARAM_COMMUTATION_LOCK and CCM_PARAM_CURRENT_FILTER_LEN
 static uint16_t i32_param_reply_pending = 0;
-static CcmParameterOperation i32_param_reply_op[CCM_PARAM_COMMUTATION_LOCK + 1];
+static CcmParameterOperation i32_param_reply_op[CCM_PARAM_CURRENT_FILTER_LEN + 1];
 
 // encoder filter
 
@@ -559,6 +559,12 @@ static void handle_command(const CcmCommand *cmd) {
                         && param.value.val_i32 >= 0) {
                     // refused (unchanged) unless the output is off and the code is 0..6
                     pwm6step_set_commutation_lock((uint8_t) (param.value.val_i32 > 255 ? 255 : param.value.val_i32));
+                } else if (param.parameter == CCM_PARAM_CURRENT_FILTER_LEN
+                        && motor_command_packet.motion_control_type == CCM_MCT_MOTOR_OFF
+                        && param.value.val_i32 > 0) {
+                    // refused (unchanged) unless the output is off and the length is a
+                    // power of two in range
+                    pwm6step_set_current_filter_len((uint32_t) param.value.val_i32);
                 }
             }
             // writes and reads both reply with the value now in effect, so a
@@ -570,12 +576,15 @@ static void handle_command(const CcmCommand *cmd) {
 }
 
 static bool is_i32_reply_param(CcmParameter p) {
-    return is_current_pi_param(p) || p == CCM_PARAM_COMMUTATION_LOCK;
+    return is_current_pi_param(p) || p == CCM_PARAM_COMMUTATION_LOCK || p == CCM_PARAM_CURRENT_FILTER_LEN;
 }
 
 static int32_t read_i32_reply_param(CcmParameter p) {
     if (p == CCM_PARAM_COMMUTATION_LOCK) {
         return pwm6step_get_commutation_lock();
+    }
+    if (p == CCM_PARAM_CURRENT_FILTER_LEN) {
+        return (int32_t) pwm6step_get_current_filter_len();
     }
     return read_current_pi_param(p);
 }

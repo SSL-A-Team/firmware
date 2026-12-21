@@ -56,11 +56,15 @@ WHEELS = ["FL", "BL", "BR", "FR"]
 PCC_READ, PCC_WRITE, PCC_ACK = 0, 1, 2
 PCC_NAMES = {0: "READ", 1: "WRITE", 2: "ACK", 3: "NACK_INVALID_NAME", 4: "NACK_INVALID_TYPE_FOR_NAME",
              5: "NACK_INVALID_VALUE", 6: "NACK_NOT_ALLOWED", 7: "NACK_NO_RESPONSE"}
-VEC2_F32, VEC4_F32, VEC5_F32, VEC7_F32 = 1, 3, 4, 6
+VEC2_F32, VEC4_F32, VEC5_F32, VEC6_F32, VEC7_F32 = 1, 3, 4, 5, 6
 BENCH_WHEEL_TORQUE, BENCH_WHEEL_PROFILE, MOTOR_CURRENT_PI, BENCH_COMMUTATION_LOCK = 32, 33, 34, 35
 # ExtendedTelemetry wheel_current_sense[4] (16 B each); cs_flags is at +12
 CS_FLAGS_OFFSETS = [276 + 16 * i + 12 for i in range(4)]
 CCM_CS_FLAG_COMMUTATION_LOCK = 1 << 5
+# CcmCurrentSenseTelemetry.prof_slot / prof_value: one profiling slot per frame
+PROF_SLOT_OFFSETS = [276 + 16 * i + 13 for i in range(4)]
+PROF_IRQ_MAX, PROF_IRQ_PER_MS = 6, 7
+CYCLES_PER_US = 48
 # BasicTelemetry: the u32 bitfield word at offset 4, motor_commutation_lock is bit 27
 BASIC_COMMUTATION_LOCK_BIT = 27
 
@@ -130,7 +134,7 @@ def main():
                     metavar=("MASK", "MODE", "ARM", "SP_FL", "SP_BL", "SP_BR", "SP_FR"),
                     help="CAN ARM THE WHEELS. mode 0 off, 1 current (mA), 2 voltage (mV)")
     ap.add_argument("--read-current-pi", type=int, metavar="MOTOR", help="read a motor's current PI (0 FL .. 3 FR)")
-    ap.add_argument("--write-current-pi", type=int, nargs=5, metavar=("MOTOR", "KP", "KI", "ILIM", "ANTIJITTER"),
+    ap.add_argument("--write-current-pi", type=int, nargs=6, metavar=("MOTOR", "KP", "KI", "ILIM", "ANTIJITTER", "FILTER_LEN"),
                     help="raw fixed point (see scripts/current_pi.py); bench must be off and disarmed")
     ap.add_argument("--read-commutation-lock", type=int, metavar="MOTOR",
                     help="read a motor's commutation lock (0 FL .. 3 FR)")
@@ -151,11 +155,11 @@ def main():
     if args.write_torque:
         to_send.append(parameter_command(PCC_WRITE, VEC7_F32, BENCH_WHEEL_TORQUE, args.write_torque))
     if args.read_current_pi is not None:
-        to_send.append(parameter_command(PCC_READ, VEC5_F32, MOTOR_CURRENT_PI, [float(args.read_current_pi)]))
+        to_send.append(parameter_command(PCC_READ, VEC6_F32, MOTOR_CURRENT_PI, [float(args.read_current_pi)]))
     if args.write_current_pi:
         motor, *raw = args.write_current_pi
         current_pi.describe(f"writing motor {motor}", current_pi.RawPi(*raw).check())
-        to_send.append(parameter_command(PCC_WRITE, VEC5_F32, MOTOR_CURRENT_PI, [float(motor)] + [float(v) for v in raw]))
+        to_send.append(parameter_command(PCC_WRITE, VEC6_F32, MOTOR_CURRENT_PI, [float(motor)] + [float(v) for v in raw]))
     if args.read_commutation_lock is not None:
         to_send.append(parameter_command(PCC_READ, VEC2_F32, BENCH_COMMUTATION_LOCK, [float(args.read_commutation_lock)]))
     if args.write_commutation_lock:
@@ -173,6 +177,8 @@ def main():
     tlim = [0, 0, 0, 0]
     locked = [0, 0, 0, 0]
     basic_locked = 0
+    irq_max = [0, 0, 0, 0]
+    irq_per_ms = [0, 0, 0, 0]
     robot_ids = set()
     rx_bytes = 0
 
@@ -239,6 +245,13 @@ def main():
                 for w, off in enumerate(CS_FLAGS_OFFSETS):
                     if data[off] & CCM_CS_FLAG_COMMUTATION_LOCK:
                         locked[w] += 1
+                for w, off in enumerate(PROF_SLOT_OFFSETS):
+                    slot = data[off]
+                    (value,) = struct.unpack_from("<H", data, off + 1)
+                    if slot == PROF_IRQ_MAX:
+                        irq_max[w] = max(irq_max[w], value)
+                    elif slot == PROF_IRQ_PER_MS:
+                        irq_per_ms[w] = max(irq_per_ms[w], value)
             elif code == CC_BENCH_TELEMETRY:
                 if length != BENCH_SIZE:
                     size_errors += 1
@@ -255,10 +268,10 @@ def main():
             elif code == CC_ROBOT_PARAMETER_COMMAND:
                 cc, fmt, name = struct.unpack_from("<BBB", data)
                 vals = struct.unpack_from("<7f", data, 4)
-                n = {VEC2_F32: 2, VEC4_F32: 4, VEC5_F32: 5, VEC7_F32: 7}.get(fmt, 7)
+                n = {VEC2_F32: 2, VEC4_F32: 4, VEC5_F32: 5, VEC6_F32: 6, VEC7_F32: 7}.get(fmt, 7)
                 print(f"param {name}: {PCC_NAMES.get(cc, cc)} {[round(v, 3) for v in vals[:n]]}")
                 if name == MOTOR_CURRENT_PI and cc == PCC_ACK:
-                    current_pi.describe(f"motor {int(vals[0])} reports", current_pi.RawPi(*(int(v) for v in vals[1:5])))
+                    current_pi.describe(f"motor {int(vals[0])} reports", current_pi.RawPi(*(int(v) for v in vals[1:6])))
 
         now = time.monotonic()
         if now >= next_report:
@@ -281,6 +294,10 @@ def main():
     print("torque_limited frames: " + ", ".join(f"{w} {n}" for w, n in zip(WHEELS, tlim)))
     print("commutation lock frames: " + ", ".join(f"{w} {n}" for w, n in zip(WHEELS, locked))
           + f"; basic telemetry lock bit {basic_locked}")
+    print("current loop interrupt, worst single (cycles): " + ", ".join(f"{w} {n}" for w, n in zip(WHEELS, irq_max))
+          + f"; budget {25 * CYCLES_PER_US} per 25 us period")
+    print("current loop interrupt, worst per 1 ms (cycles): " + ", ".join(f"{w} {n}" for w, n in zip(WHEELS, irq_per_ms))
+          + f" ({[round(100 * n / (1000 * CYCLES_PER_US), 1) for n in irq_per_ms]}% of CPU)")
     ok = crc_errors == 0 and framing_errors == 0 and gaps == 0 and counts[CC_CONTROL_DEBUG_TELEMETRY] > 0
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
