@@ -52,9 +52,12 @@ const MAX_PACKET_SIZE: usize = size_of::<RadioPacket>();
 const MAX_FRAME_SIZE: usize = cobs::max_encoded_len(MAX_PACKET_SIZE) + 1;
 
 /// Packets waiting for the USB writer. At 1 kHz extended plus bench telemetry
-/// this covers about 8 ms of host stall before packets drop, and a dropped
-/// packet shows up on the host as a gap in the telemetry timestamps.
+/// the slots telemetry may use cover about 6 ms of host stall before packets
+/// drop, and a dropped packet shows up on the host as a gap in the telemetry
+/// timestamps.
 const TX_QUEUE_DEPTH: usize = 16;
+/// Queue slots that only `send_priority` may fill.
+const TX_RESERVED_SLOTS: usize = 4;
 const RX_PARAM_QUEUE_DEPTH: usize = 8;
 
 /// Largest single USB transfer the writer makes: several frames when the
@@ -128,9 +131,22 @@ pub fn is_connected() -> bool {
     CONNECTED.load(Ordering::Relaxed)
 }
 
-/// Queues `payload` as one `RadioPacket` with the given command code. Returns
-/// false if no host is connected or the queue is full (counted as dropped).
+/// Queues `payload` as one `RadioPacket` with the given command code, for
+/// streamed data such as telemetry. Returns false if no host is connected or
+/// the queue is full (counted as dropped). The last TX_RESERVED_SLOTS slots of
+/// the queue are left for `send_priority`, so a host that falls behind loses
+/// telemetry but still gets its parameter responses.
 pub fn send<T: Copy>(command_code: CommandCode::Type, payload: &T) -> bool {
+    enqueue(command_code, payload, TX_RESERVED_SLOTS)
+}
+
+/// As `send`, but may use the reserved slots: for packets the host must not
+/// miss, such as parameter responses.
+pub fn send_priority<T: Copy>(command_code: CommandCode::Type, payload: &T) -> bool {
+    enqueue(command_code, payload, 0)
+}
+
+fn enqueue<T: Copy>(command_code: CommandCode::Type, payload: &T, reserved_slots: usize) -> bool {
     if size_of::<T>() > size_of::<RadioData>() {
         defmt::error!("usb_link: payload larger than RadioData");
         return false;
@@ -161,7 +177,7 @@ pub fn send<T: Copy>(command_code: CommandCode::Type, payload: &T) -> bool {
     pkt.bytes[..HEADER_SIZE].copy_from_slice(header_bytes);
     pkt.bytes[HEADER_SIZE..len].copy_from_slice(payload_bytes);
 
-    if TX_QUEUE.try_send(pkt).is_err() {
+    if TX_QUEUE.len() + reserved_slots >= TX_QUEUE_DEPTH || TX_QUEUE.try_send(pkt).is_err() {
         TX_DROPPED.fetch_add(1, Ordering::Relaxed);
         return false;
     }
@@ -171,7 +187,7 @@ pub fn send<T: Copy>(command_code: CommandCode::Type, payload: &T) -> bool {
 
 /// Sends a parameter command response (ACK or NACK) to the host.
 pub fn send_parameter_response(response: &ParameterCommand) -> bool {
-    send(CommandCode::CC_ROBOT_PARAMETER_COMMAND, response)
+    send_priority(CommandCode::CC_ROBOT_PARAMETER_COMMAND, response)
 }
 
 /// Next parameter command from the host, if any.
@@ -371,7 +387,12 @@ fn handle_frame(frame: &[u8]) {
     let mut pkt = [0u8; MAX_PACKET_SIZE];
     let len = match cobs::decode(frame, &mut pkt) {
         Some(len) if len >= HEADER_SIZE => len,
-        _ => {
+        decoded => {
+            defmt::warn!(
+                "usb_link: rx frame of {} bytes failed to decode ({:?} bytes)",
+                frame.len(),
+                decoded
+            );
             RX_FRAMING_ERRORS.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -386,6 +407,13 @@ fn handle_frame(frame: &[u8]) {
     // SAFETY: pkt is at least HEADER_SIZE long and RadioHeader is a packed C struct
     let header = unsafe { core::ptr::read_unaligned(pkt.as_ptr() as *const RadioHeader) };
     if header.data_length as usize != len - HEADER_SIZE {
+        let (data_length, command_code) = (header.data_length, header.command_code);
+        defmt::warn!(
+            "usb_link: rx packet of {} bytes says data_length {} (command {})",
+            len,
+            data_length,
+            command_code
+        );
         RX_FRAMING_ERRORS.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -444,7 +472,7 @@ async fn usb_hello_task(rotary: RotaryEncoder<'static, 4>, team_dip: DipSwitch<'
         let connected = is_connected();
         if connected && (!was_connected || since_hello >= HELLO_INTERVAL) {
             let hello = hello_request(&rotary, &team_dip);
-            if send(CommandCode::CC_HELLO_REQ, &hello) {
+            if send_priority(CommandCode::CC_HELLO_REQ, &hello) {
                 since_hello = Duration::from_ticks(0);
             }
         }
