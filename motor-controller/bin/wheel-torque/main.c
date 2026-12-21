@@ -63,10 +63,11 @@ static uint32_t tx_frames_skipped = 0;
 static uart_logging_status_rx_t uart_logging_status_receive;
 static uart_logging_status_tx_t uart_logging_status_send;
 static bool params_return_packet_requested = false;
-// current PI parameter replies still to send, one bit per CcmParameter
-// (CCM_PARAM_CURRENT_PI_CONTROLLER_GAIN_P .. _ANTIJITTER)
-static uint8_t current_pi_reply_pending = 0;
-static CcmParameterOperation current_pi_reply_op[4];
+// integer parameter replies still to send, one bit per CcmParameter: the
+// current PI constants (CCM_PARAM_CURRENT_PI_CONTROLLER_GAIN_P .. _ANTIJITTER)
+// and CCM_PARAM_COMMUTATION_LOCK
+static uint16_t i32_param_reply_pending = 0;
+static CcmParameterOperation i32_param_reply_op[CCM_PARAM_COMMUTATION_LOCK + 1];
 
 // encoder filter
 
@@ -168,8 +169,10 @@ static int16_t clamp_motion_current(float current_ma);
 
 static void update_errors();
 static bool is_current_pi_param(CcmParameter p);
+static bool is_i32_reply_param(CcmParameter p);
 static void write_current_pi_param(CcmParameter p, int32_t v);
 static int32_t read_current_pi_param(CcmParameter p);
+static int32_t read_i32_reply_param(CcmParameter p);
 static void read_packets();
 static void prof_stage_end(CcmProfSlot slot, uint32_t *stage_start);
 static void prof_publish();
@@ -361,7 +364,10 @@ int main() {
         // "soft" error conditions (command timeout, motor error, UART fault) and a
         // cleared enable_motion turn the motor off, not just zero the setpoints: a
         // velocity loop left running against a zero setpoint can still drive current.
-        if (!allow_motor_to_run() || !motor_command_packet.enable_motion) {
+        // commutation lock (profiling) only drives current mode
+        bool locked_non_current = pwm6step_get_commutation_lock() != 0
+                && motor_command_packet.motion_control_type != CCM_MCT_CURRENT;
+        if (!allow_motor_to_run() || !motor_command_packet.enable_motion || locked_non_current) {
             motor_command_packet.motion_control_type = CCM_MCT_MOTOR_OFF;
             motor_command_packet.current_setpoint_ma = 0;
             motor_command_packet.setpoint = 0.0f;
@@ -397,6 +403,16 @@ int main() {
             case CCM_MCT_CURRENT:
                 int16_t motor_current = clamp_motion_current(motor_command_packet.current_setpoint_ma);
                 motor_current = apply_current_limits(motor_current);
+                if (pwm6step_get_commutation_lock() != 0) {
+                    // a locked step heats two phases continuously
+                    if (motor_current > CCM_COMMUTATION_LOCK_MAX_CURRENT_MA) {
+                        motor_current = CCM_COMMUTATION_LOCK_MAX_CURRENT_MA;
+                        current_limited = true;
+                    } else if (motor_current < -CCM_COMMUTATION_LOCK_MAX_CURRENT_MA) {
+                        motor_current = -CCM_COMMUTATION_LOCK_MAX_CURRENT_MA;
+                        current_limited = true;
+                    }
+                }
 
                 response_packet.current_telemetry.current_setpoint_ma = motor_current;
                 pwm6step_set_current(motor_current);
@@ -418,6 +434,12 @@ int main() {
                 pwm6step_set_current(joint_motor_current);
 
                 break;
+        }
+
+        // a fault or command timeout ends profiling: the output is off by now
+        // (MOTOR_OFF above), so clearing the lock is accepted
+        if (!allow_motor_to_run() && pwm6step_get_commutation_lock() != 0) {
+            pwm6step_set_commutation_lock(0);
         }
 
         prof_stage_end(CCM_PROF_STAGE_CONTROL, &prof_t);
@@ -523,21 +545,39 @@ static void handle_command(const CcmCommand *cmd) {
             if (changed) {
                 vel_velcur_controller.eI = 0.0f;
             }
-        } else if (!is_current_pi_param(param.parameter)) {
+        } else if (!is_i32_reply_param(param.parameter)) {
             // other reads send the firmware hash back
             params_return_packet_requested = true;
         }
 
-        if (is_current_pi_param(param.parameter)) {
+        if (is_i32_reply_param(param.parameter)) {
             if (param.parameter_operation == CCM_PARAMOP_WRITE) {
-                write_current_pi_param(param.parameter, param.value.val_i32);
+                if (is_current_pi_param(param.parameter)) {
+                    write_current_pi_param(param.parameter, param.value.val_i32);
+                } else if (param.parameter == CCM_PARAM_COMMUTATION_LOCK
+                        && motor_command_packet.motion_control_type == CCM_MCT_MOTOR_OFF
+                        && param.value.val_i32 >= 0) {
+                    // refused (unchanged) unless the output is off and the code is 0..6
+                    pwm6step_set_commutation_lock((uint8_t) (param.value.val_i32 > 255 ? 255 : param.value.val_i32));
+                }
             }
             // writes and reads both reply with the value now in effect, so a
             // refused write reads back unchanged
-            current_pi_reply_pending |= (uint8_t) (1U << param.parameter);
-            current_pi_reply_op[param.parameter] = param.parameter_operation;
+            i32_param_reply_pending |= (uint16_t) (1U << param.parameter);
+            i32_param_reply_op[param.parameter] = param.parameter_operation;
         }
     }
+}
+
+static bool is_i32_reply_param(CcmParameter p) {
+    return is_current_pi_param(p) || p == CCM_PARAM_COMMUTATION_LOCK;
+}
+
+static int32_t read_i32_reply_param(CcmParameter p) {
+    if (p == CCM_PARAM_COMMUTATION_LOCK) {
+        return pwm6step_get_commutation_lock();
+    }
+    return read_current_pi_param(p);
 }
 
 static bool is_current_pi_param(CcmParameter p) {
@@ -863,13 +903,13 @@ static void send_packets() {
 
     // Send only one packet per frame to avoid back-to-back transmissions
     // that merge into a single UART idle-line frame on the receiver.
-    if (current_pi_reply_pending != 0) {
+    if (i32_param_reply_pending != 0) {
         // lowest pending parameter first, one per frame
         CcmParameter p = CCM_PARAM_CURRENT_PI_CONTROLLER_GAIN_P;
-        while ((current_pi_reply_pending & (1U << p)) == 0) {
+        while ((i32_param_reply_pending & (1U << p)) == 0) {
             p++;
         }
-        current_pi_reply_pending &= (uint8_t) ~(1U << p);
+        i32_param_reply_pending &= (uint16_t) ~(1U << p);
 
         response_pkt.type = CCM_RESP_PARAMS;
         response_pkt.timestamp = pwm6step_get_pwm_period_count();
@@ -877,9 +917,9 @@ static void send_packets() {
         params_seq_ctr++;
 
         response_pkt.data.params.parameter = p;
-        response_pkt.data.params.parameter_operation = current_pi_reply_op[p];
+        response_pkt.data.params.parameter_operation = i32_param_reply_op[p];
         response_pkt.data.params.parameter_direction = CCM_PARAMDIR_REPLY;
-        response_pkt.data.params.value.val_i32 = read_current_pi_param(p);
+        response_pkt.data.params.value.val_i32 = read_i32_reply_param(p);
     } else if (params_return_packet_requested) {
         params_return_packet_requested = false;
 

@@ -64,6 +64,10 @@ static FixedPointS12F4_PiController_t current_controller;
 // be updated at runtime (pwm6step_set_current_pi_constants)
 static FixedPointS12F4_PiConstants_t current_pi_constants;
 
+// Commutation lock (CCM_PARAM_COMMUTATION_LOCK), profiling only: 0 off, or the
+// hall code 1..6 whose commutation step is driven regardless of the halls.
+static volatile uint8_t commutation_lock_hall = 0;
+
 static volatile uint16_t measured_current = 0;
 static volatile uint16_t measured_vbus_voltage = 0;
 static volatile uint16_t last_voltage_command_mv = 0;
@@ -638,6 +642,10 @@ void pwm6step_update_current_estimates() {
         flags |= CCM_CS_FLAG_VEL_EST_VALID;
     }
 
+    if (commutation_lock_hall != 0) {
+        flags |= CCM_CS_FLAG_COMMUTATION_LOCK;
+    }
+
     cs_vel_est_used_drads = vel_drads;
 
     if (motor_output_enabled) {
@@ -949,6 +957,10 @@ static void set_commutation_for_hall(uint8_t hall_state, bool estop) {
         commutation_values = cw_commutation_table[ESTOP_COMMUTATION_INDEX];
     } else if (!motor_output_enabled) {
         commutation_values = cw_commutation_table[COAST_COMMUTATION_INDEX];
+    } else if (commutation_lock_hall != 0) {
+        // profiling: hold one step whatever the rotor does. Direction does not
+        // apply; the step's field is fixed and the current is a magnitude.
+        commutation_values = cw_commutation_table[commutation_lock_hall];
     } else {
         if (commanded_motor_direction == CLOCKWISE) {
             commutation_values = cw_commutation_table[hall_state];
@@ -1271,6 +1283,19 @@ bool pwm6step_set_current_pi_constants(const FixedPointS12F4_PiConstants_t *c) {
     __enable_irq();
 
     return true;
+}
+
+bool pwm6step_set_commutation_lock(uint8_t hall_code) {
+    // only with the output off, so the step never changes under current
+    if (motor_output_enabled || hall_code > 6) {
+        return false;
+    }
+    commutation_lock_hall = hall_code;
+    return true;
+}
+
+uint8_t pwm6step_get_commutation_lock() {
+    return commutation_lock_hall;
 }
 
 void pwm6step_get_current_pi_constants(FixedPointS12F4_PiConstants_t *out) {

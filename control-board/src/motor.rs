@@ -21,7 +21,8 @@ use ateam_common_packets::bindings::{
     CcmParameter, CcmParameterDirection, CcmParameterOperation, CcmParameterPacket, CcmResponse,
     CcmResponseType::{CCM_RESP_PARAMS, CCM_RESP_TELEM},
     CcmTelemetry, CCM_CS_DUTY_ARR_FULL_SCALE, CCM_CS_FLAG_DUTY_CORR_VALID, CCM_CS_FLAG_MODEL_VALID,
-    CCM_CS_FLAG_SYNC_SAMPLING, CCM_CS_FLAG_VEL_EST_VALID, CCM_CS_FLAG_VEL_SRC_EXT,
+    CCM_CS_FLAG_COMMUTATION_LOCK, CCM_CS_FLAG_SYNC_SAMPLING, CCM_CS_FLAG_VEL_EST_VALID,
+    CCM_CS_FLAG_VEL_SRC_EXT,
 };
 
 pub struct CurrentControlledMotor<
@@ -42,6 +43,8 @@ pub struct CurrentControlledMotor<
     /// last value the motor reported for each current PI parameter
     /// (CCM_PARAM_CURRENT_PI_CONTROLLER_GAIN_P .. _ANTIJITTER), raw fixed point
     current_pi_readback: [Option<i32>; 4],
+    /// last CCM_PARAM_COMMUTATION_LOCK value the motor reported
+    commutation_lock_readback: Option<i32>,
     current_state_seq_num: u8,
     #[allow(dead_code)]
     torque_limit: f32,
@@ -87,6 +90,7 @@ impl<
             current_sense_state: Default::default(),
             current_params_state: Default::default(),
             current_pi_readback: [None; 4],
+            commutation_lock_readback: None,
             current_state_seq_num: 0,
             torque_limit: 0.0,
 
@@ -131,6 +135,7 @@ impl<
             current_sense_state: Default::default(),
             current_params_state: Default::default(),
             current_pi_readback: [None; 4],
+            commutation_lock_readback: None,
             current_state_seq_num: 0,
             torque_limit: 0.0,
 
@@ -374,6 +379,8 @@ impl<
                     let param = mrp.data.params.parameter as usize;
                     if param < self.current_pi_readback.len() {
                         self.current_pi_readback[param] = Some(mrp.data.params.value.val_i32);
+                    } else if param == CcmParameter::CCM_PARAM_COMMUTATION_LOCK as usize {
+                        self.commutation_lock_readback = Some(mrp.data.params.value.val_i32);
                     }
                 }
             }
@@ -685,6 +692,22 @@ impl<
     /// control loop runs on it.
     pub fn read_cs_sync_sampling_enabled(&self) -> bool {
         self.read_cs_flags() & CCM_CS_FLAG_SYNC_SAMPLING as u8 != 0
+    }
+
+    /// True if the motor reports commutation lock, a profiling-only mode. Set
+    /// during a match it is a bug.
+    pub fn read_commutation_locked(&self) -> bool {
+        self.read_cs_flags() & CCM_CS_FLAG_COMMUTATION_LOCK as u8 != 0
+    }
+
+    /// Last CCM_PARAM_COMMUTATION_LOCK value the motor reported.
+    pub fn read_commutation_lock_readback(&self) -> Option<i32> {
+        self.commutation_lock_readback
+    }
+
+    /// Forget the commutation lock readback, before a read or write whose reply to wait for.
+    pub fn clear_commutation_lock_readback(&mut self) {
+        self.commutation_lock_readback = None;
     }
 
     pub fn read_cs_duty_correction_valid(&self) -> bool {
