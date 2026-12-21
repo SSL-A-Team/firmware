@@ -45,8 +45,8 @@ use ateam_common_packets::bindings::{
     BasicTelemetry, BenchMode, BenchProfile, BenchTelemetry, CcmMotionControlType, CcmParameter,
     CommandCode,
     ParameterCommand, ParameterCommandCode, ParameterDataFormat, ParameterName, PowerTelemetry,
-    BENCH_STATE_ARMED, BENCH_STATE_DISARMED_ON_ERROR, BENCH_STATE_PROFILE_RUNNING,
-    BENCH_STATE_TIMED_OUT,
+    BENCH_STATE_ARMED, BENCH_STATE_COMMUTATION_LOCK, BENCH_STATE_DISARMED_ON_ERROR,
+    BENCH_STATE_PROFILE_RUNNING, BENCH_STATE_TIMED_OUT, CCM_COMMUTATION_LOCK_MAX_CURRENT_MA,
 };
 use ateam_lib_stm32::{
     drivers::{
@@ -123,6 +123,16 @@ const VOLTAGE_STEP_MV: i16 = 50;
 
 /// Armed time ceiling, whatever the host asks for.
 const ARMED_TIMEOUT_MAX_MS: u32 = 60_000;
+/// Armed time ceiling while a wheel under test has commutation locked: a locked
+/// step heats two phases continuously.
+const LOCKED_ARMED_TIMEOUT_MAX_MS: u32 = 10_000;
+/// Current ceiling for a wheel with commutation locked. The rotor holds still,
+/// so there is no free-spinning concern; the motor enforces the same cap.
+const LOCKED_MAX_SETPOINT_MA: i16 = CCM_COMMUTATION_LOCK_MAX_CURRENT_MA as i16;
+/// Highest hall code a commutation lock may hold (0 unlocks).
+const LOCK_HALL_CODE_MAX: i32 = 6;
+/// The write or read goes out once; this covers the reply.
+const LOCK_REQUEST_TIMEOUT_MS: u64 = 100;
 const PROFILE_PERIOD_MIN_MS: u32 = 2;
 const PROFILE_PERIOD_MAX_MS: u32 = 60_000;
 
@@ -185,6 +195,16 @@ struct PiRequest {
     deadline: Instant,
 }
 
+/// A BENCH_COMMUTATION_LOCK read or write waiting on the motor.
+struct LockRequest {
+    cmd: ParameterCommand,
+    motor: usize,
+    /// hall code to write, or None for a read
+    write: Option<i32>,
+    sent: bool,
+    deadline: Instant,
+}
+
 struct Bench {
     mode: BenchMode::Type,
     wheel_mask: u8,
@@ -205,6 +225,9 @@ struct Bench {
     /// when the bench last had a motor on (any mode but off, or armed)
     last_active: Instant,
     pi_request: Option<PiRequest>,
+    lock_request: Option<LockRequest>,
+    /// commutation lock as each motor last reported it
+    locked: [bool; 4],
 }
 
 impl Bench {
@@ -224,13 +247,43 @@ impl Bench {
             disarmed_on_error: false,
             last_active: Instant::now(),
             pi_request: None,
+            lock_request: None,
+            locked: [false; 4],
         }
     }
 
-    fn ceiling(&self) -> i16 {
+    /// Setpoint ceiling for wheel `i` in the current mode.
+    fn ceiling(&self, i: usize) -> i16 {
         match self.mode {
             BenchMode::BENCH_MODE_VOLTAGE_OPEN_LOOP => MAX_SETPOINT_MV,
+            _ if self.locked[i] => LOCKED_MAX_SETPOINT_MA,
             _ => MAX_SETPOINT_MA,
+        }
+    }
+
+    /// True if a wheel under test has commutation locked.
+    fn any_selected_locked(&self) -> bool {
+        (0..4).any(|i| self.wheel_mask & (1 << i) != 0 && self.locked[i])
+    }
+
+    /// Armed time limit in effect.
+    fn effective_timeout_ms(&self) -> u32 {
+        if self.any_selected_locked() {
+            self.timeout_ms.min(LOCKED_ARMED_TIMEOUT_MAX_MS)
+        } else {
+            self.timeout_ms
+        }
+    }
+
+    /// Takes each motor's reported commutation lock. Called every pass, before
+    /// the safety checks.
+    fn update_lock_state(&mut self, motors: &[BenchMotor; 4]) {
+        for (i, m) in motors.iter().enumerate() {
+            let locked = m.read_commutation_locked();
+            if locked != self.locked[i] {
+                defmt::info!("bench: {} commutation lock {}", WHEEL_NAMES[i], if locked { "on" } else { "off" });
+            }
+            self.locked[i] = locked;
         }
     }
 
@@ -239,8 +292,8 @@ impl Bench {
             defmt::warn!("bench: not arming, mode off or no wheels selected");
             return;
         }
-        if self.pi_request.is_some() {
-            defmt::warn!("bench: not arming, a current PI request is in progress");
+        if self.pi_request.is_some() || self.lock_request.is_some() {
+            defmt::warn!("bench: not arming, a motor parameter request is in progress");
             return;
         }
         if !self.armed {
@@ -311,7 +364,10 @@ impl Bench {
         let factor = self.profile_factor(self.elapsed_ms(now));
         for (i, sp) in out.iter_mut().enumerate() {
             if self.wheel_mask & (1 << i) != 0 {
-                *sp = (self.setpoints[i] as f32 * factor) as i16;
+                // clamped again here: a lock the motor drops takes the wheel
+                // back to the unlocked ceiling at once
+                let ceiling = self.ceiling(i);
+                *sp = ((self.setpoints[i] as f32 * factor) as i16).clamp(-ceiling, ceiling);
             }
         }
         out
@@ -332,7 +388,7 @@ impl Bench {
         }
 
         let t_ms = self.elapsed_ms(now);
-        if t_ms >= self.timeout_ms {
+        if t_ms >= self.effective_timeout_ms() {
             self.disarm("armed timeout");
             self.timed_out = true;
             return;
@@ -365,6 +421,9 @@ impl Bench {
         if self.disarmed_on_error {
             bits |= BENCH_STATE_DISARMED_ON_ERROR;
         }
+        if self.any_selected_locked() {
+            bits |= BENCH_STATE_COMMUTATION_LOCK;
+        }
         bits as u8
     }
 
@@ -377,6 +436,9 @@ impl Bench {
     fn handle_parameter(&mut self, cmd: &ParameterCommand, now: Instant) -> Option<ParameterCommand> {
         if cmd.parameter_name == ParameterName::MOTOR_CURRENT_PI {
             return self.start_pi_request(cmd, now);
+        }
+        if cmd.parameter_name == ParameterName::BENCH_COMMUTATION_LOCK {
+            return self.start_lock_request(cmd, now);
         }
 
         let mut resp = *cmd;
@@ -437,7 +499,7 @@ impl Bench {
             ParameterCommandCode::PCC_READ => false,
             _ => return nack(ParameterCommandCode::PCC_NACK_INVALID_TYPE_FOR_NAME),
         };
-        if self.pi_request.is_some() {
+        if self.pi_request.is_some() || self.lock_request.is_some() {
             return nack(ParameterCommandCode::PCC_NACK_NOT_ALLOWED);
         }
 
@@ -539,6 +601,108 @@ impl Bench {
         Some(resp)
     }
 
+    fn start_lock_request(&mut self, cmd: &ParameterCommand, now: Instant) -> Option<ParameterCommand> {
+        let mut resp = *cmd;
+        let mut nack = |code| {
+            resp.command_code = code;
+            Some(resp)
+        };
+
+        if cmd.data_format != ParameterDataFormat::VEC2_F32 {
+            return nack(ParameterCommandCode::PCC_NACK_INVALID_TYPE_FOR_NAME);
+        }
+        let is_write = match cmd.command_code {
+            ParameterCommandCode::PCC_WRITE => true,
+            ParameterCommandCode::PCC_READ => false,
+            _ => return nack(ParameterCommandCode::PCC_NACK_INVALID_TYPE_FOR_NAME),
+        };
+        if self.pi_request.is_some() || self.lock_request.is_some() {
+            return nack(ParameterCommandCode::PCC_NACK_NOT_ALLOWED);
+        }
+
+        // SAFETY: format checked
+        let v = unsafe { cmd.data.vec2_f32 };
+        let Some(motor) = exact_int(v[0]).filter(|i| (0..4).contains(i)) else {
+            return nack(ParameterCommandCode::PCC_NACK_INVALID_VALUE);
+        };
+
+        let write = if is_write {
+            let Some(code) = exact_int(v[1]).filter(|c| (0..=LOCK_HALL_CODE_MAX).contains(c)) else {
+                return nack(ParameterCommandCode::PCC_NACK_INVALID_VALUE);
+            };
+            // the motors must already be off, and have been for a moment
+            if self.armed
+                || self.mode != BenchMode::BENCH_MODE_OFF
+                || now.saturating_duration_since(self.last_active).as_millis() < PI_WRITE_OFF_SETTLE_MS
+            {
+                return nack(ParameterCommandCode::PCC_NACK_NOT_ALLOWED);
+            }
+            Some(code)
+        } else {
+            None
+        };
+
+        defmt::info!(
+            "bench: commutation lock {} for {}: {}",
+            if is_write { "write" } else { "read" },
+            WHEEL_NAMES[motor as usize],
+            write
+        );
+        self.lock_request = Some(LockRequest {
+            cmd: *cmd,
+            motor: motor as usize,
+            write,
+            sent: false,
+            deadline: now + Duration::from_millis(LOCK_REQUEST_TIMEOUT_MS),
+        });
+        None
+    }
+
+    /// Called once per motor command tick (1 kHz): sends the lock read or write,
+    /// then answers the host once the motor reports the value in effect.
+    fn service_lock_request(
+        &mut self,
+        now: Instant,
+        motors: &mut [BenchMotor; 4],
+    ) -> Option<ParameterCommand> {
+        let req = self.lock_request.as_mut()?;
+        let motor = &mut motors[req.motor];
+
+        if !req.sent {
+            motor.clear_commutation_lock_readback();
+            match req.write {
+                Some(code) => motor.send_param_write_i32(CcmParameter::CCM_PARAM_COMMUTATION_LOCK, code),
+                None => motor.send_param_read(CcmParameter::CCM_PARAM_COMMUTATION_LOCK),
+            }
+            req.sent = true;
+            return None;
+        }
+
+        let readback = motor.read_commutation_lock_readback();
+        if readback.is_none() && now < req.deadline {
+            return None;
+        }
+
+        let mut resp = req.cmd;
+        let value = readback.unwrap_or(-1);
+        resp.data.vec2_f32 = [req.motor as f32, value as f32];
+        resp.command_code = if readback.is_none() {
+            ParameterCommandCode::PCC_NACK_NO_RESPONSE
+        } else if req.write.is_some_and(|w| w != value) {
+            ParameterCommandCode::PCC_NACK_INVALID_VALUE
+        } else {
+            ParameterCommandCode::PCC_ACK
+        };
+        defmt::info!(
+            "bench: commutation lock {} reports {} ({})",
+            WHEEL_NAMES[req.motor],
+            value,
+            resp.command_code
+        );
+        self.lock_request = None;
+        Some(resp)
+    }
+
     fn read_torque(&self) -> [f32; 7] {
         [
             self.wheel_mask as f32,
@@ -572,8 +736,8 @@ impl Bench {
         self.mode = mode as u8;
         self.wheel_mask = mask as u8;
 
-        let ceiling = self.ceiling() as f32;
         for i in 0..4 {
+            let ceiling = self.ceiling(i) as f32;
             self.setpoints[i] = v[3 + i].clamp(-ceiling, ceiling) as i16;
         }
 
@@ -773,6 +937,7 @@ async fn main(main_spawner: embassy_executor::Spawner) {
             }
         }
 
+        bench.update_lock_state(&motors);
         bench.safety_checks(now, &motors);
         if bench.armed || bench.mode != BenchMode::BENCH_MODE_OFF {
             bench.last_active = now;
@@ -841,9 +1006,9 @@ async fn main(main_spawner: embassy_executor::Spawner) {
             } else {
                 CURRENT_STEP_MA
             };
-            let ceiling = bench.ceiling();
             for i in 0..4 {
                 if bench.wheel_mask & (1 << i) != 0 {
+                    let ceiling = bench.ceiling(i);
                     let cur = bench.setpoints[i];
                     bench.setpoints[i] = if step_up {
                         cur.saturating_add(step)
@@ -886,6 +1051,9 @@ async fn main(main_spawner: embassy_executor::Spawner) {
                 motor.send_motion_command();
             }
             if let Some(resp) = bench.service_pi_request(now, &mut motors) {
+                usb_link::send_parameter_response(&resp);
+            }
+            if let Some(resp) = bench.service_lock_request(now, &mut motors) {
                 usb_link::send_parameter_response(&resp);
             }
 
@@ -961,6 +1129,7 @@ fn basic_telemetry(seq: u8, motors: &[BenchMotor; 4]) -> BasicTelemetry {
     t.set_motor_br_hall_error(motors[2].check_hall_error() as u32);
     t.set_motor_fr_general_error(motors[3].read_is_error() as u32);
     t.set_motor_fr_hall_error(motors[3].check_hall_error() as u32);
+    t.set_motor_commutation_lock(motors.iter().any(|m| m.read_commutation_locked()) as u32);
     t
 }
 

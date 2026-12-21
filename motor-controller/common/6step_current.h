@@ -145,6 +145,13 @@ bool pwm6step_current_pi_constants_valid(const FixedPointS12F4_PiConstants_t *c)
 // anti_jitter_thresh; the caller's value is ignored.
 bool pwm6step_set_current_pi_constants(const FixedPointS12F4_PiConstants_t *c);
 void pwm6step_get_current_pi_constants(FixedPointS12F4_PiConstants_t *out);
+
+// Commutation lock, profiling only (CCM_PARAM_COMMUTATION_LOCK): 0 off, or the
+// hall code 1..6 whose step to hold regardless of rotor position. Refused
+// (returns false) while the output is on or for codes above 6. The caller caps
+// current while locked.
+bool pwm6step_set_commutation_lock(uint8_t hall_code);
+uint8_t pwm6step_get_commutation_lock();
 void pwm6step_set_duty_cycle(int16_t duty_cycle);
 void pwm6step_set_duty_cycle_f(float duty_cycle_pct);
 void pwm6step_set_voltage(int16_t voltage_mv);

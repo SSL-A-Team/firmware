@@ -9,6 +9,7 @@ example bench-wheel-torque) and reports, per second and at the end:
   - BenchTelemetry packets whose timestamp does not match an ExtendedTelemetry
   - robot id from HelloRequest
   - torque_limited frames per wheel
+  - commutation lock frames per wheel, and the BasicTelemetry lock bit
 
 By default it only reads. --read-params reads the bench parameters. Writing
 parameters (which can arm the wheels) needs --write-torque / --write-profile.
@@ -55,8 +56,13 @@ WHEELS = ["FL", "BL", "BR", "FR"]
 PCC_READ, PCC_WRITE, PCC_ACK = 0, 1, 2
 PCC_NAMES = {0: "READ", 1: "WRITE", 2: "ACK", 3: "NACK_INVALID_NAME", 4: "NACK_INVALID_TYPE_FOR_NAME",
              5: "NACK_INVALID_VALUE", 6: "NACK_NOT_ALLOWED", 7: "NACK_NO_RESPONSE"}
-VEC4_F32, VEC5_F32, VEC7_F32 = 3, 4, 6
-BENCH_WHEEL_TORQUE, BENCH_WHEEL_PROFILE, MOTOR_CURRENT_PI = 32, 33, 34
+VEC2_F32, VEC4_F32, VEC5_F32, VEC7_F32 = 1, 3, 4, 6
+BENCH_WHEEL_TORQUE, BENCH_WHEEL_PROFILE, MOTOR_CURRENT_PI, BENCH_COMMUTATION_LOCK = 32, 33, 34, 35
+# ExtendedTelemetry wheel_current_sense[4] (16 B each); cs_flags is at +12
+CS_FLAGS_OFFSETS = [276 + 16 * i + 12 for i in range(4)]
+CCM_CS_FLAG_COMMUTATION_LOCK = 1 << 5
+# BasicTelemetry: the u32 bitfield word at offset 4, motor_commutation_lock is bit 27
+BASIC_COMMUTATION_LOCK_BIT = 27
 
 
 def cobs_encode(data: bytes) -> bytes:
@@ -126,6 +132,10 @@ def main():
     ap.add_argument("--read-current-pi", type=int, metavar="MOTOR", help="read a motor's current PI (0 FL .. 3 FR)")
     ap.add_argument("--write-current-pi", type=int, nargs=5, metavar=("MOTOR", "KP", "KI", "ILIM", "ANTIJITTER"),
                     help="raw fixed point (see scripts/current_pi.py); bench must be off and disarmed")
+    ap.add_argument("--read-commutation-lock", type=int, metavar="MOTOR",
+                    help="read a motor's commutation lock (0 FL .. 3 FR)")
+    ap.add_argument("--write-commutation-lock", type=int, nargs=2, metavar=("MOTOR", "HALL_CODE"),
+                    help="hold a motor's commutation at hall code 1..6, or 0 to unlock; bench must be off and disarmed")
     args = ap.parse_args()
 
     port = args.port or find_port()
@@ -146,6 +156,11 @@ def main():
         motor, *raw = args.write_current_pi
         current_pi.describe(f"writing motor {motor}", current_pi.RawPi(*raw).check())
         to_send.append(parameter_command(PCC_WRITE, VEC5_F32, MOTOR_CURRENT_PI, [float(motor)] + [float(v) for v in raw]))
+    if args.read_commutation_lock is not None:
+        to_send.append(parameter_command(PCC_READ, VEC2_F32, BENCH_COMMUTATION_LOCK, [float(args.read_commutation_lock)]))
+    if args.write_commutation_lock:
+        to_send.append(parameter_command(PCC_WRITE, VEC2_F32, BENCH_COMMUTATION_LOCK,
+                                         [float(v) for v in args.write_commutation_lock]))
     for p in to_send:
         ser.write(build_packet(CC_ROBOT_PARAMETER_COMMAND, p))
 
@@ -156,6 +171,8 @@ def main():
     last_ext_ts = None
     ext_ts_seen = set()
     tlim = [0, 0, 0, 0]
+    locked = [0, 0, 0, 0]
+    basic_locked = 0
     robot_ids = set()
     rx_bytes = 0
 
@@ -219,6 +236,9 @@ def main():
                     (bits,) = struct.unpack_from("<H", data, off)
                     if bits >> TORQUE_LIMITED_BIT & 1:
                         tlim[w] += 1
+                for w, off in enumerate(CS_FLAGS_OFFSETS):
+                    if data[off] & CCM_CS_FLAG_COMMUTATION_LOCK:
+                        locked[w] += 1
             elif code == CC_BENCH_TELEMETRY:
                 if length != BENCH_SIZE:
                     size_errors += 1
@@ -226,12 +246,16 @@ def main():
                 lo, hi = struct.unpack_from("<II", data)
                 if ((hi << 32) | lo) not in ext_ts_seen:
                     bench_unpaired += 1
+            elif code == CC_TELEMETRY:
+                (word,) = struct.unpack_from("<I", data, 4)
+                if word >> BASIC_COMMUTATION_LOCK_BIT & 1:
+                    basic_locked += 1
             elif code == CC_HELLO_REQ:
                 robot_ids.add(data[0])
             elif code == CC_ROBOT_PARAMETER_COMMAND:
                 cc, fmt, name = struct.unpack_from("<BBB", data)
                 vals = struct.unpack_from("<7f", data, 4)
-                n = {VEC4_F32: 4, VEC5_F32: 5, VEC7_F32: 7}.get(fmt, 7)
+                n = {VEC2_F32: 2, VEC4_F32: 4, VEC5_F32: 5, VEC7_F32: 7}.get(fmt, 7)
                 print(f"param {name}: {PCC_NAMES.get(cc, cc)} {[round(v, 3) for v in vals[:n]]}")
                 if name == MOTOR_CURRENT_PI and cc == PCC_ACK:
                     current_pi.describe(f"motor {int(vals[0])} reports", current_pi.RawPi(*(int(v) for v in vals[1:5])))
@@ -255,6 +279,8 @@ def main():
     print(f"extended gaps > {args.gap_us} us: {gaps}, largest step {max_step_us} us")
     print(f"bench packets without a matching extended timestamp: {bench_unpaired}")
     print("torque_limited frames: " + ", ".join(f"{w} {n}" for w, n in zip(WHEELS, tlim)))
+    print("commutation lock frames: " + ", ".join(f"{w} {n}" for w, n in zip(WHEELS, locked))
+          + f"; basic telemetry lock bit {basic_locked}")
     ok = crc_errors == 0 and framing_errors == 0 and gaps == 0 and counts[CC_CONTROL_DEBUG_TELEMETRY] > 0
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1

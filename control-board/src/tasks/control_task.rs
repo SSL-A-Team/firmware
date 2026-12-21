@@ -142,6 +142,8 @@ pub struct ControlTask<
     last_kicker_telemetry: KickerTelemetry,
 
     ticks_since_basic_telem: usize,
+    /// a wheel reported commutation lock on the last pass, so it is logged once
+    commutation_lock_seen: bool,
     ticks_since_extended_telem: usize,
 
     sched_lag_err_limiter: RateLimiter,
@@ -195,6 +197,7 @@ impl<
             last_power_telemetry: Default::default(),
             last_kicker_telemetry: Default::default(),
             ticks_since_basic_telem: 0,
+            commutation_lock_seen: false,
             ticks_since_extended_telem: 0,
             sched_lag_err_limiter: RateLimiter::new(Duration::from_millis(
                 ERROR_TELEM_RATE_LIMIT_MS,
@@ -252,6 +255,17 @@ impl<
             .dribbler_motor
             .hall_disconnected_error() as u32;
 
+        // commutation lock is a profiling-only motor mode; any wheel reporting it
+        // here is a bug, so it goes to the software stack in basic telemetry
+        let motor_commutation_lock = self.motor_fl.read_commutation_locked()
+            || self.motor_bl.read_commutation_locked()
+            || self.motor_br.read_commutation_locked()
+            || self.motor_fr.read_commutation_locked();
+        if motor_commutation_lock && !self.commutation_lock_seen {
+            defmt::error!("a wheel motor reports commutation lock, a profiling-only mode");
+        }
+        self.commutation_lock_seen = motor_commutation_lock;
+
         let state_est = robot_controller.control_context.state_estimate;
         let vel_local = robot_controller.control_context.state_estimate_vel_local;
 
@@ -289,6 +303,7 @@ impl<
                 false as u32, // chipper available
                 (!cur_state.kicker_inop && self.last_kicker_telemetry.error_detected() == 0) as u32,
                 (self.last_command.reset_controller() != 0) as u32,
+                motor_commutation_lock as u32,
                 Default::default(),
             ),
             battery_percent: self.last_power_telemetry.battery_info.battery_pct as u16,

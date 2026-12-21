@@ -64,6 +64,10 @@ static FixedPointS12F4_PiController_t current_controller;
 // be updated at runtime (pwm6step_set_current_pi_constants)
 static FixedPointS12F4_PiConstants_t current_pi_constants;
 
+// Commutation lock (CCM_PARAM_COMMUTATION_LOCK), profiling only: 0 off, or the
+// hall code 1..6 whose commutation step is driven regardless of the halls.
+static volatile uint8_t commutation_lock_hall = 0;
+
 static volatile uint16_t measured_current = 0;
 static volatile uint16_t measured_vbus_voltage = 0;
 static volatile uint16_t last_voltage_command_mv = 0;
@@ -638,6 +642,10 @@ void pwm6step_update_current_estimates() {
         flags |= CCM_CS_FLAG_VEL_EST_VALID;
     }
 
+    if (commutation_lock_hall != 0) {
+        flags |= CCM_CS_FLAG_COMMUTATION_LOCK;
+    }
+
     cs_vel_est_used_drads = vel_drads;
 
     if (motor_output_enabled) {
@@ -732,10 +740,24 @@ void DMA1_Channel1_IRQHandler() {
     Uint32FixedPoint_t qtz_current = (avg_current * S0F16_4096_OVER_9000) >> 16;
 
     // update PID, maps current to voltage
-    fxptpi_calculate(&current_controller, qtz_current, 0);
-    Int32FixedPoint_t voltage_sp = fxptpi_get_output(&current_controller);
-    if (voltage_sp < 0) {
-        voltage_sp = 0;
+    //
+    // Only while the loop is driving the motor. With the output off (or in duty
+    // or voltage mode) the measured current is ~0, so any setpoint left in the
+    // controller is a standing error, and integrating it winds eI up to kI_max
+    // (full scale) within tens of ms. The next enable then starts at full bus
+    // voltage until eI unwinds: on the bench, 9 A for ~3 ms against a 380 mA
+    // setpoint. Holding the controller at rest makes every enable start from 0.
+    Int32FixedPoint_t voltage_sp = 0;
+    if (motor_control_mode == CURRENT && motor_output_enabled) {
+        fxptpi_calculate(&current_controller, qtz_current, 0);
+        voltage_sp = fxptpi_get_output(&current_controller);
+        if (voltage_sp < 0) {
+            voltage_sp = 0;
+        }
+    } else {
+        current_controller.eI = 0;
+        current_controller.output = 0;
+        current_controller.overload = false;
     }
 
     // TODO scale voltage_sp back up to 25200mV
@@ -935,6 +957,10 @@ static void set_commutation_for_hall(uint8_t hall_state, bool estop) {
         commutation_values = cw_commutation_table[ESTOP_COMMUTATION_INDEX];
     } else if (!motor_output_enabled) {
         commutation_values = cw_commutation_table[COAST_COMMUTATION_INDEX];
+    } else if (commutation_lock_hall != 0) {
+        // profiling: hold one step whatever the rotor does. Direction does not
+        // apply; the step's field is fixed and the current is a magnitude.
+        commutation_values = cw_commutation_table[commutation_lock_hall];
     } else {
         if (commanded_motor_direction == CLOCKWISE) {
             commutation_values = cw_commutation_table[hall_state];
@@ -1141,6 +1167,8 @@ void pwm6step_set_duty_cycle(int16_t duty_cycle) {
 
     // public function was called, set control mode to duty direct
     motor_control_mode = DUTY;
+    // leaving current mode: drop the current setpoint so it can't come back stale
+    fxptpi_setpoint(&current_controller, 0);
 
     uint16_t duty_cycle_abs = abs(duty_cycle);
     bool was_enabled = motor_output_enabled;
@@ -1192,6 +1220,8 @@ void pwm6step_set_voltage(int16_t voltage_mv) {
 
     // public function was called, set control mode to voltage
     motor_control_mode = VOLTAGE;
+    // leaving current mode: drop the current setpoint so it can't come back stale
+    fxptpi_setpoint(&current_controller, 0);
 
     uint16_t abs_voltage_mv = (uint16_t) abs((int) voltage_mv);
     bool was_enabled = motor_output_enabled;
@@ -1253,6 +1283,19 @@ bool pwm6step_set_current_pi_constants(const FixedPointS12F4_PiConstants_t *c) {
     __enable_irq();
 
     return true;
+}
+
+bool pwm6step_set_commutation_lock(uint8_t hall_code) {
+    // only with the output off, so the step never changes under current
+    if (motor_output_enabled || hall_code > 6) {
+        return false;
+    }
+    commutation_lock_hall = hall_code;
+    return true;
+}
+
+uint8_t pwm6step_get_commutation_lock() {
+    return commutation_lock_hall;
 }
 
 void pwm6step_get_current_pi_constants(FixedPointS12F4_PiConstants_t *out) {
