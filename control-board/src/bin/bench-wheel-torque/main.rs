@@ -219,7 +219,8 @@ impl Bench {
     }
 
     fn elapsed_ms(&self, now: Instant) -> u32 {
-        (now - self.armed_at).as_millis() as u32
+        // armed_at can be later than `now`: arm() stamps it mid-pass
+        now.saturating_duration_since(self.armed_at).as_millis() as u32
     }
 
     fn profile_running(&self) -> bool {
