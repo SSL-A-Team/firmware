@@ -152,6 +152,13 @@ void pwm6step_get_current_pi_constants(FixedPointS12F4_PiConstants_t *out);
 // current while locked.
 bool pwm6step_set_commutation_lock(uint8_t hall_code);
 uint8_t pwm6step_get_commutation_lock();
+
+// Current loop moving average length (CCM_PARAM_CURRENT_FILTER_LEN): a power of
+// two from CCM_CURRENT_FILTER_LEN_MIN to CCM_CURRENT_FILTER_LEN_MAX. Refused
+// (returns false) while the output is on or for any other value. A change
+// empties the filter and resets the current PI state.
+bool pwm6step_set_current_filter_len(uint32_t len);
+uint32_t pwm6step_get_current_filter_len();
 void pwm6step_set_duty_cycle(int16_t duty_cycle);
 void pwm6step_set_duty_cycle_f(float duty_cycle_pct);
 void pwm6step_set_voltage(int16_t voltage_mv);

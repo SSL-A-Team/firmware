@@ -477,9 +477,17 @@ void TIM2_IRQHandler()
 static uint16_t voltage_filter[4];
 static size_t voltage_filter_index = 0;
 
-static uint16_t current_filter[32];
+// Moving average of the control tap. Its length is live
+// (CCM_PARAM_CURRENT_FILTER_LEN): any power of two up to the buffer size, held
+// as a mask and a shift so the interrupt never divides (no hardware divide on
+// the M0). Changed only with the output off, by
+// pwm6step_set_current_filter_len().
+static uint16_t current_filter[CCM_CURRENT_FILTER_LEN_MAX];
 static size_t current_filter_ind = 0;
 static uint32_t current_filter_sum = 0;
+static uint32_t current_filter_mask = CCM_CURRENT_FILTER_LEN_DEFAULT - 1;
+static uint32_t current_filter_shift = 5;
+_Static_assert((1U << 5) == CCM_CURRENT_FILTER_LEN_DEFAULT, "current_filter_shift initializer");
 // free-running count of PWM periods (current-loop ISR invocations), a timebase for
 // the main loop that stays correct when a loop iteration overruns 1 ms
 static volatile uint32_t pwm_period_count = 0;
@@ -488,7 +496,6 @@ static uint32_t voltage_filter_sum = 0;
 // needs no software divide per PWM period
 static uint32_t duty_per_mv_s0f16 = 0;
 
-#define CURRENT_FILTER_LEN (sizeof(current_filter) / sizeof(current_filter[0]))
 #define VOLTAGE_FILTER_LEN (sizeof(voltage_filter) / sizeof(voltage_filter[0]))
 
 static volatile size_t double_buffer_ind = 0;
@@ -709,16 +716,15 @@ void DMA1_Channel1_IRQHandler() {
         current_measurement = 9000;
     }
 
-    // this is a 2.2kHz bandwidth filter with sampling freq of 40kHz
-
-    // filter current
+    // filter current: moving average of current_filter_mask + 1 samples at
+    // 40 kHz, delay (N - 1) / 2 samples (388 us at the default N = 32)
     // running sum: O(1) per sample instead of re-summing all taps (this ISR runs at
     // 40 kHz on an M0 and was using ~75% of the CPU)
     current_filter_sum += (uint32_t) current_measurement - current_filter[current_filter_ind];
     current_filter[current_filter_ind++] = (uint16_t) current_measurement;
-    current_filter_ind &= (CURRENT_FILTER_LEN - 1);
+    current_filter_ind &= current_filter_mask;
 
-    Uint32FixedPoint_t avg_current = current_filter_sum / CURRENT_FILTER_LEN;
+    Uint32FixedPoint_t avg_current = current_filter_sum >> current_filter_shift;
 
     measured_current = avg_current;
 
@@ -1296,6 +1302,39 @@ bool pwm6step_set_commutation_lock(uint8_t hall_code) {
 
 uint8_t pwm6step_get_commutation_lock() {
     return commutation_lock_hall;
+}
+
+bool pwm6step_set_current_filter_len(uint32_t len) {
+    uint32_t shift = 0;
+    while ((1U << shift) < len) {
+        shift++;
+    }
+    // a power of two in range, and only with the output off: the average
+    // restarts from empty, which would be a current step under load
+    if (motor_output_enabled || len < CCM_CURRENT_FILTER_LEN_MIN
+            || len > CCM_CURRENT_FILTER_LEN_MAX || (1U << shift) != len) {
+        return false;
+    }
+
+    __disable_irq();
+    for (size_t i = 0; i < CCM_CURRENT_FILTER_LEN_MAX; i++) {
+        current_filter[i] = 0;
+    }
+    current_filter_ind = 0;
+    current_filter_sum = 0;
+    current_filter_mask = len - 1;
+    current_filter_shift = shift;
+    // gains are tuned for one filter delay; start the loop from rest
+    current_controller.eI = 0;
+    current_controller.output = 0;
+    current_controller.overload = false;
+    __enable_irq();
+
+    return true;
+}
+
+uint32_t pwm6step_get_current_filter_len() {
+    return current_filter_mask + 1;
 }
 
 void pwm6step_get_current_pi_constants(FixedPointS12F4_PiConstants_t *out) {

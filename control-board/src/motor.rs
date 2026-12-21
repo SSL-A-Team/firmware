@@ -25,6 +25,17 @@ use ateam_common_packets::bindings::{
     CCM_CS_FLAG_VEL_SRC_EXT,
 };
 
+/// The current loop's integer parameters, in the order the bench reads and
+/// writes them (MOTOR_CURRENT_PI): the PI constants, then the filter length.
+pub const CURRENT_LOOP_PARAM_COUNT: usize = 5;
+pub const CURRENT_LOOP_PARAMS: [CcmParameter::Type; CURRENT_LOOP_PARAM_COUNT] = [
+    CcmParameter::CCM_PARAM_CURRENT_PI_CONTROLLER_GAIN_P,
+    CcmParameter::CCM_PARAM_CURRENT_PI_CONTROLLER_GAIN_I,
+    CcmParameter::CCM_PARAM_CURRENT_PI_CONTROLLER_ERR_ILIM,
+    CcmParameter::CCM_PARAM_CURRENT_PI_CONTROLLER_ANTIJITTER,
+    CcmParameter::CCM_PARAM_CURRENT_FILTER_LEN,
+];
+
 pub struct CurrentControlledMotor<
     'a,
     const LEN_RX: usize,
@@ -40,9 +51,9 @@ pub struct CurrentControlledMotor<
     current_state: CcmTelemetry,
     current_sense_state: CcmCurrentSenseTelemetry,
     current_params_state: CcmParameterPacket,
-    /// last value the motor reported for each current PI parameter
-    /// (CCM_PARAM_CURRENT_PI_CONTROLLER_GAIN_P .. _ANTIJITTER), raw fixed point
-    current_pi_readback: [Option<i32>; 4],
+    /// last value the motor reported for each current loop parameter, in
+    /// CURRENT_LOOP_PARAMS order, raw fixed point
+    current_pi_readback: [Option<i32>; CURRENT_LOOP_PARAM_COUNT],
     /// last CCM_PARAM_COMMUTATION_LOCK value the motor reported
     commutation_lock_readback: Option<i32>,
     current_state_seq_num: u8,
@@ -89,7 +100,7 @@ impl<
             current_state: start_state,
             current_sense_state: Default::default(),
             current_params_state: Default::default(),
-            current_pi_readback: [None; 4],
+            current_pi_readback: [None; CURRENT_LOOP_PARAM_COUNT],
             commutation_lock_readback: None,
             current_state_seq_num: 0,
             torque_limit: 0.0,
@@ -134,7 +145,7 @@ impl<
             current_state: start_state,
             current_sense_state: Default::default(),
             current_params_state: Default::default(),
-            current_pi_readback: [None; 4],
+            current_pi_readback: [None; CURRENT_LOOP_PARAM_COUNT],
             commutation_lock_readback: None,
             current_state_seq_num: 0,
             torque_limit: 0.0,
@@ -376,10 +387,10 @@ impl<
                     trace!("Received parameter response packet");
                     debug!("Parameter response data: {:?}", buf);
                     self.current_params_state = mrp.data.params;
-                    let param = mrp.data.params.parameter as usize;
-                    if param < self.current_pi_readback.len() {
-                        self.current_pi_readback[param] = Some(mrp.data.params.value.val_i32);
-                    } else if param == CcmParameter::CCM_PARAM_COMMUTATION_LOCK as usize {
+                    let param = mrp.data.params.parameter;
+                    if let Some(i) = CURRENT_LOOP_PARAMS.iter().position(|&p| p == param) {
+                        self.current_pi_readback[i] = Some(mrp.data.params.value.val_i32);
+                    } else if param == CcmParameter::CCM_PARAM_COMMUTATION_LOCK {
                         self.commutation_lock_readback = Some(mrp.data.params.value.val_i32);
                     }
                 }
@@ -481,15 +492,15 @@ impl<
         self.send_param_i32(parameter, CcmParameterOperation::CCM_PARAMOP_READ, 0);
     }
 
-    /// Last current PI parameter values the motor reported, raw fixed point,
-    /// indexed by CcmParameter (GAIN_P, GAIN_I, ERR_ILIM, ANTIJITTER).
-    pub fn read_current_pi_readback(&self) -> [Option<i32>; 4] {
+    /// Last current loop parameter values the motor reported, raw fixed point,
+    /// in CURRENT_LOOP_PARAMS order.
+    pub fn read_current_pi_readback(&self) -> [Option<i32>; 5] {
         self.current_pi_readback
     }
 
-    /// Forget reported current PI values, so the next replies can be told apart.
+    /// Forget reported current loop values, so the next replies can be told apart.
     pub fn clear_current_pi_readback(&mut self) {
-        self.current_pi_readback = [None; 4];
+        self.current_pi_readback = [None; CURRENT_LOOP_PARAM_COUNT];
     }
 
     pub fn send_motion_command(&mut self) {
