@@ -4,7 +4,7 @@ use defmt::Format;
 use embassy_futures::select::select;
 use embassy_stm32::usart;
 use embassy_time::{Instant, Timer};
-use heapless::{String, Vec};
+use heapless::{Deque, String, Vec};
 
 use crate::uart::queue::{IdleBufferedUart, UartReadQueue, UartWriteQueue};
 use ateam_lib_crossarch::queue;
@@ -82,9 +82,15 @@ pub struct NoraW36x<
     // mid-event, so +UESODB events arrive split across buffers, prefixed with \r\n, or
     // packed behind write acks. Events are reassembled here from the byte stream.
     rx_accum: RefCell<Vec<u8, RX_ACCUM_LEN>>,
+    // Complete data events that arrived while an AT response was being awaited, held for
+    // try_read_data_binary.
+    rx_pending: RefCell<Deque<Vec<u8, RX_PENDING_PAYLOAD_MAX>, RX_PENDING_DEPTH>>,
 }
 
 const RX_ACCUM_LEN: usize = 2048;
+// Largest payload the module delivers in one data event (AT+USOWB / +UESODB limit).
+const RX_PENDING_PAYLOAD_MAX: usize = 1460;
+const RX_PENDING_DEPTH: usize = 4;
 const UESODB_PREFIX: &[u8] = b"+UESODB";
 // Longest header between the event prefix and the 0x01 marker (+UESODBF carries ip,port).
 const UESODB_MAX_HEADER_LEN: usize = 64;
@@ -131,24 +137,39 @@ fn rx_accum_consume(accum: &mut Vec<u8, RX_ACCUM_LEN>, n: usize) {
     accum.truncate(remaining);
 }
 
+/// Length of the longest tail of `accum` that could be the start of an event prefix split
+/// across buffers.
+fn partial_prefix_len(accum: &[u8]) -> usize {
+    (1..UESODB_PREFIX.len().min(accum.len() + 1))
+        .rev()
+        .find(|&n| accum[accum.len() - n..] == UESODB_PREFIX[..n])
+        .unwrap_or(0)
+}
+
 /// Find the next complete +UESODB / +UESODBF event in the accumulator.
 ///
-/// Bytes before the event (\r\n, write acks, OK, other URCs) are discarded. Returns the
-/// payload range of a complete event at the front of the accumulator, or None if more
-/// bytes are needed. A trailing partial event is kept for the next call.
-fn rx_accum_next_event(accum: &mut Vec<u8, RX_ACCUM_LEN>) -> Option<(usize, usize)> {
+/// Bytes that are not part of an event (\r\n, write acks, OK, other URCs) are passed to
+/// `on_other` and removed. Returns the payload range of a complete event at the front of
+/// the accumulator, or None if more bytes are needed. A trailing partial event is kept for
+/// the next call.
+fn rx_accum_next_event(
+    accum: &mut Vec<u8, RX_ACCUM_LEN>,
+    on_other: &mut impl FnMut(&[u8]),
+) -> Option<(usize, usize)> {
     loop {
         let Some(start) = accum
             .windows(UESODB_PREFIX.len())
             .position(|w| w == UESODB_PREFIX)
         else {
-            // Keep a tail that could be the start of a prefix split across buffers.
-            let keep = accum.len().min(UESODB_PREFIX.len() - 1);
-            let drop = accum.len() - keep;
-            rx_accum_consume(accum, drop);
+            let drop = accum.len() - partial_prefix_len(accum);
+            if drop > 0 {
+                on_other(&accum[..drop]);
+                rx_accum_consume(accum, drop);
+            }
             return None;
         };
         if start > 0 {
+            on_other(&accum[..start]);
             rx_accum_consume(accum, start);
         }
 
@@ -160,6 +181,7 @@ fn rx_accum_next_event(accum: &mut Vec<u8, RX_ACCUM_LEN>) -> Option<(usize, usiz
             (Some(b'F'), None) => return None,
             (Some(b'F'), Some(b':')) => 9,
             _ => {
+                on_other(&accum[..1]);
                 rx_accum_consume(accum, 1);
                 continue;
             }
@@ -185,6 +207,7 @@ fn rx_accum_next_event(accum: &mut Vec<u8, RX_ACCUM_LEN>) -> Option<(usize, usiz
             Some(m) if !corrupt => m,
             None if !corrupt && accum.len() - header_start < UESODB_MAX_HEADER_LEN => return None,
             _ => {
+                on_other(&accum[..1]);
                 rx_accum_consume(accum, 1);
                 continue;
             }
@@ -211,7 +234,9 @@ fn rx_accum_next_event(accum: &mut Vec<u8, RX_ACCUM_LEN>) -> Option<(usize, usiz
                 .position(|w| w == USOWB_ACK_SUFFIX)
             {
                 Some(pos) => {
-                    rx_accum_remove(accum, ack_start, pos + USOWB_ACK_SUFFIX.len());
+                    let ack_len = pos + USOWB_ACK_SUFFIX.len();
+                    on_other(&accum[ack_start..ack_start + ack_len]);
+                    rx_accum_remove(accum, ack_start, ack_len);
                     continue;
                 }
                 None if ack_window.len() < USOWB_ACK_MAX_LEN => return None,
@@ -220,6 +245,7 @@ fn rx_accum_next_event(accum: &mut Vec<u8, RX_ACCUM_LEN>) -> Option<(usize, usiz
         }
         let data_end = data_start + data_len;
         if data_len == 0 || data_end > RX_ACCUM_LEN {
+            on_other(&accum[..1]);
             rx_accum_consume(accum, 1);
             continue;
         }
@@ -252,6 +278,7 @@ impl<
             uart,
             data_mode: Cell::new(DataMode::BufferedMode),
             rx_accum: RefCell::new(Vec::new()),
+            rx_pending: RefCell::new(Deque::new()),
         }
     }
 
@@ -784,7 +811,8 @@ impl<
     async fn wait_send_ack(&self, intended_len: usize) -> Result<(), NoraRadioError> {
         // Read +USOWB:<socket_handle>,<written_length>\r\nOK\r\n response and validate written length.
         // Must also see OK\r\n before returning so the trailing OK is not left in the queue.
-        // 100ms timeout guards against NORA becoming unresponsive (socket failure, firmware hang).
+        // The timeout guards against NORA becoming unresponsive (socket failure, firmware hang).
+        // Acks usually arrive within ~4 ms but can take well over 7 ms under load.
         let ack_future = self.read_response_raw::<64, _, _>(|accum| {
             if accum.windows(5).any(|w| w == b"ERROR") {
                 return Some(Err(NoraRadioError::SocketWriteFailed));
@@ -818,7 +846,7 @@ impl<
             }
             None
         });
-        match select(ack_future, Timer::after_millis(7)).await {
+        match select(ack_future, Timer::after_millis(20)).await {
             embassy_futures::select::Either::First(r) => r?,
             embassy_futures::select::Either::Second(_) => {
                 defmt::warn!("NoraW36x - wait_send_ack timed out (NORA unresponsive)");
@@ -894,12 +922,47 @@ impl<
     }
 
     pub fn can_read_data(&self) -> bool {
-        self.reader.can_dequque() || !self.rx_accum.borrow().is_empty()
+        self.reader.can_dequque()
+            || !self.rx_accum.borrow().is_empty()
+            || !self.rx_pending.borrow().is_empty()
     }
 
-    /// Discard any partially received data events (e.g. when the socket changes).
+    /// Discard any partially received or set-aside data events (e.g. when the socket changes).
     pub fn clear_rx_accum(&self) {
         self.rx_accum.borrow_mut().clear();
+        self.rx_pending.borrow_mut().clear();
+    }
+
+    /// Append received bytes to the data-phase stream, setting aside complete data events
+    /// and passing all other bytes (command responses, acks, URCs) to `on_other`.
+    fn feed_rx_stream(&self, buf: &[u8], mut on_other: impl FnMut(&[u8])) {
+        let mut accum = self.rx_accum.borrow_mut();
+        if accum.extend_from_slice(buf).is_err() {
+            defmt::warn!(
+                "NoraW36x - receive stream overflow, discarding {} bytes",
+                accum.len()
+            );
+            accum.clear();
+            let _ = accum.extend_from_slice(buf);
+        }
+        while let Some((data_start, data_end)) = rx_accum_next_event(&mut accum, &mut on_other) {
+            let mut pending = self.rx_pending.borrow_mut();
+            if pending.is_full() {
+                defmt::warn!("NoraW36x - pending data events full, dropping oldest");
+                pending.pop_front();
+            }
+            match Vec::from_slice(&accum[data_start..data_end]) {
+                Ok(payload) => {
+                    let _ = pending.push_back(payload);
+                }
+                Err(_) => defmt::warn!(
+                    "NoraW36x - data event of {} bytes too large, dropping",
+                    data_end - data_start
+                ),
+            }
+            drop(pending);
+            rx_accum_consume(&mut accum, data_end);
+        }
     }
 
     /// Discard everything received so far (accumulator and queued UART buffers), e.g.
@@ -940,12 +1003,20 @@ impl<
     /// Queued UART buffers are reassembled into a byte stream (see `rx_accum`) so events
     /// split across buffers or packed behind other output are not lost. Returns the data
     /// of the next complete event via the provided callback, or None if none is complete.
+    /// Events that arrived while an AT response was being awaited are delivered first.
     pub fn try_read_data_binary<RET, FN>(&self, fn_read: FN) -> Result<Option<RET>, NoraRadioError>
     where
         FN: FnOnce(&[u8]) -> RET,
     {
+        let pending = self.rx_pending.borrow_mut().pop_front();
+        if let Some(payload) = pending {
+            return Ok(Some(fn_read(&payload)));
+        }
+
         loop {
-            let event = rx_accum_next_event(&mut self.rx_accum.borrow_mut());
+            let event = rx_accum_next_event(&mut self.rx_accum.borrow_mut(), &mut |other| {
+                defmt::trace!("NoraW36x - skipping non-data rx bytes: {:?}", other);
+            });
             if let Some((data_start, data_end)) = event {
                 let ret = fn_read(&self.rx_accum.borrow()[data_start..data_end]);
                 rx_accum_consume(&mut self.rx_accum.borrow_mut(), data_end);
@@ -1151,16 +1222,26 @@ impl<
                 self.reader
                     .dequeue(|buf| {
                         defmt::trace!("read_response_raw: {:?}", buf);
-                        // Data events can arrive while waiting for a response; keep the
-                        // newest bytes so a trailing OK/ERROR is never dropped on overflow.
-                        let buf = &buf[buf.len().saturating_sub(N)..];
-                        let overflow = (accum.len() + buf.len()).saturating_sub(N);
-                        if overflow > 0 {
-                            let remaining = accum.len() - overflow;
-                            accum.copy_within(overflow.., 0);
-                            accum.truncate(remaining);
+                        // Keep the newest bytes so a trailing OK/ERROR is never dropped on
+                        // overflow.
+                        let mut push = |buf: &[u8]| {
+                            let buf = &buf[buf.len().saturating_sub(N)..];
+                            let overflow = (accum.len() + buf.len()).saturating_sub(N);
+                            if overflow > 0 {
+                                let remaining = accum.len() - overflow;
+                                accum.copy_within(overflow.., 0);
+                                accum.truncate(remaining);
+                            }
+                            let _ = accum.extend_from_slice(buf);
+                        };
+                        // In direct binary mode data events can arrive while waiting for a
+                        // response. Set them aside for try_read_data_binary instead of losing
+                        // them, and keep their payload out of the response match.
+                        if self.data_mode.get() == DataMode::DirectBinaryMode {
+                            self.feed_rx_stream(buf, push);
+                        } else {
+                            push(buf);
                         }
-                        let _ = accum.extend_from_slice(buf);
                     })
                     .await;
                 if let Some(result) = f(&accum) {
