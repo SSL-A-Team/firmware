@@ -40,6 +40,11 @@ use credentials::public_credentials::wifi::{wifi_credentials, WifiCredentialIndi
 
 use defmt_rtt as _;
 
+#[cfg(not(feature = "no-private-credentials"))]
+const PROFILE_WIFI_INDEX: usize = WifiCredentialIndices::ATeamField as usize;
+#[cfg(feature = "no-private-credentials")]
+const PROFILE_WIFI_INDEX: usize = WifiCredentialIndices::DummyField as usize;
+
 // Match DIP switch 3 default (true = flow control enabled).
 // Set false if DIP switch 3 is off on your board.
 pub const USE_FLOW_CONTROL: bool = true;
@@ -139,7 +144,7 @@ async fn main(_main_spawner: embassy_executor::Spawner) {
 
     defmt::info!("UART queues started, entering connection loop");
 
-    'uart: loop {
+    loop {
         // --- UART ---
         defmt::info!("connecting UART...");
         loop {
@@ -164,7 +169,7 @@ async fn main(_main_spawner: embassy_executor::Spawner) {
             // --- WiFi ---
             defmt::info!("connecting WiFi...");
             loop {
-                let cred = wifi_credentials[WifiCredentialIndices::ATeamField as usize];
+                let cred = wifi_credentials[PROFILE_WIFI_INDEX];
                 match radio.connect_to_network(cred, 0).await {
                     Ok(_) => break,
                     Err(e) => {
