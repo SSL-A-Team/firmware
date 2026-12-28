@@ -18,11 +18,12 @@
 //! The host drives the bench with parameter commands:
 //!
 //!   BENCH_WHEEL_TORQUE   wheel mask, mode, arm, and a setpoint per wheel
-//!   BENCH_WHEEL_PROFILE  profile, period, cycles, and armed timeout
+//!   BENCH_WHEEL_PROFILE  profile, period, cycles, armed timeout, and base
 //!
 //! Profiles run here at 1 kHz on top of each wheel's setpoint, which is the
-//! profile amplitude: HOLD (constant), STEP_TRAIN (0 / A each half period),
-//! SQUARE (+A / -A), RAMP (0 to A over each period).
+//! profile amplitude A: HOLD (constant) or STEP_TRAIN (A / B each half
+//! period). B is the profile base, a magnitude in the setpoint's unit with the
+//! sign of each wheel's setpoint, at most |A|; 0 by default.
 //!
 //! Safety limits, as in the earlier benches:
 //!   - setpoints clamp to MAX_SETPOINT_MA / MAX_SETPOINT_MV
@@ -151,6 +152,9 @@ struct Bench {
 
     profile: BenchProfile::Type,
     period_ms: u32,
+    /// STEP_TRAIN low level, mA or mV by mode, >= 0; each wheel applies it
+    /// with its setpoint's sign, capped at the setpoint's magnitude
+    base: i16,
     cycles: u32,
     timeout_ms: u32,
 
@@ -169,6 +173,7 @@ impl Bench {
             setpoints: [0; 4],
             profile: BenchProfile::BENCH_PROFILE_HOLD,
             period_ms: 1000,
+            base: 0,
             cycles: 0,
             timeout_ms: ARMED_TIMEOUT_MAX_MS,
             armed: false,
@@ -227,26 +232,16 @@ impl Bench {
         self.armed && self.profile != BenchProfile::BENCH_PROFILE_HOLD
     }
 
-    /// Profile output at `t_ms` after arming, as a fraction of the setpoint.
-    fn profile_factor(&self, t_ms: u32) -> f32 {
+    /// Profile output at `t_ms` after arming for amplitude `amp`.
+    fn profile_level(&self, t_ms: u32, amp: f32) -> f32 {
         let phase = (t_ms % self.period_ms) as f32 / self.period_ms as f32;
         match self.profile {
-            BenchProfile::BENCH_PROFILE_STEP_TRAIN => {
-                if phase < 0.5 {
-                    1.0
-                } else {
-                    0.0
-                }
+            BenchProfile::BENCH_PROFILE_STEP_TRAIN if phase >= 0.5 => {
+                // never past the wheel's own setpoint, which the host writes
+                // in the mode's unit each time it arms
+                (self.base as f32).min(amp.abs()).copysign(amp)
             }
-            BenchProfile::BENCH_PROFILE_SQUARE => {
-                if phase < 0.5 {
-                    1.0
-                } else {
-                    -1.0
-                }
-            }
-            BenchProfile::BENCH_PROFILE_RAMP => phase,
-            _ => 1.0,
+            _ => amp,
         }
     }
 
@@ -256,10 +251,10 @@ impl Bench {
         if !self.armed {
             return out;
         }
-        let factor = self.profile_factor(self.elapsed_ms(now));
+        let t_ms = self.elapsed_ms(now);
         for (i, sp) in out.iter_mut().enumerate() {
             if self.wheel_mask & (1 << i) != 0 {
-                *sp = (self.setpoints[i] as f32 * factor) as i16;
+                *sp = self.profile_level(t_ms, self.setpoints[i] as f32) as i16;
             }
         }
         out
@@ -348,17 +343,17 @@ impl Bench {
                 }
             }
             ParameterName::BENCH_WHEEL_PROFILE => {
-                if cmd.data_format != ParameterDataFormat::VEC4_F32 {
+                if cmd.data_format != ParameterDataFormat::VEC5_F32 {
                     Err(ParameterCommandCode::PCC_NACK_INVALID_TYPE_FOR_NAME)
                 } else {
                     // SAFETY: format checked
-                    let v = unsafe { cmd.data.vec4_f32 };
+                    let v = unsafe { cmd.data.vec5_f32 };
                     let res = if is_write {
                         self.write_profile(&v)
                     } else {
                         Ok(())
                     };
-                    resp.data.vec4_f32 = self.read_profile();
+                    resp.data.vec5_f32 = self.read_profile();
                     res
                 }
             }
@@ -419,21 +414,23 @@ impl Bench {
         Ok(())
     }
 
-    fn read_profile(&self) -> [f32; 4] {
+    fn read_profile(&self) -> [f32; 5] {
         [
             self.profile as f32,
             self.period_ms as f32,
             self.cycles as f32,
             self.timeout_ms as f32,
+            self.base as f32,
         ]
     }
 
-    fn write_profile(&mut self, v: &[f32; 4]) -> Result<(), ParameterCommandCode::Type> {
+    fn write_profile(&mut self, v: &[f32; 5]) -> Result<(), ParameterCommandCode::Type> {
         if v.iter().any(|x| !x.is_finite()) {
             return Err(ParameterCommandCode::PCC_NACK_INVALID_TYPE_FOR_NAME);
         }
         let profile = v[0] as i32;
-        if !(BenchProfile::BENCH_PROFILE_HOLD as i32..=BenchProfile::BENCH_PROFILE_RAMP as i32)
+        if !(BenchProfile::BENCH_PROFILE_HOLD as i32
+            ..=BenchProfile::BENCH_PROFILE_STEP_TRAIN as i32)
             .contains(&profile)
         {
             return Err(ParameterCommandCode::PCC_NACK_INVALID_TYPE_FOR_NAME);
@@ -443,6 +440,8 @@ impl Bench {
         self.period_ms = (v[1] as u32).clamp(PROFILE_PERIOD_MIN_MS, PROFILE_PERIOD_MAX_MS);
         self.cycles = v[2].max(0.0) as u32;
         self.timeout_ms = (v[3] as u32).clamp(1, ARMED_TIMEOUT_MAX_MS);
+        // the highest ceiling of any mode; applied_setpoints caps it per wheel
+        self.base = v[4].clamp(0.0, MAX_SETPOINT_MA.max(MAX_SETPOINT_MV) as f32) as i16;
         // restart the profile (and the armed timer) from its start
         self.armed_at = Instant::now();
         Ok(())

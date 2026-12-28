@@ -52,7 +52,7 @@ WHEELS = ["FL", "BL", "BR", "FR"]
 
 PCC_READ, PCC_WRITE, PCC_ACK = 0, 1, 2
 PCC_NAMES = {0: "READ", 1: "WRITE", 2: "ACK", 3: "NACK_INVALID_NAME", 4: "NACK_INVALID_TYPE_FOR_NAME"}
-VEC4_F32, VEC7_F32 = 3, 6
+VEC5_F32, VEC7_F32 = 4, 6
 BENCH_WHEEL_TORQUE, BENCH_WHEEL_PROFILE = 32, 33
 
 
@@ -116,7 +116,7 @@ def main():
     ap.add_argument("--seconds", type=float, default=10.0)
     ap.add_argument("--gap-us", type=int, default=1500, help="extended timestamp step counted as a gap")
     ap.add_argument("--read-params", action="store_true", help="read the bench parameters at start")
-    ap.add_argument("--write-profile", type=float, nargs=4, metavar=("PROFILE", "PERIOD_MS", "CYCLES", "TIMEOUT_MS"))
+    ap.add_argument("--write-profile", type=float, nargs=5, metavar=("PROFILE", "PERIOD_MS", "CYCLES", "TIMEOUT_MS", "BASE"))
     ap.add_argument("--write-torque", type=float, nargs=7,
                     metavar=("MASK", "MODE", "ARM", "SP_FL", "SP_BL", "SP_BR", "SP_FR"),
                     help="CAN ARM THE WHEELS. mode 0 off, 1 current (mA), 2 voltage (mV)")
@@ -129,9 +129,9 @@ def main():
     to_send = []
     if args.read_params:
         to_send.append(parameter_command(PCC_READ, VEC7_F32, BENCH_WHEEL_TORQUE, []))
-        to_send.append(parameter_command(PCC_READ, VEC4_F32, BENCH_WHEEL_PROFILE, []))
+        to_send.append(parameter_command(PCC_READ, VEC5_F32, BENCH_WHEEL_PROFILE, []))
     if args.write_profile:
-        to_send.append(parameter_command(PCC_WRITE, VEC4_F32, BENCH_WHEEL_PROFILE, args.write_profile))
+        to_send.append(parameter_command(PCC_WRITE, VEC5_F32, BENCH_WHEEL_PROFILE, args.write_profile))
     if args.write_torque:
         to_send.append(parameter_command(PCC_WRITE, VEC7_F32, BENCH_WHEEL_TORQUE, args.write_torque))
     for p in to_send:
@@ -219,7 +219,7 @@ def main():
             elif code == CC_ROBOT_PARAMETER_COMMAND:
                 cc, fmt, name = struct.unpack_from("<BBB", data)
                 vals = struct.unpack_from("<7f", data, 4)
-                n = {VEC4_F32: 4, VEC7_F32: 7}.get(fmt, 7)
+                n = {VEC5_F32: 5, VEC7_F32: 7}.get(fmt, 7)
                 print(f"param {name}: {PCC_NAMES.get(cc, cc)} {[round(v, 3) for v in vals[:n]]}")
 
         now = time.monotonic()
