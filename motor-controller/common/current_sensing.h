@@ -155,8 +155,6 @@ typedef enum
 //                Its time average is D * I_phase, i.e. bus current, because the
 //                shunt only conducts during the active vector.
 //   CH9       -> bus voltage divider.
-//
-// See CURRENT_SENSING_INVESTIGATION.md.
 typedef struct
 __attribute__((__packed__)) ADC_Result {
     uint16_t    Motor_current_unfilt_raw;

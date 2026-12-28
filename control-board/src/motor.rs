@@ -20,8 +20,7 @@ use ateam_common_packets::bindings::{
     CcmMotionControlType::CCM_MCT_MOTOR_OFF,
     CcmParameter, CcmParameterDirection, CcmParameterOperation, CcmParameterPacket, CcmResponse,
     CcmResponseType::{CCM_RESP_PARAMS, CCM_RESP_TELEM},
-    CcmTelemetry, CCM_CS_DUTY_ARR_FULL_SCALE, CCM_CS_FLAG_DUTY_CORR_VALID, CCM_CS_FLAG_MODEL_VALID,
-    CCM_CS_FLAG_SYNC_SAMPLING, CCM_CS_FLAG_VEL_EST_VALID, CCM_CS_FLAG_VEL_SRC_EXT,
+    CcmTelemetry, CCM_CS_DUTY_ARR_FULL_SCALE, CCM_CS_FLAG_SYNC_SAMPLING,
 };
 
 pub struct CurrentControlledMotor<
@@ -49,7 +48,6 @@ pub struct CurrentControlledMotor<
     reset_flagged: bool,
     telemetry_enabled: bool,
     motion_enabled: bool,
-    cs_vel_source_encoder: bool,
 }
 
 impl<
@@ -92,7 +90,6 @@ impl<
             reset_flagged: false,
             telemetry_enabled: false,
             motion_enabled: false,
-            cs_vel_source_encoder: false,
         }
     }
 
@@ -135,7 +132,6 @@ impl<
             reset_flagged: false,
             telemetry_enabled: false,
             motion_enabled: false,
-            cs_vel_source_encoder: false,
         }
     }
 
@@ -442,9 +438,6 @@ impl<
             cmd.data
                 .motion
                 .set_enable_motion(self.motion_enabled as u32);
-            cmd.data
-                .motion
-                .set_cs_vel_source_encoder(self.cs_vel_source_encoder as u32);
             cmd.data.motion.motion_control_type = self.motion_type;
             cmd.data.motion.setpoint = self.setpoint;
 
@@ -466,8 +459,7 @@ impl<
         self.current_state
     }
 
-    /// Current sense investigation instrumentation. See
-    /// CURRENT_SENSING_INVESTIGATION.md.
+    /// Current sense diagnostics: both shunt taps, duty, flags and profiling.
     pub fn get_latest_current_sense_state(&self) -> CcmCurrentSenseTelemetry {
         self.current_sense_state
     }
@@ -498,13 +490,6 @@ impl<
 
     pub fn set_motion_enabled(&mut self, enabled: bool) {
         self.motion_enabled = enabled;
-    }
-
-    /// Selects the velocity source the STSPIN's model-based current observer
-    /// runs on. false (default) is the internal hall estimate, true is the
-    /// quadrature encoder. Ignored by images without an encoder.
-    pub fn set_cs_vel_source_encoder(&mut self, use_encoder: bool) {
-        self.cs_vel_source_encoder = use_encoder;
     }
 
     pub fn read_current_timestamp_ms(&self) -> u32 {
@@ -570,11 +555,8 @@ impl<
     }
 
     ////////////////////////////////////
-    //  current sense estimators      //
+    //  current sense diagnostics     //
     ////////////////////////////////////
-
-    // Three concurrent estimates of the same physical quantity. See
-    // CURRENT_SENSING_INVESTIGATION.md in the firmware repo root.
 
     /// ADC CH4 / PA4: the current sense amplifier through the external ~2 kHz
     /// RC low pass. Its time average is bus current, `D * I_phase`, not phase
@@ -589,25 +571,6 @@ impl<
     /// freewheel and this reads noise around zero.
     pub fn read_current_unfilt_ma(&self) -> u16 {
         self.current_sense_state.current_unfilt_ma
-    }
-
-    /// Phase 0 estimate: the filtered (bus current) reading with the duty
-    /// weighting divided back out. Check `read_cs_duty_correction_valid` first -
-    /// at very low duty the reciprocal carries no information and the filtered
-    /// value is passed through unchanged.
-    pub fn read_current_duty_corrected_ma(&self) -> u16 {
-        self.current_sense_state.current_duty_corrected_ma
-    }
-
-    /// Phase 3 estimate: `(D * V_bus - Ke * w) / R_loop`. Signed, because
-    /// plugging the motor yields a negative value.
-    pub fn read_current_model_ma(&self) -> i16 {
-        self.current_sense_state.current_model_ma
-    }
-
-    /// Velocity the model observer actually used, deci-rad/s at the motor shaft.
-    pub fn read_cs_vel_est_used_drads(&self) -> i16 {
-        self.current_sense_state.vel_est_used_drads
     }
 
     /// Mean effective PWM on-time over the telemetry frame, in ARR counts.
@@ -629,22 +592,5 @@ impl<
     /// control loop runs on it.
     pub fn read_cs_sync_sampling_enabled(&self) -> bool {
         self.read_cs_flags() & CCM_CS_FLAG_SYNC_SAMPLING as u8 != 0
-    }
-
-    pub fn read_cs_duty_correction_valid(&self) -> bool {
-        self.read_cs_flags() & CCM_CS_FLAG_DUTY_CORR_VALID as u8 != 0
-    }
-
-    /// True if the model observer used the encoder rather than the halls.
-    pub fn read_cs_vel_source_is_encoder(&self) -> bool {
-        self.read_cs_flags() & CCM_CS_FLAG_VEL_SRC_EXT as u8 != 0
-    }
-
-    pub fn read_cs_vel_est_valid(&self) -> bool {
-        self.read_cs_flags() & CCM_CS_FLAG_VEL_EST_VALID as u8 != 0
-    }
-
-    pub fn read_cs_model_valid(&self) -> bool {
-        self.read_cs_flags() & CCM_CS_FLAG_MODEL_VALID as u8 != 0
     }
 }

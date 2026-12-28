@@ -70,21 +70,10 @@ static volatile int32_t dvdt_limited_voltage_command_mv = 0;
 //  current sense instrumentation //
 //////////////////////////////////
 
-// See CURRENT_SENSING_INVESTIGATION.md. Three estimates of phase current are
-// produced concurrently from the same 1ms frame so they can be compared at the
-// control board.
-
-// externally supplied velocity estimate (quadrature encoder), deci-rad/s
-static volatile int16_t external_vel_est_drads = 0;
-static volatile bool external_vel_est_valid = false;
-static volatile bool use_external_vel_est = false;
-
-// estimator outputs, republished once per 1ms telemetry frame
+// Both shunt taps and the duty, averaged over the same 1 ms frame and
+// republished once per telemetry frame.
 static volatile uint16_t cs_est_filt_ma = 0;
 static volatile uint16_t cs_est_unfilt_ma = 0;
-static volatile uint16_t cs_est_duty_corrected_ma = 0;
-static volatile int16_t cs_est_model_ma = 0;
-static volatile int16_t cs_vel_est_used_drads = 0;
 static volatile uint16_t cs_mean_duty_arr = 0;
 static volatile uint8_t cs_flags = 0;
 
@@ -504,21 +493,10 @@ static volatile uint16_t prof_irq_max_cyc = 0;
 static volatile uint16_t prof_irq_per_ms_max_cyc = 0;
 static uint32_t prof_irq_this_ms_cyc = 0;
 
-/**
- * @brief recompute the concurrent phase current estimates for a telemetry frame
- *
- * Called once per 1ms from the ADC/DMA callback rather than at the 40kHz sample
- * rate: every branch here contains a divide, which is a software routine on the
- * M0 and has no business running 40k times a second.
- *
- * @param avg_control_tap_ma frame-averaged reading from the tap the control
- *                           loop runs on, in mA
- */
 // One frame's accumulators, handed from the current loop interrupt to the
 // main loop at each 1 ms tick. The interrupt only copies them; the divides
 // happen in pwm6step_update_current_estimates(). Doing them in the interrupt
-// (plus the hall speed divide) stretched the tick's interrupt past a whole
-// 25 us PWM period.
+// stretched the tick's interrupt past a whole 25 us PWM period.
 typedef struct CsFrameSnapshot {
     uint32_t alt_tap_accu;
     uint32_t alt_tap_samples;
@@ -570,9 +548,8 @@ void pwm6step_update_current_estimates() {
         avg_alt_tap_ma = (uint16_t) (snap.alt_tap_accu / snap.alt_tap_samples);
     }
 
-    // Mean effective on-time over the frame. The current estimate is an average
-    // over the frame, so the duty it gets divided by has to be an average over
-    // the same window, not whatever duty happens to be commanded at frame close.
+    // Mean effective on-time over the frame, the same window the taps are
+    // averaged over.
     uint16_t mean_d_arr = 0;
     if (snap.duty_arr_samples > 0) {
         mean_d_arr = (uint16_t) (snap.duty_arr_accu / snap.duty_arr_samples);
@@ -589,89 +566,9 @@ void pwm6step_update_current_estimates() {
 
     cs_mean_duty_arr = mean_d_arr;
 
-    ////////////////////////////////////////
-    //  Phase 0: invert the duty weighting //
-    ////////////////////////////////////////
-
 #ifdef CS_SYNC_SAMPLING
     flags |= CCM_CS_FLAG_SYNC_SAMPLING;
 #endif
-
-    // Always derived from the filtered tap: that is the one carrying
-    // D * I_phase, which is what the correction inverts. Under synchronous
-    // sampling it is still computed, so the arithmetic estimate can be checked
-    // against the directly measured phase current sitting next to it.
-    if (mean_d_arr >= CS_DUTY_CORRECTION_MIN_ARR) {
-        uint32_t corrected = ((uint32_t) cs_est_filt_ma * ARR_VALUE) / mean_d_arr;
-        if (corrected > CS_MAX_REPORTABLE_MA) {
-            corrected = CS_MAX_REPORTABLE_MA;
-        }
-
-        cs_est_duty_corrected_ma = (uint16_t) corrected;
-        flags |= CCM_CS_FLAG_DUTY_CORR_VALID;
-    } else {
-        // duty is too small for the reciprocal to carry information, pass the
-        // filtered value through and let the consumer see the cleared valid flag
-        cs_est_duty_corrected_ma = cs_est_filt_ma;
-    }
-
-    ///////////////////////////////////////
-    //  Phase 3: voltage model observer   //
-    ///////////////////////////////////////
-
-    // I = (D * V_bus - Ke * w) / R_loop
-    int16_t vel_drads;
-    bool vel_valid;
-    if (use_external_vel_est) {
-        vel_drads = external_vel_est_drads;
-        vel_valid = external_vel_est_valid;
-        flags |= CCM_CS_FLAG_VEL_SRC_EXT;
-    } else {
-        vel_drads = pwm6step_hall_get_rps_estimate();
-        vel_valid = pwm6step_hall_rps_estimate_valid();
-    }
-
-    if (vel_valid) {
-        flags |= CCM_CS_FLAG_VEL_EST_VALID;
-    }
-
-    cs_vel_est_used_drads = vel_drads;
-
-    if (motor_output_enabled) {
-        // applied motor voltage, derived from the duty actually programmed into
-        // the timer rather than the commanded voltage
-        int32_t applied_mv = ((int32_t) mean_d_arr * (int32_t) measured_vbus_voltage) / ARR_VALUE;
-
-        // Only the magnitude of the velocity estimate is consumed. Whether the
-        // back-EMF opposes or aids the applied voltage is decided by the halls,
-        // which are the authority on which way the rotor is actually turning,
-        // and which keeps this independent of the external estimate's sign
-        // convention.
-        int32_t bemf_mv = 0;
-        if (vel_valid) {
-            int32_t vel_mag = (vel_drads < 0) ? -((int32_t) vel_drads) : (int32_t) vel_drads;
-            bemf_mv = ((int32_t) MOTOR_KE_MV_PER_DRAD_Q8 * vel_mag) >> 8;
-
-            if (hall_detected_direction != commanded_motor_direction) {
-                // plugging: the rotor is turning against the commanded direction,
-                // so the back-EMF adds to the applied voltage instead of opposing it
-                bemf_mv = -bemf_mv;
-            }
-        }
-
-        // R is in milliohms, so mV / mohm needs a factor of 1000 to land in mA
-        int32_t model_ma = ((applied_mv - bemf_mv) * 1000) / (int32_t) MOTOR_R_LOOP_MOHM;
-        if (model_ma > CS_MAX_REPORTABLE_MA) {
-            model_ma = CS_MAX_REPORTABLE_MA;
-        } else if (model_ma < -CS_MAX_REPORTABLE_MA) {
-            model_ma = -CS_MAX_REPORTABLE_MA;
-        }
-
-        cs_est_model_ma = (int16_t) model_ma;
-        flags |= CCM_CS_FLAG_MODEL_VALID;
-    } else {
-        cs_est_model_ma = 0;
-    }
 
     cs_flags = flags;
 }
@@ -777,8 +674,7 @@ void DMA1_Channel1_IRQHandler() {
         current_data_buffer[double_buffer_ind][adc_callback_ctr / 2] = (uint16_t) ((logging_2frame_avg_cur + (uint32_t) avg_current) >> 1);
     }
 
-    // accumulate the effective on-time so the estimators can divide the frame
-    // average by the duty that was actually applied across the frame
+    // accumulate the effective on-time for the frame's mean duty
     cs_duty_arr_accu += (uint32_t) (ARR_VALUE - current_duty_cycle);
     cs_duty_arr_samples++;
 
@@ -1282,9 +1178,7 @@ int16_t pwm6step_hall_get_rps_estimate() {
     // 6 transitions/electrical rev, MOTOR_POLE_PAIRS elec-revs/mech-rev, 10*2pi drad/rev.
     // 63 = round(10 * 2 * pi). The constant part is folded at compile time so
     // this is a 32 bit divide: the 64 bit divide it replaced is a ~30 us
-    // software routine on the M0, and this runs inside the current loop
-    // interrupt (cs_update_estimates) whenever the rotor is turning, which
-    // stretched that interrupt past a whole 25 us PWM period.
+    // software routine on the M0.
     int32_t drads = (int32_t) (HALL_DRADS_TICKS_NUMERATOR / ticks);
     if (hall_detected_direction == COUNTER_CLOCKWISE) drads = -drads;
     if (INVERT_MOTOR_DIRECTION) drads = -drads;
@@ -1293,37 +1187,12 @@ int16_t pwm6step_hall_get_rps_estimate() {
     return (int16_t)drads;
 }
 
-void pwm6step_set_external_vel_est(int16_t vel_drads, bool valid) {
-    external_vel_est_drads = vel_drads;
-    external_vel_est_valid = valid;
-}
-
-void pwm6step_set_vel_est_source_external(bool use_external) {
-    use_external_vel_est = use_external;
-}
-
-bool pwm6step_get_vel_est_source_external() {
-    return use_external_vel_est;
-}
-
 const uint16_t pwm6step_get_current_est_filt_ma() {
     return cs_est_filt_ma;
 }
 
 const uint16_t pwm6step_get_current_est_unfilt_ma() {
     return cs_est_unfilt_ma;
-}
-
-const uint16_t pwm6step_get_current_est_duty_corrected_ma() {
-    return cs_est_duty_corrected_ma;
-}
-
-const int16_t pwm6step_get_current_est_model_ma() {
-    return cs_est_model_ma;
-}
-
-const int16_t pwm6step_get_vel_est_used_drads() {
-    return cs_vel_est_used_drads;
 }
 
 const uint16_t pwm6step_get_mean_duty_arr() {
