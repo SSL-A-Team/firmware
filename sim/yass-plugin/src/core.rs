@@ -175,7 +175,7 @@ impl RobotCore {
     /// Apply a parameter command now (bypassing the radio latency), as the
     /// control task does, returning the reply.
     pub fn apply_parameter(&mut self, param: &ParameterCommand) -> ParameterCommand {
-        parameters::apply(&mut self.ctx, &mut self.maneuver, param).unwrap_or_else(|nack| nack)
+        parameters::apply(&mut self.ctx, param).unwrap_or_else(|nack| nack)
     }
 
     fn handle_control(&mut self, t_us: u64, cmd: BasicControl) {

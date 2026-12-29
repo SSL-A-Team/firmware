@@ -6,7 +6,6 @@ use ateam_common_packets::bindings::{
     ParameterCommand, ParameterCommandCode::*, ParameterDataFormat, ParameterName,
 };
 use ateam_controls::controller::context::ControlContext;
-use ateam_controls::maneuvers::ActiveManeuver;
 
 /// Data format of the parameter `name`, or `None` if the controller doesn't handle it.
 pub fn expected_format(name: ParameterName::Type) -> Option<ParameterDataFormat::Type> {
@@ -44,12 +43,11 @@ pub fn expected_format(name: ParameterName::Type) -> Option<ParameterDataFormat:
     }
 }
 
-/// Apply a parameter read or write. A write resets the controller (and turns the
-/// motors off until the next command starts a maneuver). Replies with the values in
-/// effect (an invalid write leaves them unchanged), or a NACK.
+/// Apply a parameter read or write. A write applies live from the next tick, without
+/// resetting the controller (see `ControlContext`'s parameter setters). Replies with
+/// the values in effect (an invalid write leaves them unchanged), or a NACK.
 pub fn apply(
     ctx: &mut ControlContext,
-    active: &mut ActiveManeuver,
     cmd: &ParameterCommand,
 ) -> Result<ParameterCommand, ParameterCommand> {
     let mut reply = *cmd;
@@ -73,8 +71,6 @@ pub fn apply(
             return Err(reply);
         }
         write(ctx, cmd);
-        ctx.reset();
-        *active = ActiveManeuver::Off;
     } else {
         log_info!("Reading parameter {}", cmd.parameter_name);
     }

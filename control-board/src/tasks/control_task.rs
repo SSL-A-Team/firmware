@@ -455,7 +455,7 @@ impl<
                     }
                     ateam_common_packets::radio::DataPacket::ParameterCommand(latest_param_cmd) => {
                         let param_cmd_resp =
-                            parameters::apply(&mut ctx, &mut maneuver, &latest_param_cmd);
+                            parameters::apply(&mut ctx, &latest_param_cmd);
                         if param_cmd_resp.is_ok() {
                             // parameters used outside the controller
                             imu_task::set_accel_filter_cutoff_hz(ctx.params.imu_accel_lpf_cutoff_hz);
