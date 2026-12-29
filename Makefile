@@ -74,6 +74,21 @@ common--clean:
 	cd common/ && \
 	cargo clean
 
+############################
+#  controls-radio targets  #
+############################
+
+.PHONY: controls-radio--test
+controls-radio--test:
+	cd controls-radio/ && \
+	cargo test
+test:: controls-radio--test
+
+.PHONY: controls-radio--clean
+controls-radio--clean:
+	cd controls-radio/ && \
+	cargo clean
+
 ###############################
 #  motor controller binaries  #
 ###############################

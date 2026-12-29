@@ -56,7 +56,7 @@ use ateam_control_board::{
     },
     robot_state::SharedRobotState,
 };
-use ateam_controls::pivot_trajectory::PivotParams;
+use ateam_controls::trajectory::pivot::PivotParams;
 
 // load credentials from correct crate
 #[cfg(not(feature = "no-private-credentials"))]
