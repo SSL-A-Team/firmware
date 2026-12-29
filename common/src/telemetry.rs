@@ -63,3 +63,18 @@ pub fn body_control(
     });
     telemetry
 }
+
+/// The basic telemetry state estimate (`pos_est`, `vel_est`): field pose and robot-frame
+/// velocity in mm, mm/s and mrad, mrad/s.
+pub fn basic_estimate(ctx: &ControlContext) -> ([i16; 3], [i16; 3]) {
+    let q = |v: f32| (v * 1000.0).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+    let (pos, vel) = (ctx.estimate.state, ctx.estimate.vel_local);
+    ([q(pos.x), q(pos.y), q(pos.z)], [q(vel.x), q(vel.y), q(vel.z)])
+}
+
+/// Extended telemetry goes out on the tick the state estimator applied a vision
+/// measurement or rejected one as too old, besides its regular interval: both are
+/// single-tick events that the regular interval would miss.
+pub fn vision_event(body: &BodyControlExtendedTelemetry) -> bool {
+    body.vision_update() != 0 || body.vision_old() != 0
+}

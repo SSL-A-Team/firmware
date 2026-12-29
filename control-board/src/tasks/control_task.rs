@@ -1,17 +1,15 @@
-use ateam_common::{control::control_tick, parameters, telemetry};
+use ateam_common::control::{self, BodyController};
+use ateam_common::{parameters, telemetry};
 use ateam_common_packets::{
     bindings::{
-        BasicControl, BasicTelemetry, BodyControlCommand, BodyControlExtendedTelemetry,
-        BodyControlMode, CcmMotionControlType, ExtendedTelemetry, KickerTelemetry,
-        PowerTelemetry,
+        BasicControl, BasicTelemetry, BodyControlExtendedTelemetry, ExtendedTelemetry,
+        KickerTelemetry, PowerTelemetry,
     },
     radio::TelemetryPacket,
 };
-use ateam_controls::controller::context::ControlContext;
 use ateam_controls::controller::{ImuSample, MotorMode};
 use ateam_controls::controller::DEFAULT_CONTROL_DT_US;
 use ateam_controls::maneuvers::ActiveManeuver;
-use ateam_controls::state_estimation::VisionSample;
 use ateam_controls::{Vector2f, Vector3f, Vector4f};
 
 use crate::create_error_telemetry_from_string;
@@ -139,7 +137,6 @@ pub struct ControlTask<
     last_imu_gyro_theta: f32,
     last_imu_accel_x: f32,
     last_imu_accel_y: f32,
-    last_command: BasicControl,
     last_power_telemetry: PowerTelemetry,
     last_kicker_telemetry: KickerTelemetry,
 
@@ -191,7 +188,6 @@ impl<
             last_imu_gyro_theta: 0.0,
             last_imu_accel_x: 0.0,
             last_imu_accel_y: 0.0,
-            last_command: Default::default(),
             last_power_telemetry: Default::default(),
             last_kicker_telemetry: Default::default(),
             ticks_since_basic_telem: 0,
@@ -228,7 +224,7 @@ impl<
         &mut self,
         seq_number: u16,
         timestamp_us: u64,
-        ctx: &ControlContext,
+        controller: &BodyController,
         body_control_telemetry: BodyControlExtendedTelemetry,
         cur_state: RobotState,
     ) {
@@ -252,13 +248,13 @@ impl<
             .dribbler_motor
             .hall_disconnected_error() as u32;
 
-        let state_est = ctx.estimate.state;
-        let vel_local = ctx.estimate.vel_local;
+        let last_command = controller.last_command();
+        let (pos_est, vel_est) = telemetry::basic_estimate(&controller.ctx);
 
         let basic_telem = TelemetryPacket::Basic(BasicTelemetry {
             transmission_sequence_number: 0,
             control_data_sequence_number: seq_number as u8,
-            body_control_mode: self.last_command.body_control_mode,
+            body_control_mode: last_command.body_control_mode,
             reserved1: Default::default(),
             _bitfield_align_1: Default::default(),
             _bitfield_1: BasicTelemetry::new_bitfield_1(
@@ -288,22 +284,14 @@ impl<
                 self.last_kicker_telemetry.error_detected() as u32,
                 false as u32, // chipper available
                 (!cur_state.kicker_inop && self.last_kicker_telemetry.error_detected() == 0) as u32,
-                (self.last_command.reset_controller() != 0) as u32,
+                (last_command.reset_controller() != 0) as u32,
                 Default::default(),
             ),
             battery_percent: self.last_power_telemetry.battery_info.battery_pct as u16,
             kicker_charge_percent: self.last_kicker_telemetry.charge_pct,
             control_telem: Default::default(),
-            pos_est: [
-                (state_est.x * 1000.0).clamp(i16::MIN as f32, i16::MAX as f32) as i16,
-                (state_est.y * 1000.0).clamp(i16::MIN as f32, i16::MAX as f32) as i16,
-                (state_est.z * 1000.0).clamp(i16::MIN as f32, i16::MAX as f32) as i16,
-            ],
-            vel_est: [
-                (vel_local.x * 1000.0).clamp(i16::MIN as f32, i16::MAX as f32) as i16,
-                (vel_local.y * 1000.0).clamp(i16::MIN as f32, i16::MAX as f32) as i16,
-                (vel_local.z * 1000.0).clamp(i16::MIN as f32, i16::MAX as f32) as i16,
-            ],
+            pos_est,
+            vel_est,
         });
 
         self.ticks_since_basic_telem += 1;
@@ -330,8 +318,7 @@ impl<
         // if the extended telemetry interval has elapsed. Both vision events are
         // single-tick (1 kHz) pulses, so without this force-send they would be
         // aliased away between the 100 Hz periodic frames.
-        let vision_event = debug_telem.body_control_telemetry.vision_update() != 0
-            || debug_telem.body_control_telemetry.vision_old() != 0;
+        let vision_event = telemetry::vision_event(&debug_telem.body_control_telemetry);
         let debug_telem_packet = TelemetryPacket::Extended(debug_telem);
         self.ticks_since_extended_telem += 1;
         if cur_state.radio_bridge_ok
@@ -373,16 +360,11 @@ impl<
         let loop_period = Duration::from_micros(DEFAULT_CONTROL_DT_US as u64);
         let mut loop_rate_ticker = Ticker::every(loop_period);
 
-        let mut ctx = ControlContext::new(DEFAULT_CONTROL_DT_US as f32 * 1e-6);
-        let mut maneuver = ActiveManeuver::Off;
-        let mut command_received = false;
-
-        let mut _cmd_mode = BodyControlMode::BCM_OFF;
-        let mut _cmd = BodyControlCommand::default();
+        let mut controller = BodyController::new(DEFAULT_CONTROL_DT_US as f32 * 1e-6);
+        // The last vision position received (reported in telemetry), and a measurement
+        // received this tick.
         let mut last_vision_pos_meas = Vector3f::default();
-        let mut last_vision_t_capture_host_us: u64 = 0;
-        let mut vision_update = false;
-        let mut ticks_since_control_packet = 0;
+        let mut vision = None;
 
         let task_start_time = Instant::now();
         let mut last_loop_start_time: Option<Instant> = None;
@@ -429,7 +411,6 @@ impl<
             // self.motor_br.log_reset("BR");
             // self.motor_fr.log_reset("FR");
 
-            ticks_since_control_packet += 1;
             if let Some(latest_packet) = self.command_subscriber.try_next_message_pure() {
                 match latest_packet {
                     ateam_common_packets::radio::DataPacket::BasicControl(latest_control) => {
@@ -441,24 +422,18 @@ impl<
                             self.shared_robot_state.flag_shutdown_requested();
                         }
 
-                        _cmd_mode = latest_control.body_control_mode;
-                        _cmd = latest_control.cmd;
                         last_vision_pos_meas = latest_control.vision_position_update.into();
-                        last_vision_t_capture_host_us =
-                            (latest_control.vision_capture_us_hi as u64) << 32
-                                | (latest_control.vision_capture_us_lo as u64);
-                        vision_update = latest_control.vision_update() != 0;
-
-                        self.last_command = latest_control;
-                        ticks_since_control_packet = 0;
-                        command_received = true;
+                        vision = control::vision_sample(&latest_control);
+                        controller.receive(latest_control);
                     }
                     ateam_common_packets::radio::DataPacket::ParameterCommand(latest_param_cmd) => {
                         let param_cmd_resp =
-                            parameters::apply(&mut ctx, &latest_param_cmd);
+                            parameters::apply(&mut controller.ctx, &latest_param_cmd);
                         if param_cmd_resp.is_ok() {
                             // parameters used outside the controller
-                            imu_task::set_accel_filter_cutoff_hz(ctx.params.imu_accel_lpf_cutoff_hz);
+                            imu_task::set_accel_filter_cutoff_hz(
+                                controller.ctx.params.imu_accel_lpf_cutoff_hz,
+                            );
                         }
 
                         if let Ok(resp) = param_cmd_resp {
@@ -505,27 +480,15 @@ impl<
                 self.last_power_telemetry = power_telemetry;
             }
 
-            if self.last_command.reset_controller() != 0 {
-                ctx.reset();
-                maneuver = ActiveManeuver::Off;
-            }
-
-            // No command yet, or the last one timed out: the robot brakes to rest and
-            // turns its motors off.
-            let timed_out = ticks_since_control_packet
-                >= (ctx.params.maneuver.command_timeout_s * CONTROL_FREQ) as usize;
-            let command = (command_received && !timed_out).then_some(&self.last_command);
-            let was_braking_to_rest = matches!(maneuver, ActiveManeuver::BrakeToRest(_));
-            let (setpoints, control_err) = control_tick(
-                &mut ctx,
-                &mut maneuver,
-                command,
-                self.stop_wheels(),
+            let was_braking_to_rest =
+                matches!(controller.maneuver, ActiveManeuver::BrakeToRest(_));
+            let external_stop = self.stop_wheels(&controller.last_command());
+            // Without a command (none yet, or the last one timed out) the robot brakes to
+            // rest and turns its motors off.
+            let (setpoints, control_err) = controller.tick(
+                external_stop,
                 Instant::now().as_micros(),
-                vision_update.then_some(VisionSample {
-                    meas: last_vision_pos_meas,
-                    t_capture_host_us: last_vision_t_capture_host_us,
-                }),
+                vision.take(),
                 wheel_vel_meas,
                 ImuSample {
                     accel: Vector2f::new(self.last_imu_accel_x, self.last_imu_accel_y),
@@ -534,13 +497,8 @@ impl<
             );
             let (motor_mode, wheel_vel_cmd, wheel_current_cmd) =
                 (setpoints.mode, setpoints.vel, setpoints.current);
-            let body_control_telemetry = telemetry::body_control(
-                &ctx,
-                &maneuver,
-                &self.last_command.get_maneuver_command(),
-                last_vision_pos_meas,
-            );
-            vision_update = false; // reset vision update flag after use
+            let body_control_telemetry = controller.body_telemetry(last_vision_pos_meas);
+            let ctx = &controller.ctx;
 
             if let Some(e) = control_err {
                 self.shared_robot_state.set_controls_err(true);
@@ -578,8 +536,8 @@ impl<
                 // }
             }
             if !was_braking_to_rest
-                && matches!(maneuver, ActiveManeuver::BrakeToRest(_))
-                && command.is_some()
+                && matches!(controller.maneuver, ActiveManeuver::BrakeToRest(_))
+                && controller.commanded()
                 && self.tracking_diverged_err_limiter.is_allowed()
             {
                 self.telemetry_publisher
@@ -600,12 +558,7 @@ impl<
                 }
                 motors_locked_out = in_hard_stop;
             }
-            let motion_type = match motor_mode {
-                MotorMode::Off => CcmMotionControlType::CCM_MCT_MOTOR_OFF,
-                MotorMode::Velocity => CcmMotionControlType::CCM_MCT_VELOCITY,
-                MotorMode::Current => CcmMotionControlType::CCM_MCT_CURRENT,
-                MotorMode::VelocityCurrent => CcmMotionControlType::CCM_MCT_VELOCITY_CURRENT,
-            };
+            let motion_type = control::motion_type(motor_mode);
             for motor in [
                 &mut self.motor_fl,
                 &mut self.motor_bl,
@@ -827,7 +780,7 @@ impl<
             self.send_motor_commands_and_telemetry(
                 ctrl_seq_number,
                 timestamp_us,
-                &ctx,
+                &controller,
                 body_control_telemetry,
                 cur_state,
             );
@@ -1000,14 +953,14 @@ impl<
     //     return robot_model;
     // }
 
-    fn stop_wheels(&self) -> bool {
+    fn stop_wheels(&self, last_command: &BasicControl) -> bool {
         // defmt::debug!("hco: {}, sd req: {}, estop: {}", self.last_power_telemetry.high_current_operations_allowed() == 0, self.shared_robot_state.shutdown_requested(), self.last_command.emergency_stop() != 0);
 
         // self.last_power_telemetry.high_current_operations_allowed() == 0
         self.shared_robot_state.shutdown_requested()
             || self.shared_robot_state.get_controls_err()
             || self.shared_robot_state.get_imu_inop()
-            || self.last_command.reset_controller() != 0
+            || last_command.reset_controller() != 0
     }
 }
 

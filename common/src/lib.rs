@@ -1,10 +1,11 @@
 //! Firmware shared by the control board and the simulator: runs the `ateam_controls`
 //! body controller on the robot radio protocol.
 //!
-//! - `control`: one control tick on the last radio command (`control_tick`).
+//! - `control`: the control task's body controller (`BodyController`): one control
+//!   tick on the last radio command.
 //! - `maneuvers`: radio maneuver commands to the `ateam_controls` maneuvers.
 //! - `parameters`: the controller's radio parameters.
-//! - `telemetry`: the body control telemetry.
+//! - `telemetry`: the body control telemetry and the controller's basic telemetry.
 //!
 //! `no_std` with no hardware dependencies. The `defmt` feature routes the log messages
 //! to defmt.

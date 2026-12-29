@@ -188,7 +188,7 @@ fn position_command_over_radio_drives_simulated_robot() {
 
     let robot = plugin.robot(ROBOT_ID).expect("robot created");
     assert!(robot.link().connected(), "radio link connected");
-    assert!(robot.core().context().state_estimator.vision_active(), "vision active");
+    assert!(robot.core().controller().ctx.state_estimator.vision_active(), "vision active");
     assert!(bridge.basic_telemetry > 300, "basic telemetry: {}", bridge.basic_telemetry);
     assert!(bridge.extended_telemetry > 300, "extended telemetry: {}", bridge.extended_telemetry);
     let reply = bridge.param_reply.expect("parameter reply");

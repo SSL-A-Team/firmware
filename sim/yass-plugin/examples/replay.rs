@@ -30,7 +30,9 @@ use ateam_common_packets::radio::DataPacket;
 use ateam_controls::{z_rotation_mat, Vector3f};
 use ateam_controls::controller::tracking::WHEEL_FF_CURRENT_LIMIT_A;
 use ateam_yass_plugin::config::PluginConfig;
-use ateam_yass_plugin::core::{BodyState, DriveMode, RobotCore, CONTROL_DT_US, DT};
+use ateam_controls::maneuvers::ActiveManeuver;
+use ateam_controls::controller::MotorMode;
+use ateam_yass_plugin::core::{BodyState, RobotCore, CONTROL_DT_US, DT};
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
@@ -240,7 +242,7 @@ fn main() {
             let e = core.extended_telemetry(t);
             let b = e.body_control_telemetry;
             let motors = [e.front_left_motor, e.back_left_motor, e.back_right_motor, e.front_right_motor];
-            let mode = core.last_command().body_control_mode;
+            let mode = core.controller().last_command().body_control_mode;
             let mut row: Vec<String> = vec![format!("{:.6}", t as f64 * 1e-6), mode.to_string()];
             let mut push = |v: &[f32]| row.extend(v.iter().map(|x| format!("{x:.6}")));
             push(&[pose.x, pose.y, pose.z]);
@@ -261,8 +263,11 @@ fn main() {
             let ff_clamped = output.wheel_ff_ma.iter().any(|i| i.abs() >= WHEEL_FF_CURRENT_LIMIT_A * 1000.0);
             push(&[
                 ff_clamped as u8 as f32,
-                (output.drive == DriveMode::Brake) as u8 as f32,
-                (output.drive == DriveMode::Off) as u8 as f32,
+                matches!(
+                    core.controller().maneuver,
+                    ActiveManeuver::HoldBrake(_) | ActiveManeuver::BrakeToRest(_)
+                ) as u8 as f32,
+                (output.motor_mode == MotorMode::Off) as u8 as f32,
             ]);
             writeln!(out, "{}", row.join(",")).unwrap();
         }

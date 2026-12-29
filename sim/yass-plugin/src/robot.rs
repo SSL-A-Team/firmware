@@ -11,11 +11,13 @@ use crate::log::RobotLog;
 use ateam_common_packets::bindings::{DribblerCommand as RadioDribbler, KickRequest};
 use ateam_common_packets::radio::DataPacket;
 use ateam_controls::{z_rotation_mat, Vector3f};
-use crate::core::DriveMode;
 use std::time::Instant;
 use yass_corelib::{
     DribblerCommand, KickCommand, MotionCommand, MotionCommandFrame, Robot, RobotCommand,
 };
+
+/// The kicker task disarms after 500 ms without a command (control ticks).
+const KICKER_COMMAND_TIMEOUT_TICKS: u32 = (500_000 / crate::core::CONTROL_DT_US) as u32;
 
 pub use crate::core::CONTROL_DT_US;
 
@@ -124,7 +126,7 @@ impl SimRobot {
 
         if self.core.periodic_telemetry_due() {
             self.link
-                .send_basic_telemetry(&self.core.basic_telemetry(bot.ball_sense, output.controller_reset), now);
+                .send_basic_telemetry(&self.core.basic_telemetry(bot.ball_sense), now);
         }
         if self.core.extended_telemetry_due() {
             self.link.send_extended_telemetry(&self.core.extended_telemetry(t_us), now);
@@ -136,7 +138,14 @@ impl SimRobot {
         command.motion_command =
             MotionCommand::Acceleration { x: accel_com.x, y: accel_com.y, theta: accel_com.z };
         command.motion_command_frame = MotionCommandFrame::Local;
-        if output.drive != DriveMode::Off {
+        // The kicker task applies each command's kick and dribbler requests, and disarms
+        // when commands stop (`control-board/src/tasks/kicker_task.rs`).
+        let commanded = self
+            .core
+            .controller()
+            .ticks_since_command()
+            .is_some_and(|t| t <= KICKER_COMMAND_TIMEOUT_TICKS);
+        if commanded {
             command.kick_command = self.kick_command(bot.ball_sense);
             command.dribbler_command = self.dribbler_command();
         }
@@ -144,7 +153,7 @@ impl SimRobot {
     }
 
     fn kick_command(&self, ball_sense: bool) -> KickCommand {
-        let c = self.core.last_command();
+        let c = self.core.controller().last_command();
         let angle = match c.kick_request {
             KickRequest::KR_KICK_NOW => 0.0,
             KickRequest::KR_KICK_TOUCH | KickRequest::KR_KICK_CAPTURED if ball_sense => 0.0,
@@ -158,7 +167,7 @@ impl SimRobot {
     }
 
     fn dribbler_command(&self) -> DribblerCommand {
-        let c = self.core.last_command();
+        let c = self.core.controller().last_command();
         if c.dribbler_mode == RadioDribbler::DC_DISABLE || c.dribbler_setpoint == 0.0 {
             DribblerCommand::Off
         } else if self.sticky_dribbler {

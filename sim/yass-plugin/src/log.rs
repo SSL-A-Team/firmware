@@ -4,7 +4,7 @@
 //! continuous tracking segment, for `controls/analysis/hf_stage_check.py`.
 
 use crate::core::{BodyState, RobotCore, TickOutput};
-use crate::core::DriveMode;
+use ateam_controls::maneuvers::ActiveManeuver;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -26,7 +26,7 @@ pub struct RobotLog {
     captures_written: usize,
 }
 
-const CSV_HEADER: &str = "t_us,tick,drive,body_control_mode,\
+const CSV_HEADER: &str = "t_us,tick,motor_mode,body_control_mode,\
 x,y,th,vx_local,vy_local,vw,\
 est_x,est_y,est_th,est_vx,est_vy,est_vw,\
 ref_x,ref_y,ref_th,ref_vx,ref_vy,ref_vw,ref_ax,ref_ay,ref_aw,\
@@ -46,8 +46,9 @@ impl RobotLog {
     }
 
     pub fn record(&mut self, t_us: u64, body: &BodyState, core: &RobotCore, out: &TickOutput) {
+        let controller = core.controller();
         let (tick, cmd, ctx, motors) =
-            (core.tick(), core.last_command(), core.context(), core.motors());
+            (core.tick(), controller.last_command(), &controller.ctx, core.motors());
         let debug = core.body_control_telemetry();
         let est = ctx.estimate.state;
         let tr = ctx.tracking.debug;
@@ -57,7 +58,7 @@ impl RobotLog {
         let mut row: Vec<String> = vec![
             t_us.to_string(),
             tick.to_string(),
-            (out.drive as u8).to_string(),
+            (out.motor_mode as u8).to_string(),
             cmd.body_control_mode.to_string(),
         ];
         let mut push = |vals: &[f32]| row.extend(vals.iter().map(|v| format!("{v:.6}")));
@@ -80,7 +81,7 @@ impl RobotLog {
         row.extend(body.accel_local.iter().chain(out.accel_local.iter()).map(|v| format!("{v:.6}")));
         let _ = writeln!(self.csv, "{}", row.join(","));
 
-        if out.drive != DriveMode::Track {
+        if !matches!(controller.maneuver, ActiveManeuver::Commanded { .. }) {
             self.flush_capture();
             return;
         }
