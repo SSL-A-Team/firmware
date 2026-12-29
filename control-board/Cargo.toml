@@ -57,6 +57,7 @@ apa102-spi = "0.5.1"
 ateam-lib-stm32 = { path = "../lib-stm32", default-features = false  }
 ateam-common-packets = { path = "../software-communication/ateam-common-packets/rust-lib" }
 ateam-controls = { path = "../controls/ateam-controls", features = ["defmt"] }
+ateam-controls-radio = { path = "../controls-radio", features = ["defmt"] }
 credentials = { path = "../credentials" }
 
 [features]
@@ -66,9 +67,8 @@ no-private-credentials = ["credentials/no-private-credentials"]
 hf-capture = []
 # hf-capture with the controller stage signal set instead of the actuator set
 hf-capture-stages = ["hf-capture"]
-# Stage isolation tests: radio parameter id 10 (FF_WHEEL_SLIP_COMP) sets a stage
-# bypass mask (motion/control_context.rs stage_bypass). Never for matches.
-stage-test = []
+# Controller stage bypass by radio parameter, for stage isolation tests. Never for matches.
+stage-test = ["ateam-controls-radio/stage-test"]
 
 [dev-dependencies]
 defmt-test = "0.4.0"

@@ -25,6 +25,8 @@
               components: rustfmt
           - name: Common
             run: cargo fmt --check --manifest-path common/Cargo.toml
+          - name: Controls Radio Adapter
+            run: cargo fmt --check --manifest-path controls-radio/Cargo.toml
           - name: Library
             run: cargo fmt --check --manifest-path lib-stm32/Cargo.toml
           - name: LIbrary Test Images

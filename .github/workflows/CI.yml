@@ -48,6 +48,10 @@ jobs:
         shell: bash
         run: |
           nix develop -c make software-communication--test
+      - name: Test Controls Radio Adapter
+        shell: bash
+        run: |
+          nix develop -c make controls-radio--test
       - name: Build Motor Controller Firmware
         shell: bash
         run: |

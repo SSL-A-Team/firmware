@@ -49,7 +49,7 @@ use ateam_control_board::{
     },
     robot_state::SharedRobotState,
 };
-use ateam_controls::linear_trajectory::LinearParams;
+use ateam_controls::trajectory::line::LinearParams;
 
 use embassy_time::Timer;
 use panic_probe as _;

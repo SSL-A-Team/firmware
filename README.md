@@ -26,6 +26,7 @@ The primary command `make control-board--control--run` will build all robot firm
 | Module                  | Description                                                                           |
 |-------------------------|---------------------------------------------------------------------------------------|
 | common                  | common libraries shared across modules                                                |
+| controls-radio          | adapter between the radio protocol and the controls library                            |
 | software\-communication | packet defintitions used for communication with software and between hardware modules |
 | motor-controller        | firmware binaries for stspin32 motor controllers (wheels, dribbler, tests)            |
 | kicker-board            | fimrware binaries for the kicker board                                                |

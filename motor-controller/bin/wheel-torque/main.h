@@ -59,16 +59,11 @@
 #define MAX_CURR_WHEEL_NOT_TURNING 2124
 // DF45M024053-A(2) peak current in mA (datasheet 7.0 A)
 #define DF45_PEAK_CURRENT_MA 7000
-// 95% of peak current in mA (the fraction of peak the reference drive design clamps at)
+// 95% of peak current in mA
 #define MAX_CURR_WHEEL_TURNING (DF45_PEAK_CURRENT_MA * 95 / 100)
-// Current allowed while the wheel is (nearly) stalled: the same as turning (the
-// reference design has no speed-dependent limit).
+// Current allowed while the wheel is (nearly) stalled
 #define MAX_CURR_WHEEL_BOOST MAX_CURR_WHEEL_TURNING
-// Wheel velocity loop defaults (P only). The gain scaled from a reference direct-drive
-// design (1.100 A/(rad/s); 2.78 kg robot, 32 mm wheels, 0.0369 N*m/A motors) by our
-// hardware (2.7 kg, 30 mm wheels, 0.0335 N*m/A), 1.034 A/(rad/s), limit-cycled at the
-// current clamp on robot 2 (on the stand and holding still on the floor), so the loop
-// runs at a lower hand-set gain and a wider anti-jitter band until it is tuned.
+// Wheel velocity loop defaults (P only). ~1 A/(rad/s) limit-cycles at the current clamp.
 #define WHEEL_VEL_KP_MA_PER_RADS 300.0f
 #define WHEEL_VEL_ANTI_JITTER_RADS 1.57f
 // Allowable control autority by the wheel vel PID as a percentage of the commanded feedforward current
