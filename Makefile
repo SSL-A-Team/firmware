@@ -168,20 +168,6 @@ control-board--clean: kicker-board--clean motor-controller--clean
 	cargo clean
 
 ##################
-#  robot motion  #
-##################
-
-.PHONY: robot-motion--test
-robot-motion--test:
-	cd robot-motion && \
-	cargo test
-test:: robot-motion--test
-
-robot-motion--clean:
-	cd robot-motion && \
-	cargo clean
-
-##################
 #  simulation    #
 ##################
 
@@ -212,4 +198,4 @@ control:: control-board--control--run
 all:: kicker-board--all motor-controller--all control-board--all
 
 .PHONY: clean
-clean: software-communication--clean kicker-board--clean motor-controller--clean control-board--clean robot-motion--clean sim--clean
+clean: software-communication--clean kicker-board--clean motor-controller--clean control-board--clean common--clean sim--clean

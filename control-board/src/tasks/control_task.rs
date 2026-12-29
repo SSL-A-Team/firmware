@@ -1,13 +1,18 @@
+use ateam_common::{control::control_tick, parameters, telemetry};
 use ateam_common_packets::{
     bindings::{
-        BasicControl, BasicTelemetry, BodyControlCommand, BodyControlMode, CcmMotionControlType,
-        ExtendedTelemetry, KickerTelemetry, PowerTelemetry,
+        BasicControl, BasicTelemetry, BodyControlCommand, BodyControlExtendedTelemetry,
+        BodyControlMode, CcmMotionControlType, ExtendedTelemetry, KickerTelemetry,
+        PowerTelemetry,
     },
     radio::TelemetryPacket,
 };
-use ateam_controls::controller::active_brake::ActiveBrakeController;
-use ateam_controls::defaults::DEFAULT_CONTROL_DT_US;
-use ateam_controls::{Vector3f, Vector4f};
+use ateam_controls::controller::context::ControlContext;
+use ateam_controls::controller::{ImuSample, MotorMode};
+use ateam_controls::controller::DEFAULT_CONTROL_DT_US;
+use ateam_controls::maneuvers::ActiveManeuver;
+use ateam_controls::state_estimation::VisionSample;
+use ateam_controls::{Vector2f, Vector3f, Vector4f};
 
 use crate::create_error_telemetry_from_string;
 use ateam_lib_stm32::{
@@ -20,12 +25,7 @@ use embassy_time::{Duration, Instant, Ticker, Timer};
 
 use crate::{
     include_external_cpp_bin,
-    motion::{
-        body_controller::BodyController,
-        drive::{clamp_ff_current_ma, drive_mode, DriveMode},
-    },
     motor::CurrentControlledMotor,
-    parameter_interface::ParameterInterface,
     pins::*,
     robot_state::{RobotState, SharedRobotState},
     tasks::imu_task,
@@ -158,8 +158,6 @@ pub struct ControlTask<
     motor_bl: ControlWheelMotor,
     motor_br: ControlWheelMotor,
     motor_fr: ControlWheelMotor,
-
-    active_brake_controller: ActiveBrakeController,
 }
 
 impl<
@@ -223,7 +221,6 @@ impl<
             motor_bl,
             motor_br,
             motor_fr,
-            active_brake_controller: ActiveBrakeController::default(),
         }
     }
 
@@ -231,7 +228,8 @@ impl<
         &mut self,
         seq_number: u16,
         timestamp_us: u64,
-        robot_controller: &mut BodyController,
+        ctx: &ControlContext,
+        body_control_telemetry: BodyControlExtendedTelemetry,
         cur_state: RobotState,
     ) {
         self.motor_fl.send_motion_command();
@@ -254,8 +252,8 @@ impl<
             .dribbler_motor
             .hall_disconnected_error() as u32;
 
-        let state_est = robot_controller.controller.control_context.state_estimate;
-        let vel_local = robot_controller.controller.control_context.state_estimate_vel_local;
+        let state_est = ctx.estimate.state;
+        let vel_local = ctx.estimate.vel_local;
 
         let basic_telem = TelemetryPacket::Basic(BasicTelemetry {
             transmission_sequence_number: 0,
@@ -295,7 +293,7 @@ impl<
             ),
             battery_percent: self.last_power_telemetry.battery_info.battery_pct as u16,
             kicker_charge_percent: self.last_kicker_telemetry.charge_pct,
-            control_telem: robot_controller.get_control_telem(),
+            control_telem: Default::default(),
             pos_est: [
                 (state_est.x * 1000.0).clamp(i16::MIN as f32, i16::MAX as f32) as i16,
                 (state_est.y * 1000.0).clamp(i16::MIN as f32, i16::MAX as f32) as i16,
@@ -322,7 +320,7 @@ impl<
             back_left_motor: self.motor_bl.get_latest_state(),
             back_right_motor: self.motor_br.get_latest_state(),
             front_right_motor: self.motor_fr.get_latest_state(),
-            body_control_telemetry: robot_controller.get_control_debug_telem(),
+            body_control_telemetry,
             kicker_status: self.last_kicker_telemetry,
         };
 
@@ -375,8 +373,9 @@ impl<
         let loop_period = Duration::from_micros(DEFAULT_CONTROL_DT_US as u64);
         let mut loop_rate_ticker = Ticker::every(loop_period);
 
-        let mut robot_controller = BodyController::new(DEFAULT_CONTROL_DT_US as f32 * 1e-6);
-        robot_controller.set_trace_clock(|| Instant::now().as_micros());
+        let mut ctx = ControlContext::new(DEFAULT_CONTROL_DT_US as f32 * 1e-6);
+        let mut maneuver = ActiveManeuver::Off;
+        let mut command_received = false;
 
         let mut _cmd_mode = BodyControlMode::BCM_OFF;
         let mut _cmd = BodyControlCommand::default();
@@ -450,38 +449,16 @@ impl<
                                 | (latest_control.vision_capture_us_lo as u64);
                         vision_update = latest_control.vision_update() != 0;
 
-                        // Wheel torque (current) control is always on; the radio bit
-                        // only selects whether the wheel velocity loop runs too.
-                        let wheel_motion_type = if latest_control.wheel_vel_control_enabled() != 0 {
-                            CcmMotionControlType::CCM_MCT_VELOCITY_CURRENT
-                        } else {
-                            CcmMotionControlType::CCM_MCT_CURRENT
-                        };
-
-                        self.motor_fl.set_motion_type(wheel_motion_type);
-                        self.motor_bl.set_motion_type(wheel_motion_type);
-                        self.motor_br.set_motion_type(wheel_motion_type);
-                        self.motor_fr.set_motion_type(wheel_motion_type);
-
-                        self.motor_fl.set_motion_enabled(true);
-                        self.motor_bl.set_motion_enabled(true);
-                        self.motor_br.set_motion_enabled(true);
-                        self.motor_fr.set_motion_enabled(true);
-
                         self.last_command = latest_control;
                         ticks_since_control_packet = 0;
+                        command_received = true;
                     }
                     ateam_common_packets::radio::DataPacket::ParameterCommand(latest_param_cmd) => {
-                        let param_cmd_resp = robot_controller.apply_command(&latest_param_cmd);
+                        let param_cmd_resp =
+                            parameters::apply(&mut ctx, &mut maneuver, &latest_param_cmd);
                         if param_cmd_resp.is_ok() {
-                            // parameters used outside the body controller
-                            let params = robot_controller.controller.control_context.params;
-                            self.active_brake_controller = ActiveBrakeController::new(
-                                params.brake_kp,
-                                params.brake_anti_jitter_rads,
-                                params.brake_max_current_a,
-                            );
-                            imu_task::set_accel_filter_cutoff_hz(params.imu_accel_lpf_cutoff_hz);
+                            // parameters used outside the controller
+                            imu_task::set_accel_filter_cutoff_hz(ctx.params.imu_accel_lpf_cutoff_hz);
                         }
 
                         if let Ok(resp) = param_cmd_resp {
@@ -529,143 +506,120 @@ impl<
             }
 
             if self.last_command.reset_controller() != 0 {
-                robot_controller.reset();
+                ctx.reset();
+                maneuver = ActiveManeuver::Off;
             }
 
-            match robot_controller.control_update(
+            // No command yet, or the last one timed out: the robot brakes to rest and
+            // turns its motors off.
+            let timed_out = ticks_since_control_packet
+                >= (ctx.params.maneuver.command_timeout_s * CONTROL_FREQ) as usize;
+            let command = (command_received && !timed_out).then_some(&self.last_command);
+            let was_braking_to_rest = matches!(maneuver, ActiveManeuver::BrakeToRest(_));
+            let (setpoints, control_err) = control_tick(
+                &mut ctx,
+                &mut maneuver,
+                command,
+                self.stop_wheels(),
                 Instant::now().as_micros(),
-                self.last_command,
-                last_vision_pos_meas,
-                last_vision_t_capture_host_us,
-                vision_update,
+                vision_update.then_some(VisionSample {
+                    meas: last_vision_pos_meas,
+                    t_capture_host_us: last_vision_t_capture_host_us,
+                }),
                 wheel_vel_meas,
-                self.last_imu_gyro_theta,
-                self.last_imu_accel_x,
-                self.last_imu_accel_y,
-                ticks_since_trace_print >= TRACE_PRINT_INTERVAL_TICKS,
-            ) {
-                Ok(vel_clamped) => {
-                    if vel_clamped && self.body_vel_clamp_err_limiter.is_allowed() {
-                        defmt::warn!("body velocity clamped");
-                        self.telemetry_publisher.publish_immediate(
-                            TelemetryPacket::ErrorTelemetry(create_error_telemetry_from_string(
-                                "body velocity clamped",
-                            )),
-                        );
-                    }
-                    if self.vision_gate_err_limiter.is_allowed() {
-                        // let msg = match robot_controller.controller.control_context.last_gate_event {
-                        //     VisionGateEvent::SeedReset => {
-                        //         Some("vision gate: seed unstable, restarting")
-                        //     }
-                        //     VisionGateEvent::FirstReject => Some("vision gate: outlier rejected"),
-                        //     VisionGateEvent::AcceptJump => {
-                        //         Some("vision gate: large jump accepted, controller reset")
-                        //     }
-                        //     VisionGateEvent::None => None,
-                        // };
-                        // if let Some(msg) = msg {
-                        //     self.telemetry_publisher.publish_immediate(
-                        //         TelemetryPacket::ErrorTelemetry(
-                        //             create_error_telemetry_from_string(msg),
-                        //         ),
-                        //     );
-                        // }
-                    }
-                    if robot_controller.tracking_divergence_recovery_active()
-                        && self.tracking_diverged_err_limiter.is_allowed()
-                    {
-                        self.telemetry_publisher.publish_immediate(
-                            TelemetryPacket::ErrorTelemetry(create_error_telemetry_from_string(
-                                "tracking diverged (possible collision), braking before reset",
-                            )),
-                        );
-                    }
-                }
-                Err(e) => {
-                    self.shared_robot_state.set_controls_err(true);
-                    if self.control_update_err_limiter.is_allowed() {
-                        defmt::error!("control update error: {}", e);
-                        let err_telem = create_error_telemetry_from_string(e.as_str());
-                        self.telemetry_publisher
-                            .publish_immediate(TelemetryPacket::ErrorTelemetry(err_telem));
-                    }
-                }
-            }
+                ImuSample {
+                    accel: Vector2f::new(self.last_imu_accel_x, self.last_imu_accel_y),
+                    gyro_w: self.last_imu_gyro_theta,
+                },
+            );
+            let (motor_mode, wheel_vel_cmd, wheel_current_cmd) =
+                (setpoints.mode, setpoints.vel, setpoints.current);
+            let body_control_telemetry = telemetry::body_control(
+                &ctx,
+                &maneuver,
+                &self.last_command.get_maneuver_command(),
+                last_vision_pos_meas,
+            );
             vision_update = false; // reset vision update flag after use
 
-            let drive = drive_mode(
-                &self.last_command,
-                _cmd_mode,
-                self.stop_wheels()
-                    || ticks_since_control_packet
-                        >= (robot_controller.controller.control_context.params.command_timeout_s
-                            * CONTROL_FREQ) as usize,
-                &robot_controller,
-            );
-            let in_hard_stop = drive == DriveMode::Off;
-            let in_active_brake = drive == DriveMode::Brake;
+            if let Some(e) = control_err {
+                self.shared_robot_state.set_controls_err(true);
+                if self.control_update_err_limiter.is_allowed() {
+                    defmt::error!("control update error: {}", e);
+                    let err_telem = create_error_telemetry_from_string(e.as_str());
+                    self.telemetry_publisher
+                        .publish_immediate(TelemetryPacket::ErrorTelemetry(err_telem));
+                }
+            }
+            if ctx.output.vel_clamped && self.body_vel_clamp_err_limiter.is_allowed() {
+                defmt::warn!("body velocity clamped");
+                self.telemetry_publisher
+                    .publish_immediate(TelemetryPacket::ErrorTelemetry(
+                        create_error_telemetry_from_string("body velocity clamped"),
+                    ));
+            }
+            if self.vision_gate_err_limiter.is_allowed() {
+                // let msg = match ctx.state_estimator.last_gate_event {
+                //     VisionGateEvent::SeedReset => {
+                //         Some("vision gate: seed unstable, restarting")
+                //     }
+                //     VisionGateEvent::FirstReject => Some("vision gate: outlier rejected"),
+                //     VisionGateEvent::AcceptJump => {
+                //         Some("vision gate: large jump accepted, controller reset")
+                //     }
+                //     VisionGateEvent::None => None,
+                // };
+                // if let Some(msg) = msg {
+                //     self.telemetry_publisher.publish_immediate(
+                //         TelemetryPacket::ErrorTelemetry(
+                //             create_error_telemetry_from_string(msg),
+                //         ),
+                //     );
+                // }
+            }
+            if !was_braking_to_rest
+                && matches!(maneuver, ActiveManeuver::BrakeToRest(_))
+                && command.is_some()
+                && self.tracking_diverged_err_limiter.is_allowed()
+            {
+                self.telemetry_publisher
+                    .publish_immediate(TelemetryPacket::ErrorTelemetry(
+                        create_error_telemetry_from_string(
+                            "braking to rest (vision lost or tracking diverged), then motors off",
+                        ),
+                    ));
+            }
 
-            // wheel_current_cmd in Amperes; converted to mA below.
+            let in_hard_stop = motor_mode == MotorMode::Off;
             if in_hard_stop != motors_locked_out {
                 if in_hard_stop {
                     defmt::info!("control task - motor commands locked out");
                 } else {
-                    {
-                        _cmd_mode
-                    };
                     #[cfg(feature = "hf-capture")]
                     hf_capture.on_motors_enabled();
                 }
                 motors_locked_out = in_hard_stop;
             }
-            let (wheel_current_cmd, wheel_vel_cmd) = if in_hard_stop {
-                self.active_brake_controller.reset();
-                // Motors off (no drive, the wheel speed loop does not run). The next
-                // command packet restores the motion type.
-                self.motor_fl
-                    .set_motion_type(CcmMotionControlType::CCM_MCT_MOTOR_OFF);
-                self.motor_bl
-                    .set_motion_type(CcmMotionControlType::CCM_MCT_MOTOR_OFF);
-                self.motor_br
-                    .set_motion_type(CcmMotionControlType::CCM_MCT_MOTOR_OFF);
-                self.motor_fr
-                    .set_motion_type(CcmMotionControlType::CCM_MCT_MOTOR_OFF);
-                (Vector4f::default(), Vector4f::default())
-            } else if in_active_brake {
-                // Force current-only mode every tick while braking so the motion
-                // type cannot lag behind game state changes between command packets.
-                self.motor_fl
-                    .set_motion_type(CcmMotionControlType::CCM_MCT_CURRENT);
-                self.motor_bl
-                    .set_motion_type(CcmMotionControlType::CCM_MCT_CURRENT);
-                self.motor_br
-                    .set_motion_type(CcmMotionControlType::CCM_MCT_CURRENT);
-                self.motor_fr
-                    .set_motion_type(CcmMotionControlType::CCM_MCT_CURRENT);
-                self.motor_fl.set_motion_enabled(true);
-                self.motor_bl.set_motion_enabled(true);
-                self.motor_br.set_motion_enabled(true);
-                self.motor_fr.set_motion_enabled(true);
-                let brake_a = self
-                    .active_brake_controller
-                    .compute(wheel_vel_meas, DEFAULT_CONTROL_DT_US as f32 * 1e-6);
-                (brake_a, Vector4f::default())
-            } else {
-                self.active_brake_controller.reset();
-                (
-                    robot_controller.get_wheel_currents(),
-                    robot_controller.get_wheel_velocities(),
-                )
+            let motion_type = match motor_mode {
+                MotorMode::Off => CcmMotionControlType::CCM_MCT_MOTOR_OFF,
+                MotorMode::Velocity => CcmMotionControlType::CCM_MCT_VELOCITY,
+                MotorMode::Current => CcmMotionControlType::CCM_MCT_CURRENT,
+                MotorMode::VelocityCurrent => CcmMotionControlType::CCM_MCT_VELOCITY_CURRENT,
             };
+            for motor in [
+                &mut self.motor_fl,
+                &mut self.motor_bl,
+                &mut self.motor_br,
+                &mut self.motor_fr,
+            ] {
+                motor.set_motion_type(motion_type);
+                motor.set_motion_enabled(!in_hard_stop);
+            }
 
-            ////////////////// TODO: Move this/delete this //////////////////////
-
-            // Per-wheel clamp of the feed-forward current (the wheel firmware clamps
-            // the total current again, independently).
-            let (wheel_ma, ff_clamped) = clamp_ff_current_ma(wheel_current_cmd);
-            if ff_clamped && self.high_current_err_limiter.is_allowed() {
-                let unclamped_ma = wheel_current_cmd * 1000.0;
+            // wheel_current_cmd in Amperes, already clamped per wheel by the controller.
+            let wheel_ma = wheel_current_cmd * 1000.0;
+            if ctx.output.ff_clamped && self.high_current_err_limiter.is_allowed() {
+                let unclamped_ma = ctx.output.ff_current * 1000.0;
                 defmt::warn!(
                     "wheel FF current clamped: {} {} {} {}",
                     unclamped_ma.x as i16,
@@ -680,8 +634,9 @@ impl<
             }
 
             if ticks_since_trace_print >= TRACE_PRINT_INTERVAL_TICKS {
-                let state = robot_controller.controller.control_context.state_estimate;
-                let wheel_torques = robot_controller.get_wheel_torques();
+                let state = ctx.estimate.state;
+                let wheel_torques =
+                    wheel_current_cmd * ctx.robot_model.get_params().motor_torque_constant_nmpa;
                 defmt::trace!(
                     "state position: {}, {}, {}",
                     state[(0, 0)],
@@ -733,14 +688,13 @@ impl<
             {
                 use super::hf_capture::q;
                 let tick = ctrl_seq_number as i16;
-                let ctx = &robot_controller.controller.control_context;
-                let tr = ctx.tracking_debug;
-                let od = robot_controller.controller.output_debug;
-                let est = ctx.state_estimate;
+                let tr = ctx.tracking.debug;
+                let od = ctx.output.debug;
+                let est = ctx.estimate.state;
                 let r = tr.ref_state;
                 let ra = tr.ref_accel;
-                let vu = robot_controller.controller.body_vel_out;
-                let au = robot_controller.controller.body_accel_out;
+                let vu = ctx.output.body_vel;
+                let au = ctx.output.body_accel;
                 let ws = wheel_vel_cmd;
                 let wm = wheel_vel_meas;
                 let wk = od.wheel_vel_kinematic;
@@ -825,8 +779,8 @@ impl<
                 use super::hf_capture::q;
                 let tick = ctrl_seq_number as i16;
                 let gyro = self.last_imu_gyro_theta;
-                let state = robot_controller.controller.control_context.state_estimate;
-                let u = robot_controller.controller.body_vel_out;
+                let state = ctx.estimate.state;
+                let u = ctx.output.body_vel;
                 let (mfl, mbl, mbr, mfr) = (
                     &self.motor_fl,
                     &self.motor_bl,
@@ -873,7 +827,8 @@ impl<
             self.send_motor_commands_and_telemetry(
                 ctrl_seq_number,
                 timestamp_us,
-                &mut robot_controller,
+                &ctx,
+                body_control_telemetry,
                 cur_state,
             );
 

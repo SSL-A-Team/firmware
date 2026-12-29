@@ -4,7 +4,7 @@
 //! continuous tracking segment, for `controls/analysis/hf_stage_check.py`.
 
 use crate::core::{BodyState, RobotCore, TickOutput};
-use ateam_robot_motion::drive::DriveMode;
+use crate::core::DriveMode;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -46,15 +46,13 @@ impl RobotLog {
     }
 
     pub fn record(&mut self, t_us: u64, body: &BodyState, core: &RobotCore, out: &TickOutput) {
-        let (tick, cmd, controller, motors) =
-            (core.tick(), core.last_command(), core.controller(), core.motors());
-        let debug = controller.get_control_debug_telem();
-        let controller = &controller.controller;
-        let ctx = &controller.control_context;
-        let est = ctx.state_estimate;
-        let tr = ctx.tracking_debug;
-        let od = controller.output_debug;
-        let (vu, au) = (controller.body_vel_out, controller.body_accel_out);
+        let (tick, cmd, ctx, motors) =
+            (core.tick(), core.last_command(), core.context(), core.motors());
+        let debug = core.body_control_telemetry();
+        let est = ctx.estimate.state;
+        let tr = ctx.tracking.debug;
+        let od = ctx.output.debug;
+        let (vu, au) = (ctx.output.body_vel, ctx.output.body_accel);
 
         let mut row: Vec<String> = vec![
             t_us.to_string(),
@@ -74,7 +72,7 @@ impl RobotLog {
         push(out.wheel_ff_ma.as_slice());
         push(out.wheel_vel_meas.as_slice());
         push(out.wheel_current.as_slice());
-        row.push((ctx.vision_active() as u8).to_string());
+        row.push((ctx.state_estimator.vision_active() as u8).to_string());
         row.push(debug.vision_update().to_string());
         row.push((motors.iter().any(|m| m.torque_limited()) as u8).to_string());
         // Acceleration the simulator reports for the body (this tick's input) and the

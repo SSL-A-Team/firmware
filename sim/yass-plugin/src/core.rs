@@ -8,16 +8,17 @@
 use crate::motor::{MotorBoardParams, WheelMotorBoard};
 use crate::plant::{DrivePlant, PlantParams};
 use crate::sensors::{Resonator, Rng, SensorParams};
+use ateam_common::{control::control_tick, parameters, telemetry};
 use ateam_common_packets::bindings::{
-    BasicControl, BasicTelemetry, CcmMotionControlType, ExtendedTelemetry, ParameterCommand,
-    PowerTelemetry,
+    BasicControl, BasicTelemetry, BodyControlExtendedTelemetry, CcmMotionControlType,
+    ExtendedTelemetry, ParameterCommand, PowerTelemetry,
 };
 use ateam_common_packets::radio::DataPacket;
+use ateam_controls::controller::context::ControlContext;
+use ateam_controls::controller::{ImuSample, MotorMode};
+use ateam_controls::maneuvers::ActiveManeuver;
+use ateam_controls::state_estimation::VisionSample;
 use ateam_controls::{Vector3f, Vector4f};
-use ateam_controls::controller::active_brake::ActiveBrakeController;
-use ateam_robot_motion::body_controller::BodyController;
-use ateam_robot_motion::drive::{clamp_ff_current_ma, drive_mode, DriveMode};
-use ateam_robot_motion::parameter_interface::ParameterInterface;
 use std::collections::VecDeque;
 
 /// Control period (us).
@@ -37,10 +38,33 @@ pub struct BodyState {
     pub accel_local: Vector3f,
 }
 
+/// What the drive does this tick, from the active maneuver.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum DriveMode {
+    /// Motors off.
+    Off,
+    /// Active brake (hold or brake to rest).
+    Brake,
+    /// A commanded maneuver.
+    Track,
+}
+
+impl DriveMode {
+    fn of(maneuver: &ActiveManeuver) -> Self {
+        match maneuver {
+            ActiveManeuver::Off => Self::Off,
+            ActiveManeuver::HoldBrake(_) | ActiveManeuver::BrakeToRest(_) => Self::Brake,
+            ActiveManeuver::Commanded { .. } => Self::Track,
+        }
+    }
+}
+
 /// Per-tick outputs.
 #[derive(Clone, Copy, Debug)]
 pub struct TickOutput {
     pub drive: DriveMode,
+    /// Motor mode sent to the motor boards.
+    pub motor_mode: MotorMode,
     /// Wheel speed setpoints sent to the motor boards (rad/s).
     pub wheel_vel_cmd: Vector4f,
     /// Feed-forward currents sent to the motor boards (mA).
@@ -63,8 +87,9 @@ struct VisionMeas {
 }
 
 pub struct RobotCore {
-    controller: Box<BodyController>,
-    active_brake: ActiveBrakeController,
+    ctx: Box<ControlContext>,
+    maneuver: ActiveManeuver,
+    body_telemetry: BodyControlExtendedTelemetry,
     motors: [WheelMotorBoard; 4],
     plant: DrivePlant,
     sensors: SensorParams,
@@ -92,12 +117,12 @@ impl RobotCore {
     ) -> Result<Self, String> {
         let mut motors = core::array::from_fn(|_| WheelMotorBoard::new(motor));
         for m in &mut motors {
-            // Motion is enabled by the first control packet.
             m.motion_type = CcmMotionControlType::CCM_MCT_MOTOR_OFF;
         }
         Ok(Self {
-            controller: Box::new(BodyController::new(DT)),
-            active_brake: ActiveBrakeController::default(),
+            ctx: Box::new(ControlContext::new(DT)),
+            maneuver: ActiveManeuver::Off,
+            body_telemetry: BodyControlExtendedTelemetry::default(),
             motors,
             plant: DrivePlant::new(plant)?,
             sensors,
@@ -113,8 +138,16 @@ impl RobotCore {
         })
     }
 
-    pub fn controller(&self) -> &BodyController {
-        &self.controller
+    pub fn context(&self) -> &ControlContext {
+        &self.ctx
+    }
+
+    pub fn maneuver(&self) -> &ActiveManeuver {
+        &self.maneuver
+    }
+
+    pub fn body_control_telemetry(&self) -> &BodyControlExtendedTelemetry {
+        &self.body_telemetry
     }
 
     pub fn motors(&self) -> &[WheelMotorBoard; 4] {
@@ -142,23 +175,7 @@ impl RobotCore {
     /// Apply a parameter command now (bypassing the radio latency), as the
     /// control task does, returning the reply.
     pub fn apply_parameter(&mut self, param: &ParameterCommand) -> ParameterCommand {
-        let reply = self.controller.apply_command(param);
-        if reply.is_ok() {
-            // parameters used outside the body controller
-            let p = self.controller.controller.control_context.params;
-            self.active_brake = ActiveBrakeController::new(
-                p.brake_kp,
-                p.brake_anti_jitter_rads,
-                p.brake_max_current_a,
-            );
-        }
-        reply.unwrap_or_else(|nack| nack)
-    }
-
-    fn set_motion_type(&mut self, t: CcmMotionControlType::Type) {
-        for m in &mut self.motors {
-            m.motion_type = t;
-        }
+        parameters::apply(&mut self.ctx, &mut self.maneuver, param).unwrap_or_else(|nack| nack)
     }
 
     fn handle_control(&mut self, t_us: u64, cmd: BasicControl) {
@@ -184,13 +201,6 @@ impl RobotCore {
                 });
             }
         }
-        // Wheel current control is always on; the radio bit only selects
-        // whether the wheel velocity loop runs too.
-        self.set_motion_type(if cmd.wheel_vel_control_enabled() != 0 {
-            CcmMotionControlType::CCM_MCT_VELOCITY_CURRENT
-        } else {
-            CcmMotionControlType::CCM_MCT_CURRENT
-        });
         self.last_cmd = cmd;
         self.ticks_since_cmd = 0;
     }
@@ -225,7 +235,7 @@ impl RobotCore {
             body.accel_local.y + s.accel_bias_mps2[1] + self.rng.gauss(s.accel_noise_mps2),
         ];
         if s.accel_lpf {
-            let fc = self.controller.controller.control_context.params.imu_accel_lpf_cutoff_hz;
+            let fc = self.ctx.params.imu_accel_lpf_cutoff_hz;
             let alpha = libm::expf(-core::f32::consts::TAU * fc * DT);
             for (f, a) in self.accel_filtered.iter_mut().zip(accel_raw) {
                 *f = alpha * *f + (1.0 - alpha) * a;
@@ -236,47 +246,44 @@ impl RobotCore {
 
         let controller_reset = self.last_cmd.reset_controller() != 0;
         if controller_reset {
-            self.controller.reset();
+            self.ctx.reset();
+            self.maneuver = ActiveManeuver::Off;
         }
-        if let Err(e) = self.controller.control_update(
-            t_us,
-            self.last_cmd,
-            vision.map_or(Vector3f::zeros(), |v| v.pos),
-            vision.map_or(0, |v| v.t_capture_us),
-            vision.is_some(),
-            wheel_vel_meas,
-            gyro,
-            self.accel_filtered[0],
-            self.accel_filtered[1],
+        let timed_out = self.ticks_since_cmd >= (self.ctx.params.maneuver.command_timeout_s / DT) as u32;
+        let command = (!timed_out).then_some(&self.last_cmd);
+        let (setpoints, error) = control_tick(
+            &mut self.ctx,
+            &mut self.maneuver,
+            command,
             false,
-        ) {
+            t_us,
+            vision.map(|v| VisionSample { meas: v.pos, t_capture_host_us: v.t_capture_us }),
+            wheel_vel_meas,
+            ImuSample { accel: self.accel_filtered.into(), gyro_w: gyro },
+        );
+        let (motor_mode, wheel_vel_cmd, wheel_current_cmd) =
+            (setpoints.mode, setpoints.vel, setpoints.current);
+        if let Some(e) = error {
             eprintln!("ateam_firmware: control update error: {}", e.as_str());
         }
-
-        let timeout_ticks =
-            (self.controller.controller.control_context.params.command_timeout_s / DT) as u32;
-        let drive = drive_mode(
-            &self.last_cmd,
-            self.last_cmd.body_control_mode,
-            self.ticks_since_cmd >= timeout_ticks,
-            &self.controller,
+        self.body_telemetry = telemetry::body_control(
+            &self.ctx,
+            &self.maneuver,
+            &self.last_cmd.get_maneuver_command(),
+            vision.map_or(Vector3f::zeros(), |v| v.pos),
         );
-        let (wheel_current_cmd, wheel_vel_cmd) = match drive {
-            DriveMode::Off => {
-                self.active_brake.reset();
-                (Vector4f::zeros(), Vector4f::zeros())
-            }
-            DriveMode::Brake => {
-                self.set_motion_type(CcmMotionControlType::CCM_MCT_CURRENT);
-                (self.active_brake.compute(wheel_vel_meas, DT), Vector4f::zeros())
-            }
-            DriveMode::Track => {
-                self.active_brake.reset();
-                (self.controller.get_wheel_currents(), self.controller.get_wheel_velocities())
-            }
+        let drive = DriveMode::of(&self.maneuver);
+        let motion_type = match motor_mode {
+            MotorMode::Off => CcmMotionControlType::CCM_MCT_MOTOR_OFF,
+            MotorMode::Velocity => CcmMotionControlType::CCM_MCT_VELOCITY,
+            MotorMode::Current => CcmMotionControlType::CCM_MCT_CURRENT,
+            MotorMode::VelocityCurrent => CcmMotionControlType::CCM_MCT_VELOCITY_CURRENT,
         };
-        let (wheel_ff_ma, _) = clamp_ff_current_ma(wheel_current_cmd);
-        self.motors_driven = drive != DriveMode::Off;
+        for m in &mut self.motors {
+            m.motion_type = motion_type;
+        }
+        let wheel_ff_ma = wheel_current_cmd * 1000.0;
+        self.motors_driven = motor_mode != MotorMode::Off;
 
         // Motor boards: encoders over the last period, then the new command.
         let prev_current = Vector4f::from_fn(|i, _| self.motors[i].current_a());
@@ -294,6 +301,7 @@ impl RobotCore {
         (
             TickOutput {
                 drive,
+                motor_mode,
                 wheel_vel_cmd,
                 wheel_ff_ma,
                 wheel_vel_meas,
@@ -313,21 +321,19 @@ impl RobotCore {
     /// Extended telemetry is due this tick: periodically, and on every tick a
     /// vision measurement was applied or rejected as too old.
     pub fn extended_telemetry_due(&self) -> bool {
-        let debug = self.controller.get_control_debug_telem();
-        self.periodic_telemetry_due() || debug.vision_update() != 0 || debug.vision_old() != 0
+        let t = &self.body_telemetry;
+        self.periodic_telemetry_due() || t.vision_update() != 0 || t.vision_old() != 0
     }
 
     pub fn basic_telemetry(&self, ball_sense: bool, controller_reset: bool) -> BasicTelemetry {
-        let ctx = &self.controller.controller.control_context;
-        let state = ctx.state_estimate;
-        let vel_local = ctx.state_estimate_vel_local;
+        let state = self.ctx.estimate.state;
+        let vel_local = self.ctx.estimate.vel_local;
         let q = |v: f32| (v * 1000.0).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
         let mut basic = BasicTelemetry {
             control_data_sequence_number: self.tick as u8,
             body_control_mode: self.last_cmd.body_control_mode,
             battery_percent: 100,
             kicker_charge_percent: 100,
-            control_telem: self.controller.get_control_telem(),
             pos_est: [q(state[0]), q(state[1]), q(state[2])],
             vel_est: [q(vel_local.x), q(vel_local.y), q(vel_local.z)],
             ..Default::default()
@@ -352,7 +358,7 @@ impl RobotCore {
             back_left_motor: self.motors[1].telemetry(),
             back_right_motor: self.motors[2].telemetry(),
             front_right_motor: self.motors[3].telemetry(),
-            body_control_telemetry: self.controller.get_control_debug_telem(),
+            body_control_telemetry: self.body_telemetry,
             ..Default::default()
         }
     }

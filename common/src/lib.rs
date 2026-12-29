@@ -1,14 +1,31 @@
-pub fn add(left: usize, right: usize) -> usize {
-    left + right
+//! Firmware shared by the control board and the simulator: runs the `ateam_controls`
+//! body controller on the robot radio protocol.
+//!
+//! - `control`: one control tick on the last radio command (`control_tick`).
+//! - `maneuvers`: radio maneuver commands to the `ateam_controls` maneuvers.
+//! - `parameters`: the controller's radio parameters.
+//! - `telemetry`: the body control telemetry.
+//!
+//! `no_std` with no hardware dependencies. The `defmt` feature routes the log messages
+//! to defmt.
+
+#![no_std]
+
+// Log macros: defmt with the `defmt` feature, otherwise discarded.
+macro_rules! log_info {
+    ($($t:tt)*) => {{
+        #[cfg(feature = "defmt")]
+        defmt::info!($($t)*);
+    }};
+}
+macro_rules! log_warn {
+    ($($t:tt)*) => {{
+        #[cfg(feature = "defmt")]
+        defmt::warn!($($t)*);
+    }};
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub mod control;
+pub mod maneuvers;
+pub mod parameters;
+pub mod telemetry;

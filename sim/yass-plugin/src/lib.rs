@@ -3,8 +3,9 @@
 //! Each simulated robot speaks the robot radio protocol to the software's
 //! radio bridge (discovery hello, `BasicControl` / `ParameterCommand` in,
 //! telemetry out) on its own loopback address, and runs the control board's
-//! `BodyController` (`ateam-robot-motion`) every 1 ms yass frame. Its wheel
-//! speed setpoints and feed-forward currents go to emulated wheel motor boards;
+//! controller (`ateam_common::control::control_tick` on the `ateam-controls` body
+//! controller) every 1 ms yass frame. Its motor mode, wheel speed setpoints and
+//! feed-forward currents go to emulated wheel motor boards;
 //! the motor currents drive the simulated body through a drive and floor model,
 //! commanded to yass as a local acceleration.
 //!

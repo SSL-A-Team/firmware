@@ -8,10 +8,10 @@ Runs the A-Team robot body controller for simulated robots in
   `ParameterCommand` packets in and basic/extended telemetry out, on its own
   loopback address (`127.0.0.2` for robot 0, `127.0.0.3` for robot 1, ...).
 - runs the control board's per-tick sequence every 1 ms yass frame: one radio
-  packet, `BodyController::control_update` (the `ateam-controls` body controller
-  through the `robot-motion` packet adapter, the same code as the control board),
-  then the shared drive selection (off / active
-  brake / track) and per-wheel feed-forward current clamp.
+  packet, then `ateam_common::control::control_tick` (the `ateam-controls` body
+  controller on the radio protocol, the same code as the control board), which
+  picks the maneuver (motors off, active brake or the commanded maneuver) and
+  returns the motor mode, wheel speed setpoints and feed-forward currents.
 - sends each wheel's speed setpoint and feed-forward current to an emulated
   wheel motor board (`motor-controller/bin/wheel-torque`): 4000-count encoder
   with a 100 Hz low-pass, P velocity loop (0.3 A/(rad/s), 1.57 rad/s

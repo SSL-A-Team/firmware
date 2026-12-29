@@ -6,7 +6,7 @@ use crate::sensors::SensorParams;
 use ateam_common_packets::bindings::{
     ParameterCommand, ParameterCommandCode, ParameterDataFormat, ParameterName,
 };
-use ateam_robot_motion::parameters::expected_format;
+use ateam_common::parameters::expected_format;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;

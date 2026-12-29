@@ -18,7 +18,7 @@ use ateam_lib_stm32::filter::{Filter, IirFilter};
 
 use crate::create_error_telemetry_from_string;
 use crate::imu_calibration::{erase_calibration, load_calibration_to_chip, run_calibration};
-use ateam_controls::controller::params::{IMU_ACCEL_LPF_CUTOFF_HZ, IMU_ACCEL_SAMPLE_RATE_HZ};
+use ateam_controls::state_estimation::{IMU_ACCEL_LPF_CUTOFF_HZ, IMU_ACCEL_SAMPLE_RATE_HZ};
 use crate::pins::*;
 use crate::robot_state::SharedRobotState;
 use crate::tasks::dotstar_task::{ControlBoardLedCommand, ImuStatusLedCommand};

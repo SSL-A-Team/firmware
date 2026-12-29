@@ -11,7 +11,7 @@ use crate::log::RobotLog;
 use ateam_common_packets::bindings::{DribblerCommand as RadioDribbler, KickRequest};
 use ateam_common_packets::radio::DataPacket;
 use ateam_controls::{z_rotation_mat, Vector3f};
-use ateam_robot_motion::drive::DriveMode;
+use crate::core::DriveMode;
 use std::time::Instant;
 use yass_corelib::{
     DribblerCommand, KickCommand, MotionCommand, MotionCommandFrame, Robot, RobotCommand,
