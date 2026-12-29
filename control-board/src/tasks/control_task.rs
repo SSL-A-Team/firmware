@@ -5,6 +5,7 @@ use ateam_common_packets::{
     },
     radio::TelemetryPacket,
 };
+use ateam_controls::controller::active_brake::ActiveBrakeController;
 use ateam_controls::defaults::DEFAULT_CONTROL_DT_US;
 use ateam_controls::{Vector3f, Vector4f};
 
@@ -20,7 +21,6 @@ use embassy_time::{Duration, Instant, Ticker, Timer};
 use crate::{
     include_external_cpp_bin,
     motion::{
-        active_brake::ActiveBrakeController,
         body_controller::BodyController,
         drive::{clamp_ff_current_ma, drive_mode, DriveMode},
     },
@@ -254,8 +254,8 @@ impl<
             .dribbler_motor
             .hall_disconnected_error() as u32;
 
-        let state_est = robot_controller.control_context.state_estimate;
-        let vel_local = robot_controller.control_context.state_estimate_vel_local;
+        let state_est = robot_controller.controller.control_context.state_estimate;
+        let vel_local = robot_controller.controller.control_context.state_estimate_vel_local;
 
         let basic_telem = TelemetryPacket::Basic(BasicTelemetry {
             transmission_sequence_number: 0,
@@ -475,7 +475,7 @@ impl<
                         let param_cmd_resp = robot_controller.apply_command(&latest_param_cmd);
                         if param_cmd_resp.is_ok() {
                             // parameters used outside the body controller
-                            let params = robot_controller.control_context.params;
+                            let params = robot_controller.controller.control_context.params;
                             self.active_brake_controller = ActiveBrakeController::new(
                                 params.brake_kp,
                                 params.brake_anti_jitter_rads,
@@ -554,7 +554,7 @@ impl<
                         );
                     }
                     if self.vision_gate_err_limiter.is_allowed() {
-                        // let msg = match robot_controller.control_context.last_gate_event {
+                        // let msg = match robot_controller.controller.control_context.last_gate_event {
                         //     VisionGateEvent::SeedReset => {
                         //         Some("vision gate: seed unstable, restarting")
                         //     }
@@ -599,7 +599,7 @@ impl<
                 _cmd_mode,
                 self.stop_wheels()
                     || ticks_since_control_packet
-                        >= (robot_controller.control_context.params.command_timeout_s
+                        >= (robot_controller.controller.control_context.params.command_timeout_s
                             * CONTROL_FREQ) as usize,
                 &robot_controller,
             );
@@ -680,7 +680,7 @@ impl<
             }
 
             if ticks_since_trace_print >= TRACE_PRINT_INTERVAL_TICKS {
-                let state = robot_controller.control_context.state_estimate;
+                let state = robot_controller.controller.control_context.state_estimate;
                 let wheel_torques = robot_controller.get_wheel_torques();
                 defmt::trace!(
                     "state position: {}, {}, {}",
@@ -733,14 +733,14 @@ impl<
             {
                 use super::hf_capture::q;
                 let tick = ctrl_seq_number as i16;
-                let ctx = &robot_controller.control_context;
+                let ctx = &robot_controller.controller.control_context;
                 let tr = ctx.tracking_debug;
-                let od = robot_controller.output_debug;
+                let od = robot_controller.controller.output_debug;
                 let est = ctx.state_estimate;
                 let r = tr.ref_state;
                 let ra = tr.ref_accel;
-                let vu = robot_controller.body_vel_out;
-                let au = robot_controller.body_accel_out;
+                let vu = robot_controller.controller.body_vel_out;
+                let au = robot_controller.controller.body_accel_out;
                 let ws = wheel_vel_cmd;
                 let wm = wheel_vel_meas;
                 let wk = od.wheel_vel_kinematic;
@@ -825,8 +825,8 @@ impl<
                 use super::hf_capture::q;
                 let tick = ctrl_seq_number as i16;
                 let gyro = self.last_imu_gyro_theta;
-                let state = robot_controller.control_context.state_estimate;
-                let u = robot_controller.body_vel_out;
+                let state = robot_controller.controller.control_context.state_estimate;
+                let u = robot_controller.controller.body_vel_out;
                 let (mfl, mbl, mbr, mfr) = (
                     &self.motor_fl,
                     &self.motor_bl,

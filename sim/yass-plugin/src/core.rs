@@ -14,7 +14,7 @@ use ateam_common_packets::bindings::{
 };
 use ateam_common_packets::radio::DataPacket;
 use ateam_controls::{Vector3f, Vector4f};
-use ateam_robot_motion::active_brake::ActiveBrakeController;
+use ateam_controls::controller::active_brake::ActiveBrakeController;
 use ateam_robot_motion::body_controller::BodyController;
 use ateam_robot_motion::drive::{clamp_ff_current_ma, drive_mode, DriveMode};
 use ateam_robot_motion::parameter_interface::ParameterInterface;
@@ -145,7 +145,7 @@ impl RobotCore {
         let reply = self.controller.apply_command(param);
         if reply.is_ok() {
             // parameters used outside the body controller
-            let p = self.controller.control_context.params;
+            let p = self.controller.controller.control_context.params;
             self.active_brake = ActiveBrakeController::new(
                 p.brake_kp,
                 p.brake_anti_jitter_rads,
@@ -225,7 +225,7 @@ impl RobotCore {
             body.accel_local.y + s.accel_bias_mps2[1] + self.rng.gauss(s.accel_noise_mps2),
         ];
         if s.accel_lpf {
-            let fc = self.controller.control_context.params.imu_accel_lpf_cutoff_hz;
+            let fc = self.controller.controller.control_context.params.imu_accel_lpf_cutoff_hz;
             let alpha = libm::expf(-core::f32::consts::TAU * fc * DT);
             for (f, a) in self.accel_filtered.iter_mut().zip(accel_raw) {
                 *f = alpha * *f + (1.0 - alpha) * a;
@@ -254,7 +254,7 @@ impl RobotCore {
         }
 
         let timeout_ticks =
-            (self.controller.control_context.params.command_timeout_s / DT) as u32;
+            (self.controller.controller.control_context.params.command_timeout_s / DT) as u32;
         let drive = drive_mode(
             &self.last_cmd,
             self.last_cmd.body_control_mode,
@@ -318,7 +318,7 @@ impl RobotCore {
     }
 
     pub fn basic_telemetry(&self, ball_sense: bool, controller_reset: bool) -> BasicTelemetry {
-        let ctx = &self.controller.control_context;
+        let ctx = &self.controller.controller.control_context;
         let state = ctx.state_estimate;
         let vel_local = ctx.state_estimate_vel_local;
         let q = |v: f32| (v * 1000.0).clamp(i16::MIN as f32, i16::MAX as f32) as i16;

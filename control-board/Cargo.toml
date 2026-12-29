@@ -67,8 +67,9 @@ no-private-credentials = ["credentials/no-private-credentials"]
 hf-capture = []
 # hf-capture with the controller stage signal set instead of the actuator set
 hf-capture-stages = ["hf-capture"]
-# Stage isolation tests: radio parameter id 10 (FF_WHEEL_SLIP_COMP) sets a stage
-# bypass mask (robot-motion control_context.rs stage_bypass). Never for matches.
+# Stage isolation tests: the radio parameter DEBUG_CONTROL_STAGE_BYPASS_BIT_MASK sets the
+# controller's stage bypass mask (ateam-controls controller/context.rs stage_bypass). Never
+# for matches.
 stage-test = ["ateam-robot-motion/stage-test"]
 
 [dev-dependencies]

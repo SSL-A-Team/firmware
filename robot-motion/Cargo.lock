@@ -33,7 +33,7 @@ dependencies = [
 name = "ateam-controls"
 version = "0.1.0"
 dependencies = [
- "defmt 0.3.101",
+ "defmt",
  "libm",
  "nalgebra",
 ]
@@ -44,7 +44,7 @@ version = "0.1.0"
 dependencies = [
  "ateam-common-packets",
  "ateam-controls",
- "defmt 1.2.0",
+ "defmt",
  "libm",
  "nalgebra",
 ]
@@ -149,15 +149,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2850f2f5a82cbf437dd5af4d49848fbdfc27c157c3d010345776f952765261c5"
 dependencies = [
  "os_str_bytes",
-]
-
-[[package]]
-name = "defmt"
-version = "0.3.101"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4deef977660e373c458df605a913d4ab121db0ccd18d1ad6976dff7d37cddb53"
-dependencies = [
- "defmt 1.2.0",
 ]
 
 [[package]]

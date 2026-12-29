@@ -6,7 +6,7 @@ use crate::sensors::SensorParams;
 use ateam_common_packets::bindings::{
     ParameterCommand, ParameterCommandCode, ParameterDataFormat, ParameterName,
 };
-use ateam_robot_motion::control_context::ControlContext;
+use ateam_robot_motion::parameters::expected_format;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
@@ -124,7 +124,7 @@ pub fn parameter_write(name: &str, values: &[f32]) -> Result<ParameterCommand, S
         .find(|(n, _)| *n == name)
         .map(|(_, id)| *id)
         .ok_or_else(|| format!("unknown controller parameter {name}"))?;
-    let format = ControlContext::expected_format(id)
+    let format = expected_format(id)
         .ok_or_else(|| format!("controller parameter {name} is not settable"))?;
     let len = match format {
         ParameterDataFormat::F32 => 1,

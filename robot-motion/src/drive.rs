@@ -4,9 +4,9 @@
 //! the simulation so both drive the wheels the same way.
 
 use crate::body_controller::BodyController;
-use crate::params::controller_params::WHEEL_FF_CURRENT_LIMIT_A;
 use ateam_common_packets::bindings::BasicControl;
 use ateam_common_packets::bindings::BodyControlMode::{self, BCM_ESTOP_BRAKE, BCM_OFF};
+use ateam_controls::controller::params::WHEEL_FF_CURRENT_LIMIT_A;
 use ateam_controls::Vector4f;
 
 /// Wheel drive state for one control tick.

@@ -29,7 +29,7 @@ use ateam_common_packets::bindings::{
 use ateam_common_packets::radio::DataPacket;
 use ateam_controls::{z_rotation_mat, Vector3f};
 use ateam_robot_motion::drive::DriveMode;
-use ateam_robot_motion::params::controller_params::WHEEL_FF_CURRENT_LIMIT_A;
+use ateam_controls::controller::params::WHEEL_FF_CURRENT_LIMIT_A;
 use ateam_yass_plugin::config::PluginConfig;
 use ateam_yass_plugin::core::{BodyState, RobotCore, CONTROL_DT_US, DT};
 use std::fs;

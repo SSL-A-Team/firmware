@@ -3,7 +3,7 @@ name = "ateam-robot-motion"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Robot body motion control (body controller, control context, maneuvers). no_std; builds for the control board and the desktop (simulation, tests)."
+description = "The ateam-controls robot body controller on the radio protocol (maneuver commands, parameters, telemetry). no_std; builds for the control board and the desktop (simulation, tests)."
 repository = "https://github.com/SSL-A-Team/firmware"
 
 [dependencies]
@@ -17,6 +17,7 @@ defmt = { version = "1.0.1", optional = true }
 [features]
 default = []
 defmt = ["dep:defmt", "ateam-controls/defmt"]
-# Stage isolation tests: radio parameter id 10 (FF_WHEEL_SLIP_COMP) sets a stage
-# bypass mask (control_context.rs stage_bypass). Never for matches.
-stage-test = []
+# Stage isolation tests: the radio parameter DEBUG_CONTROL_STAGE_BYPASS_BIT_MASK sets the
+# controller's stage bypass mask (ateam-controls controller/context.rs stage_bypass). Never
+# for matches.
+stage-test = ["ateam-controls/stage-test"]

@@ -48,12 +48,13 @@ impl RobotLog {
     pub fn record(&mut self, t_us: u64, body: &BodyState, core: &RobotCore, out: &TickOutput) {
         let (tick, cmd, controller, motors) =
             (core.tick(), core.last_command(), core.controller(), core.motors());
+        let debug = controller.get_control_debug_telem();
+        let controller = &controller.controller;
         let ctx = &controller.control_context;
         let est = ctx.state_estimate;
         let tr = ctx.tracking_debug;
         let od = controller.output_debug;
         let (vu, au) = (controller.body_vel_out, controller.body_accel_out);
-        let debug = controller.get_control_debug_telem();
 
         let mut row: Vec<String> = vec![
             t_us.to_string(),
