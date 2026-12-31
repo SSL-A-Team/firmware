@@ -131,6 +131,16 @@ fn rx_accum_consume(accum: &mut Vec<u8, RX_ACCUM_LEN>, n: usize) {
     accum.truncate(remaining);
 }
 
+/// Result of one bounded read step.
+pub enum ReadStep<T> {
+    /// A complete event was read.
+    Data(T),
+    /// Bytes were taken in; there may be more to read.
+    Pending,
+    /// Nothing is left to read.
+    Empty,
+}
+
 /// Find the next complete +UESODB / +UESODBF event in the accumulator.
 ///
 /// Bytes before the event (\r\n, write acks, OK, other URCs) are discarded. Returns the
@@ -940,39 +950,58 @@ impl<
     /// Queued UART buffers are reassembled into a byte stream (see `rx_accum`) so events
     /// split across buffers or packed behind other output are not lost. Returns the data
     /// of the next complete event via the provided callback, or None if none is complete.
-    pub fn try_read_data_binary<RET, FN>(&self, fn_read: FN) -> Result<Option<RET>, NoraRadioError>
+    pub fn try_read_data_binary<RET, FN>(
+        &self,
+        mut fn_read: FN,
+    ) -> Result<Option<RET>, NoraRadioError>
+    where
+        FN: FnMut(&[u8]) -> RET,
+    {
+        loop {
+            match self.read_data_binary_step(&mut fn_read)? {
+                ReadStep::Data(ret) => return Ok(Some(ret)),
+                ReadStep::Pending => continue,
+                ReadStep::Empty => return Ok(None),
+            }
+        }
+    }
+
+    /// Do a bounded part of `try_read_data_binary`: return one complete event, or take in
+    /// one queued UART buffer. Lets the caller yield between buffers.
+    pub fn read_data_binary_step<RET, FN>(
+        &self,
+        fn_read: FN,
+    ) -> Result<ReadStep<RET>, NoraRadioError>
     where
         FN: FnOnce(&[u8]) -> RET,
     {
-        loop {
-            let event = rx_accum_next_event(&mut self.rx_accum.borrow_mut());
-            if let Some((data_start, data_end)) = event {
-                let ret = fn_read(&self.rx_accum.borrow()[data_start..data_end]);
-                rx_accum_consume(&mut self.rx_accum.borrow_mut(), data_end);
-                return Ok(Some(ret));
-            }
+        let mut accum = self.rx_accum.borrow_mut();
+        if let Some((data_start, data_end)) = rx_accum_next_event(&mut accum) {
+            let ret = fn_read(&accum[data_start..data_end]);
+            rx_accum_consume(&mut accum, data_end);
+            return Ok(ReadStep::Data(ret));
+        }
 
-            match self.reader.try_dequeue() {
-                Ok(buf) => {
-                    let mut accum = self.rx_accum.borrow_mut();
-                    if accum.extend_from_slice(buf.data()).is_err() {
-                        defmt::warn!(
-                            "NoraW36x - receive stream overflow, discarding {} bytes",
-                            accum.len()
-                        );
-                        accum.clear();
-                        let _ = accum.extend_from_slice(buf.data());
-                    }
+        match self.reader.try_dequeue() {
+            Ok(buf) => {
+                if accum.extend_from_slice(buf.data()).is_err() {
+                    defmt::warn!(
+                        "NoraW36x - receive stream overflow, discarding {} bytes",
+                        accum.len()
+                    );
+                    accum.clear();
+                    let _ = accum.extend_from_slice(buf.data());
                 }
-                Err(queue::Error::QueueEmpty) => return Ok(None),
-                Err(queue::Error::QueueFull) => {
-                    defmt::warn!("NoraW36x - ReadLowLevelBufferEmpty - QueueFull");
-                    return Err(NoraRadioError::ReadLowLevelBufferEmpty);
-                }
-                Err(queue::Error::InProgress) => {
-                    defmt::error!("NoraW36x - ReadLowLevelBufferBusy");
-                    return Err(NoraRadioError::ReadLowLevelBufferBusy);
-                }
+                Ok(ReadStep::Pending)
+            }
+            Err(queue::Error::QueueEmpty) => Ok(ReadStep::Empty),
+            Err(queue::Error::QueueFull) => {
+                defmt::warn!("NoraW36x - ReadLowLevelBufferEmpty - QueueFull");
+                Err(NoraRadioError::ReadLowLevelBufferEmpty)
+            }
+            Err(queue::Error::InProgress) => {
+                defmt::error!("NoraW36x - ReadLowLevelBufferBusy");
+                Err(NoraRadioError::ReadLowLevelBufferBusy)
             }
         }
     }

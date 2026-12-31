@@ -3,6 +3,7 @@ use ateam_common_packets::{
     radio::{is_data_packet_safe, TelemetryPacket},
 };
 use ateam_lib_stm32::{
+    drivers::radio::nora_w36x::ReadStep,
     idle_buffered_uart_read_task, idle_buffered_uart_write_task, static_idle_buffered_uart,
     uart::queue::{IdleBufferedUart, UartReadQueue, UartWriteQueue},
 };
@@ -598,13 +599,13 @@ impl<
     ///
     /// This task shares the thread-mode executor with the 1 kHz control loop, and
     /// none of the reads or (fire-and-forget) writes below actually suspend. To keep
-    /// a burst of packets from delaying the control tick, every radio read or write
-    /// is followed by a `yield_now()`, which bounds each blocking segment to one packet.
+    /// a burst of packets from delaying the control tick, every read step and every
+    /// write is followed by a yield, where the higher-priority control task runs next.
     async fn process_packets(&mut self, _tx_ctr: i32) -> Result<(), ()> {
         // read any packets
         loop {
-            if let Ok(pkt) = self.radio.read_packet_nonblocking() {
-                if let Some(c2_pkt) = pkt {
+            match self.radio.read_packet_step() {
+                Ok(ReadStep::Data(c2_pkt)) => {
                     // update the last packet timestamp
                     self.last_software_packet = Instant::now();
                     if is_data_packet_safe(&c2_pkt) {
@@ -623,14 +624,15 @@ impl<
                             defmt::warn!("RadioNoraTask - failed to send error telemetry packet");
                         }
                     }
-                    embassy_futures::yield_now().await;
-                } else {
+                }
+                Ok(ReadStep::Pending) => {}
+                Ok(ReadStep::Empty) => break,
+                Err(()) => {
+                    defmt::warn!("RadioNoraTask - error reading data packet");
                     break;
                 }
-            } else {
-                defmt::warn!("RadioNoraTask - error reading data packet");
-                break;
             }
+            embassy_futures::yield_now().await;
         }
 
         // write outbound packets

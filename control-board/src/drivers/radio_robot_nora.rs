@@ -5,7 +5,7 @@ use ateam_common_packets::bindings::{
 };
 use ateam_common_packets::radio::DataPacket;
 use ateam_lib_stm32::drivers::radio::nora_w36x::{
-    DataMode, NoraRadioError, NoraW36x, SocketConnection, WifiAuth,
+    DataMode, NoraRadioError, NoraW36x, ReadStep, SocketConnection, WifiAuth,
 };
 use ateam_lib_stm32::drivers::radio::w36x::at_protocol::SocketProtocol;
 use ateam_lib_stm32::uart::queue::{IdleBufferedUart, UartReadQueue, UartWriteQueue};
@@ -413,39 +413,6 @@ impl<
         }
     }
 
-    pub fn read_data_nonblocking<RET, FN>(
-        &self,
-        mut fn_read: FN,
-    ) -> Result<Option<RET>, RobotRadioNoraError>
-    where
-        FN: FnMut(&[u8]) -> RET,
-    {
-        if self.socket.is_some() {
-            // In direct binary mode, +UESODB/+UESODBF events contain inline data.
-            // Fire-and-forget write acks arrive as many small non-data fragments at
-            // 3 Mbaud, so drain those here rather than stalling the read loop on them.
-            while self.nora_driver.can_read_data() {
-                match self.nora_driver.try_read_data_binary(&mut fn_read) {
-                    Ok(Some(ret)) => return Ok(Some(ret)),
-                    Ok(None) => return Ok(None),
-                    Err(NoraRadioError::ReadLowLevelBufferEmpty) => return Ok(None),
-                    Err(NoraRadioError::ReadDataInvalid) => {
-                        defmt::trace!("non-data event in queue, skipping");
-                        continue;
-                    }
-                    Err(e) => {
-                        defmt::trace!("try_read_data_binary failed: {:?}", e);
-                        return Err(RobotRadioNoraError::DriverError(e));
-                    }
-                }
-            }
-            Ok(None)
-        } else {
-            defmt::trace!("socket was none");
-            Err(RobotRadioNoraError::SocketMissing)
-        }
-    }
-
     pub async fn send_ack(&self, nack: bool) -> Result<(), RobotRadioNoraError> {
         let packet = RadioPacket {
             header: RadioHeader {
@@ -749,22 +716,31 @@ impl<
         self.read_data(|data| self.parse_data_packet(data)).await?
     }
 
-    pub fn read_packet_nonblocking(&self) -> Result<Option<DataPacket>, ()> {
-        let res = self.read_data_nonblocking(|data| self.parse_data_packet(data));
+    /// Do a bounded part of reading the next packet (see `NoraW36x::read_data_binary_step`).
+    pub fn read_packet_step(&self) -> Result<ReadStep<DataPacket>, ()> {
+        if self.socket.is_none() {
+            defmt::warn!(
+                "radio: read failed: {:?}",
+                RobotRadioNoraError::SocketMissing
+            );
+            return Err(());
+        }
 
-        match res {
-            Ok(res) => match res {
-                Some(pkt) => match pkt {
-                    Ok(pkt) => Ok(Some(pkt)),
-                    Err(e) => {
-                        defmt::warn!("radio: undecodable data packet: {:?}", e);
-                        Err(())
-                    }
-                },
-                None => Ok(None),
-            },
-            Err(err_res) => {
-                defmt::warn!("radio: read failed: {:?}", err_res);
+        match self
+            .nora_driver
+            .read_data_binary_step(|data| self.parse_data_packet(data))
+        {
+            Ok(ReadStep::Data(Ok(pkt))) => Ok(ReadStep::Data(pkt)),
+            Ok(ReadStep::Data(Err(e))) => {
+                defmt::warn!("radio: undecodable data packet: {:?}", e);
+                Err(())
+            }
+            Ok(ReadStep::Pending) => Ok(ReadStep::Pending),
+            Ok(ReadStep::Empty) | Err(NoraRadioError::ReadLowLevelBufferEmpty) => {
+                Ok(ReadStep::Empty)
+            }
+            Err(e) => {
+                defmt::warn!("radio: read failed: {:?}", e);
                 Err(())
             }
         }
