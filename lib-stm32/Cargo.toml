@@ -46,3 +46,7 @@ harness = false
 [[test]]
 name = "queue"
 harness = false
+
+[patch.crates-io]
+# USART idle-read fixes (dummy RDR reads on v2+, DMA stop before sampling NDTR).
+embassy-stm32 = { git = "https://github.com/SSL-A-Team/embassy", rev = "049943bff" }

@@ -389,8 +389,7 @@ checksum = "524eb3c489760508f71360112bca70f6e53173e6fe48fc5f0efd0f5ab217751d"
 [[package]]
 name = "embassy-stm32"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "486c0622deb5a519fc4d2cb8e3ef324f7568fcdfff201ff8fcab46557d663ceb"
+source = "git+https://github.com/SSL-A-Team/embassy?rev=049943bff#049943bff319269fd753233bed5340adfa179513"
 dependencies = [
  "aligned",
  "bit_field",
