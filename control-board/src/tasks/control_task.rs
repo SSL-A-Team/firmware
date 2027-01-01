@@ -6,7 +6,7 @@ use ateam_common_packets::{
     radio::TelemetryPacket,
 };
 use ateam_controls::controller::{BodyController, ImuSample, MotorMode, DEFAULT_CONTROL_DT_US};
-use ateam_controls::maneuver::ActiveManeuver;
+use ateam_controls::maneuver::{ActiveManeuver, BrakeCause};
 use ateam_controls::{Vector2f, Vector3f, Vector4f};
 use ateam_controls_radio::{control, parameters, telemetry};
 
@@ -64,6 +64,7 @@ const TRACE_PRINT_FREQ: f32 = 10.0; // Hz, print trace info at this frequency
 // rate limit for error telemetry — prevents 1kHz error flood from starving radio
 // value is a diagnostic choice: UART at 5.25 Mbaud has negligible bandwidth constraint
 const ERROR_TELEM_RATE_LIMIT_MS: u64 = 50;
+const NO_VISION_ERROR_TELEM_RATE_LIMIT_MS: u64 = 1000;
 const BASIC_TELEM_INTERVAL_TICKS: usize = (1.0 / BASIC_TELEM_FREQ * CONTROL_FREQ) as usize; // number of control loop ticks between basic telemetry sends
 const EXTENDED_TELEM_INTERVAL_TICKS: usize = (1.0 / EXTENDED_TELEM_FREQ * CONTROL_FREQ) as usize; // number of control loop ticks between extended telemetry sends
 const TRACE_PRINT_INTERVAL_TICKS: usize = (1.0 / TRACE_PRINT_FREQ * CONTROL_FREQ) as usize; // number of control loop ticks between trace prints
@@ -147,8 +148,9 @@ pub struct ControlTask<
     high_current_err_limiter: RateLimiter,
     loop_exec_err_limiter: RateLimiter,
     vision_gate_err_limiter: RateLimiter,
-    tracking_diverged_err_limiter: RateLimiter,
+    brake_to_rest_err_limiter: RateLimiter,
     body_vel_clamp_err_limiter: RateLimiter,
+    no_vision_err_limiter: RateLimiter,
 
     motor_fl: ControlWheelMotor,
     motor_bl: ControlWheelMotor,
@@ -206,11 +208,14 @@ impl<
             vision_gate_err_limiter: RateLimiter::new(Duration::from_millis(
                 ERROR_TELEM_RATE_LIMIT_MS,
             )),
-            tracking_diverged_err_limiter: RateLimiter::new(Duration::from_millis(
+            brake_to_rest_err_limiter: RateLimiter::new(Duration::from_millis(
                 ERROR_TELEM_RATE_LIMIT_MS,
             )),
             body_vel_clamp_err_limiter: RateLimiter::new(Duration::from_millis(
                 ERROR_TELEM_RATE_LIMIT_MS,
+            )),
+            no_vision_err_limiter: RateLimiter::new(Duration::from_millis(
+                NO_VISION_ERROR_TELEM_RATE_LIMIT_MS,
             )),
             motor_fl,
             motor_bl,
@@ -474,7 +479,8 @@ impl<
                 self.last_power_telemetry = power_telemetry;
             }
 
-            let was_braking_to_rest = matches!(controller.maneuver, ActiveManeuver::BrakeToRest(_));
+            let was_braking_to_rest =
+                matches!(controller.maneuver, ActiveManeuver::BrakeToRest { .. });
             let external_stop = self.stop_wheels(&last_command);
             let (setpoints, control_err) = controller.tick(
                 external_stop,
@@ -527,15 +533,29 @@ impl<
                 //     );
                 // }
             }
-            if !was_braking_to_rest
-                && matches!(controller.maneuver, ActiveManeuver::BrakeToRest(_))
-                && controller.commanded()
-                && self.tracking_diverged_err_limiter.is_allowed()
-            {
+            if !was_braking_to_rest {
+                // a controller error has its own message
+                let msg = match controller.maneuver {
+                    ActiveManeuver::BrakeToRest { cause, .. } => match cause {
+                        BrakeCause::VisionLost => Some("vision lost - braking to rest"),
+                        BrakeCause::TrackingDiverged => Some("tracking diverged - braking to rest"),
+                        BrakeCause::NoCommand | BrakeCause::Error => None,
+                    },
+                    _ => None,
+                };
+                if let Some(msg) = msg.filter(|_| self.brake_to_rest_err_limiter.is_allowed()) {
+                    self.telemetry_publisher
+                        .publish_immediate(TelemetryPacket::ErrorTelemetry(
+                            create_error_telemetry_from_string(msg),
+                        ));
+                }
+            }
+
+            if controller.waiting_for_vision() && self.no_vision_err_limiter.is_allowed() {
                 self.telemetry_publisher
                     .publish_immediate(TelemetryPacket::ErrorTelemetry(
                         create_error_telemetry_from_string(
-                            "braking to rest (vision lost or tracking diverged), then motors off",
+                            "commanded maneuver requires vision - motors off",
                         ),
                     ));
             }
@@ -571,10 +591,6 @@ impl<
                     unclamped_ma.z as i16,
                     unclamped_ma.w as i16
                 );
-                self.telemetry_publisher
-                    .publish_immediate(TelemetryPacket::ErrorTelemetry(
-                        create_error_telemetry_from_string("wheel FF current clamped"),
-                    ));
             }
 
             if ticks_since_trace_print >= TRACE_PRINT_INTERVAL_TICKS {
@@ -824,7 +840,7 @@ impl<
                 defmt::warn!("control loop is taking >{}us: {} us (it may be interrupted by higher priority tasks)", LOOP_EXECUTION_TIME_THRESHOLD_US, loop_execution_time_us);
                 self.telemetry_publisher
                     .publish_immediate(TelemetryPacket::ErrorTelemetry(
-                        create_error_telemetry_from_string("control loop execution time too high!"),
+                        create_error_telemetry_from_string("control loop execution time too high"),
                     ));
             }
             /////////////////////////////////////
