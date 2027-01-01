@@ -6,7 +6,7 @@ use ateam_common_packets::bindings::{
 use ateam_common_packets::radio::DataPacket;
 use ateam_lib_stm32::ateam_lib_crossarch::stream_deframer::{FrameCheck, StreamDeframer};
 use ateam_lib_stm32::drivers::radio::nora_w36x::{
-    DataMode, NoraRadioError, NoraW36x, SocketConnection, TransparentLinkType, WifiAuth,
+    DataMode, NoraRadioError, NoraW36x, ReadStep, SocketConnection, TransparentLinkType, WifiAuth,
 };
 use ateam_lib_stm32::drivers::radio::w36x::at_protocol::SocketProtocol;
 use ateam_lib_stm32::uart::queue::{IdleBufferedUart, UartReadQueue, UartWriteQueue};
@@ -570,42 +570,62 @@ impl<
         }
     }
 
-    /// Drain raw UART chunks into the deframer and return the next complete A-Team packet.
+    /// Read raw UART chunks into the deframer until it holds a complete A-Team packet.
     fn read_frame_transparent<RET, FN>(
         &self,
-        fn_read: FN,
+        mut fn_read: FN,
     ) -> Result<Option<RET>, RobotRadioNoraError>
+    where
+        FN: FnMut(&[u8]) -> RET,
+    {
+        loop {
+            match self.read_frame_transparent_step(&mut fn_read)? {
+                ReadStep::Data(ret) => return Ok(Some(ret)),
+                ReadStep::Pending => continue,
+                ReadStep::Empty => return Ok(None),
+            }
+        }
+    }
+
+    /// Do a bounded part of `read_frame_transparent`: return one complete packet, or take in
+    /// one raw UART chunk.
+    fn read_frame_transparent_step<RET, FN>(
+        &self,
+        fn_read: FN,
+    ) -> Result<ReadStep<RET>, RobotRadioNoraError>
     where
         FN: FnOnce(&[u8]) -> RET,
     {
         let mut deframer = self.tm_deframer.borrow_mut();
 
-        loop {
-            let now = Instant::now();
-            let res = self.nora_driver.try_read_raw(|chunk| {
-                if !deframer.is_empty() && now - self.tm_last_rx.get() > TM_PARTIAL_FRAME_TIMEOUT {
-                    defmt::warn!("dropping stale partial frame ({} bytes)", deframer.len());
-                    deframer.clear();
-                }
-                if deframer.push(chunk).is_err() {
-                    defmt::warn!("transparent mode deframer overflow, buffered data dropped");
-                }
-            });
-            match res {
-                Ok(Some(())) => self.tm_last_rx.set(now),
-                Ok(None) => break,
-                Err(NoraRadioError::ReadLowLevelBufferBusy) => break,
-                Err(e) => return Err(e.into()),
-            }
-        }
-
         let resyncs_before = deframer.resync_count();
-        let ret = deframer.next_frame(tm_frame_check, fn_read);
+        let frame = deframer.next_frame(tm_frame_check, fn_read);
         let dropped = deframer.resync_count().wrapping_sub(resyncs_before);
         if dropped > 0 {
             defmt::debug!("transparent mode resync dropped {} bytes", dropped);
         }
-        Ok(ret)
+        if let Some(ret) = frame {
+            return Ok(ReadStep::Data(ret));
+        }
+
+        let now = Instant::now();
+        let res = self.nora_driver.try_read_raw(|chunk| {
+            if !deframer.is_empty() && now - self.tm_last_rx.get() > TM_PARTIAL_FRAME_TIMEOUT {
+                defmt::warn!("dropping stale partial frame ({} bytes)", deframer.len());
+                deframer.clear();
+            }
+            if deframer.push(chunk).is_err() {
+                defmt::warn!("transparent mode deframer overflow, buffered data dropped");
+            }
+        });
+        match res {
+            Ok(Some(())) => {
+                self.tm_last_rx.set(now);
+                Ok(ReadStep::Pending)
+            }
+            Ok(None) | Err(NoraRadioError::ReadLowLevelBufferBusy) => Ok(ReadStep::Empty),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Transparent mode only: read one raw UART chunk without A-Team deframing.
@@ -923,22 +943,31 @@ impl<
         self.read_data(|data| self.parse_data_packet(data)).await?
     }
 
-    pub fn read_packet_nonblocking(&self) -> Result<Option<DataPacket>, ()> {
-        let res = self.read_data_nonblocking(|data| self.parse_data_packet(data));
+    /// Do a bounded part of reading the next packet: return one packet, or take in one queued
+    /// UART buffer. Lets the caller yield between steps.
+    pub fn read_packet_step(&self) -> Result<ReadStep<DataPacket>, ()> {
+        let read = |data: &[u8]| self.parse_data_packet(data);
+        let res = if self.socket.is_none() {
+            Err(RobotRadioNoraError::SocketMissing)
+        } else if self.nora_driver.is_transparent() {
+            self.read_frame_transparent_step(read)
+        } else {
+            match self.nora_driver.read_data_binary_step(read) {
+                Err(NoraRadioError::ReadLowLevelBufferEmpty) => Ok(ReadStep::Empty),
+                res => res.map_err(RobotRadioNoraError::DriverError),
+            }
+        };
 
         match res {
-            Ok(res) => match res {
-                Some(pkt) => match pkt {
-                    Ok(pkt) => Ok(Some(pkt)),
-                    Err(e) => {
-                        defmt::warn!("radio: undecodable data packet: {:?}", e);
-                        Err(())
-                    }
-                },
-                None => Ok(None),
-            },
-            Err(err_res) => {
-                defmt::warn!("radio: read failed: {:?}", err_res);
+            Ok(ReadStep::Data(Ok(pkt))) => Ok(ReadStep::Data(pkt)),
+            Ok(ReadStep::Data(Err(e))) => {
+                defmt::warn!("radio: undecodable data packet: {:?}", e);
+                Err(())
+            }
+            Ok(ReadStep::Pending) => Ok(ReadStep::Pending),
+            Ok(ReadStep::Empty) => Ok(ReadStep::Empty),
+            Err(e) => {
+                defmt::warn!("radio: read failed: {:?}", e);
                 Err(())
             }
         }
