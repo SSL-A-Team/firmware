@@ -318,18 +318,11 @@ static void update_dribbler_vel_est() {
     response_packet.velocity_telemetry.wheel_vel_rads = hall_vel_rads;
 }
 
-// The dribbler has no encoder, so the model-based current observer always runs
-// on the internal hall estimate and CcmMotionCommand::cs_vel_source_encoder is
-// ignored here. Note also that the observer constants in motor_config.h are
-// uncharacterized placeholders for this motor.
 static void update_current_sense_telemetry() {
     pwm6step_update_current_estimates();
 
     cs_telemetry.current_filt_ma = pwm6step_get_current_est_filt_ma();
     cs_telemetry.current_unfilt_ma = pwm6step_get_current_est_unfilt_ma();
-    cs_telemetry.current_duty_corrected_ma = pwm6step_get_current_est_duty_corrected_ma();
-    cs_telemetry.current_model_ma = pwm6step_get_current_est_model_ma();
-    cs_telemetry.vel_est_used_drads = pwm6step_get_vel_est_used_drads();
     cs_telemetry.duty_arr = pwm6step_get_mean_duty_arr();
     cs_telemetry.cs_flags = pwm6step_get_current_sense_flags();
 }

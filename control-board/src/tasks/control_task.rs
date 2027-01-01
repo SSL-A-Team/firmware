@@ -319,6 +319,12 @@ impl<
             back_left_motor: self.motor_bl.get_latest_state(),
             back_right_motor: self.motor_br.get_latest_state(),
             front_right_motor: self.motor_fr.get_latest_state(),
+            wheel_current_sense: [
+                self.motor_fl.get_latest_current_sense_state(),
+                self.motor_bl.get_latest_current_sense_state(),
+                self.motor_br.get_latest_current_sense_state(),
+                self.motor_fr.get_latest_current_sense_state(),
+            ],
             body_control_telemetry: robot_controller.get_control_debug_telem(),
             kicker_status: self.last_kicker_telemetry,
         };
