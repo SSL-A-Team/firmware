@@ -77,6 +77,12 @@ async fn main(main_spawner: embassy_executor::Spawner) {
     let sys_config = get_system_config();
     let p = embassy_stm32::init(sys_config);
 
+    // Code runs from flash, which is several times slower without the instruction cache.
+    // The data cache stays off: DMA buffers are not kept coherent with it.
+    unsafe { cortex_m::Peripherals::steal() }
+        .SCB
+        .enable_icache();
+
     defmt::info!("embassy HAL configured.");
 
     defmt::info!(
