@@ -19,7 +19,7 @@ use embassy_time::{Duration, Instant, Ticker, Timer};
 use crate::{
     create_error_telemetry_from_string,
     drivers::radio_robot::TeamColor,
-    drivers::radio_robot_nora::RobotRadioNora,
+    drivers::radio_robot_nora::{NoraLinkMode, RobotRadioNora},
     pins::*,
     robot_state::SharedRobotState,
     tasks::dotstar_task::{ControlBoardLedCommand, RadioStatusLedCommand},
@@ -63,6 +63,10 @@ const NORA_USOWB_WIRE_OVERHEAD: usize = 14;
 const SESSION_RESET_RX_SETTLE_MS: u64 = 20;
 pub const RADIO_MAX_TX_PACKET_SIZE: usize =
     ateam_common_packets::MAX_ROBOT_TX_PACKET_SIZE + NORA_USOWB_WIRE_OVERHEAD;
+
+/// Unicast data path once connected to software. The hello handshake always uses binary mode.
+pub const RADIO_NORA_LINK_MODE: NoraLinkMode = NoraLinkMode::Transparent;
+
 pub const RADIO_TX_BUF_DEPTH: usize = 4;
 // Each DMA read must end on line idle: when a burst fills the buffer, bytes that
 // arrive before the next read is armed are lost (3.3 us/byte at 3 Mbaud) and the
@@ -198,6 +202,7 @@ impl<
             radio_tx_uart_queue,
             radio_reset_pin,
             robot_state.hw_wifi_driver_use_flow_control(),
+            RADIO_NORA_LINK_MODE,
         );
 
         let radio_ndet = Input::new(radio_ndet_pin, Pull::None);
@@ -260,15 +265,20 @@ impl<
                 {
                     defmt::info!("dip state change triggering wifi network change");
 
-                    if self.radio.disconnect_network().await.is_err() {
-                        // this is really only an error if we think we're connected
-                        // this separation is really poorly handled right now
-                        // TODO move all statefulness down into driver
-                        defmt::error!("failed to cleanly disconnect - consider radio reboot");
-                    }
+                    if self.radio.is_transparent() {
+                        // No AT commands in transparent mode, reset the radio and reconnect.
+                        self.connection_state = RadioConnectionState::ConnectedPhys;
+                    } else {
+                        if self.radio.disconnect_network().await.is_err() {
+                            // this is really only an error if we think we're connected
+                            // this separation is really poorly handled right now
+                            // TODO move all statefulness down into driver
+                            defmt::error!("failed to cleanly disconnect - consider radio reboot");
+                        }
 
-                    // Go back to reset the full network flow.
-                    self.connection_state = RadioConnectionState::ConnectedUart;
+                        // Go back to reset the full network flow.
+                        self.connection_state = RadioConnectionState::ConnectedUart;
+                    }
                 }
             }
 
@@ -506,6 +516,11 @@ impl<
     /// re-send hellos, or `ConnectedUart` to redo the network connection if the
     /// sockets could not be reset.
     async fn reset_software_session(&mut self) -> RadioConnectionState {
+        if self.radio.is_transparent() {
+            // No AT commands in transparent mode, reset the radio and reconnect.
+            return RadioConnectionState::ConnectedPhys;
+        }
+
         // Fire-and-forget write acks may still be in flight; let them arrive and drop
         // them so they are not taken as responses to the socket commands below.
         self.radio.set_fire_and_forget_sends(false);
@@ -577,7 +592,7 @@ impl<
                 }
                 // Data phase: don't block on per-write acks (they're drained by the read loop).
                 self.radio.set_fire_and_forget_sends(true);
-                defmt::info!("unicast open");
+                defmt::info!("unicast open ({})", self.radio.link_mode());
 
                 let end_time = Instant::now();
                 defmt::info!(
