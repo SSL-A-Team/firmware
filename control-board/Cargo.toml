@@ -19,6 +19,7 @@ embassy-executor = { version = "0.10.0", features = [
     "platform-cortex-m",
     "executor-thread",
     "executor-interrupt",
+    "scheduler-priority",
     "defmt",
     "nightly",
 ] }
