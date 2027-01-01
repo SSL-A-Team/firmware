@@ -11,6 +11,9 @@ about 250 kB/s, against the roughly 660 B/ms that 1 kHz bench telemetry needs.
 **What changed.**
 - `write_transfer` is overridden for bulk and interrupt endpoints, except EP0. It programs the
   whole buffer as one transfer and copies packets into the FIFO as space frees up. Ported from 0.5.0.
+- On a USB bus reset, IN transfers still armed are stopped before the FIFOs are flushed
+  (`abort_in_transfers`). Without it the endpoint stayed busy forever after a replug during
+  streaming: the board enumerated and saw the port open, but sent nothing until reboot.
 - A bulk IN endpoint's TX FIFO is 16 packets (256 words at full speed) instead of 1.
 - `write`, OUT endpoints, EP0 and isochronous endpoints are unchanged.
 

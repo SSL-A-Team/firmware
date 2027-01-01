@@ -785,6 +785,27 @@ impl<'d, const MAX_EP_COUNT: usize> Bus<'d, MAX_EP_COUNT> {
         r.dctl().write(|w| w.set_sdis(false));
     }
 
+    // A-TEAM PATCH
+    /// Stops every IN transfer still armed from before a bus reset. The reset does not clear
+    /// EPENA, and once `init_fifo` has flushed the data such a transfer never completes, so
+    /// the endpoint stays busy until reboot. Without VBUS detection this is what a replug
+    /// leaves behind.
+    fn abort_in_transfers(&mut self) {
+        for index in 1..self.instance.endpoint_count {
+            if self.ep_in[index].is_some() {
+                // dropping an active guard stops the endpoint, if armed, and wakes its writer
+                critical_section::with(|_| {
+                    drop(InXferGuard {
+                        regs: self.instance.regs,
+                        index,
+                        in_waker: &self.instance.state.ep_states[index].in_waker,
+                        active: true,
+                    })
+                });
+            }
+        }
+    }
+
     fn init_fifo(&mut self) {
         trace!("init_fifo");
 
@@ -964,6 +985,8 @@ impl<'d, const MAX_EP_COUNT: usize> embassy_usb_driver::Bus for Bus<'d, MAX_EP_C
             if ints.usbrst() {
                 trace!("reset");
 
+                // A-TEAM PATCH
+                self.abort_in_transfers();
                 self.init_fifo();
                 self.configure_endpoints();
 
