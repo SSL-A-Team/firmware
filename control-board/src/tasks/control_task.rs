@@ -35,6 +35,8 @@ include_external_cpp_bin! {WHEEL_FW_IMG, "wheel-torque.bin"}
 const LOOP_PERIOD_LAG_MARGIN_US: u64 = 200;
 /// Period (control ticks) for re-sending wheel velocity loop parameters to the motors.
 
+const CONTROL_TASK_PRIORITY: u8 = 1;
+
 const MAX_TX_PACKET_SIZE: usize = 80;
 const TX_BUF_DEPTH: usize = 3;
 // Sized from the packet definition so it tracks CcmResponse, which grew to
@@ -1218,5 +1220,9 @@ pub async fn start_control_task(
         motor_fr,
     );
 
-    control_task_spawner.spawn(defmt::unwrap!(control_task_entry(control_task)));
+    // Runs ahead of every other ready task on this executor; the rest have priority 0.
+    // It cannot preempt a running task, so those still have to yield often.
+    let task = defmt::unwrap!(control_task_entry(control_task));
+    task.metadata().set_priority(CONTROL_TASK_PRIORITY);
+    control_task_spawner.spawn(task);
 }
